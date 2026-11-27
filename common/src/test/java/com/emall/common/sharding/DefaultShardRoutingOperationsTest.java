@@ -12,6 +12,14 @@ import org.junit.jupiter.api.Test;
 
 class DefaultShardRoutingOperationsTest {
     @Test
+    void mixedKeysSpreadFirstSnowflakeInEachMillisecondWithoutChangingLegacyPlacements() {
+        ShardRoutingProperties properties = new ShardRoutingProperties();
+        long[] keys = java.util.stream.LongStream.range(1, 4097).map(ms -> ms << 22).toArray();
+        assertThat(java.util.Arrays.stream(keys).map(properties::virtualShard).distinct().count()).isOne();
+        properties.setKeyHash(ShardRoutingProperties.KeyHash.MIX64_V2);
+        assertThat(java.util.Arrays.stream(keys).map(properties::virtualShard).distinct().count()).isGreaterThan(2400);
+    }
+    @Test
     void shouldRouteStableShardAndPhysicalTable() {
         ShardRoutingProperties properties = properties();
         DefaultShardRoutingOperations operations = new DefaultShardRoutingOperations(properties);

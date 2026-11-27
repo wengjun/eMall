@@ -61,7 +61,7 @@ public class OwnershipGuard {
 
     private Owner resolveOwner(String domain, long partitionKey) {
         if (shardRoutingProperties != null && shardRoutingProperties.isEnabled() && placementProvider != null) {
-            int virtualShard = Math.floorMod(partitionKey, shardRoutingProperties.getVirtualShardCount());
+            int virtualShard = shardRoutingProperties.virtualShard(partitionKey);
             VirtualShardPlacement placement = placementProvider.resolve(shardRoutingProperties.mappingNamespace(),
                     virtualShard, ShardAccessMode.WRITE);
             return new Owner(placement.primary().regionId(), placement.primary().cellId());

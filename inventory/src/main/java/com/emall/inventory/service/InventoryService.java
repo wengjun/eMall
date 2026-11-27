@@ -277,7 +277,10 @@ public class InventoryService {
     }
 
     private InventoryReservation reserveBucket(String requestId, long skuId, int quantity) {
-        for (InventoryBucket bucket : inventoryRepository.findBuckets(skuId)) {
+        List<InventoryBucket> buckets = inventoryRepository.findBuckets(skuId);
+        int start = buckets.isEmpty() ? 0 : Math.floorMod(requestId.hashCode(), buckets.size());
+        for (int offset = 0; offset < buckets.size(); offset++) {
+            InventoryBucket bucket = buckets.get((start + offset) % buckets.size());
             if (bucket.available() >= quantity
                     && inventoryRepository.reserveBucket(skuId, bucket.bucketNo(), quantity)) {
                 InventoryReservation reservation =

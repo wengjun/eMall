@@ -84,7 +84,7 @@ public class DefaultShardRoutingOperations implements ShardRoutingOperations {
     }
 
     private ShardRoutingDecision decide(String logicalTable, long shardKey, ShardAccessMode accessMode) {
-        int virtualShard = Math.floorMod(shardKey, properties.getVirtualShardCount());
+        int virtualShard = properties.virtualShard(shardKey);
         VirtualShardPlacement placement =
                 placementProvider.resolve(properties.mappingNamespace(), virtualShard, accessMode);
         if (accessMode == ShardAccessMode.WRITE) {

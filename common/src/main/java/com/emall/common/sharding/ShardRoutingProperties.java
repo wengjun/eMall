@@ -13,6 +13,22 @@ public class ShardRoutingProperties {
     private String databasePrefix = "emall";
     private int databaseShardCount = 1;
     private int virtualShardCount = 4096;
+    private KeyHash keyHash = KeyHash.MODULO_V1;
+
+    public enum KeyHash {
+        MODULO_V1,
+        MIX64_V2
+    }
+
+    public int virtualShard(long key) {
+        if (keyHash == KeyHash.MIX64_V2) {
+            // Mix the timestamp and worker bits as well as the Snowflake sequence.
+            key = (key ^ (key >>> 30)) * 0xbf58476d1ce4e5b9L;
+            key = (key ^ (key >>> 27)) * 0x94d049bb133111ebL;
+            key ^= key >>> 31;
+        }
+        return Math.floorMod(key, virtualShardCount);
+    }
     private String mappingNamespace;
     private Duration mappingCacheTtl = Duration.ofSeconds(30);
     private Duration staleReadTtl = Duration.ofHours(24);

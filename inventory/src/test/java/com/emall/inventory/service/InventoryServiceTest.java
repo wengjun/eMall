@@ -25,6 +25,17 @@ class InventoryServiceTest {
             new InventoryService(inventoryRepository, outboxRepository, new SnowflakeIdGenerator(2));
 
     @Test
+    void distributesReservationsBeforeTheFirstBucketIsExhausted() {
+        inventoryService.addStock("stock-hot", 30001L, 400);
+        inventoryService.initializeBuckets(30001L, 4);
+        assertThat(java.util.stream.IntStream.range(0, 16)
+                .mapToObj(i -> inventoryService.reserve("hot-" + i, 30001L, 1).bucketNo()).distinct().count())
+                .isEqualTo(4);
+        inventoryService.release("hot-0");
+        assertThat(inventoryService.confirm("hot-0").status()).isEqualTo(ReservationStatus.RELEASED);
+    }
+
+    @Test
     void shouldReserveAndConfirmBucketedInventory() {
         inventoryService.addStock("stock-001", 30001L, 20);
         inventoryService.initializeBuckets(30001L, 4);
