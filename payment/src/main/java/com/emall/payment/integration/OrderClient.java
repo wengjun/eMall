@@ -23,6 +23,9 @@ public class OrderClient {
     private static final ParameterizedTypeReference<ApiResponse<OrderPaymentSnapshot>> SNAPSHOT_RESPONSE =
             new ParameterizedTypeReference<>() {
             };
+    private static final ParameterizedTypeReference<ApiResponse<Boolean>> CONFIRMATION_RESPONSE =
+            new ParameterizedTypeReference<>() {
+            };
     private final RestClient orderRestClient;
     private final String rpcProtocol;
     private final String serviceToken;
@@ -66,8 +69,8 @@ public class OrderClient {
         }
         RestClient.RequestBodySpec request =
                 orderRestClient.post().uri("/api/orders/{orderId}/confirm-payment", orderId);
-        authorizeBody(request).body(command).retrieve().toBodilessEntity();
-        return true;
+        ApiResponse<Boolean> response = authorizeBody(request).body(command).retrieve().body(CONFIRMATION_RESPONSE);
+        return response != null && response.success() && Boolean.TRUE.equals(response.data());
     }
 
     @SentinelResource(value = "payment.order.pay", blockHandler = "blockPay", fallback = "fallbackPay")
