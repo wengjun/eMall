@@ -37,6 +37,14 @@ public class MessageConsumerTemplate {
     public MessageConsumerTemplate(ObjectMapper objectMapper, ProcessedMessageRepository repository,
             BusinessMetrics businessMetrics, int maxAttempts, String consumerName,
             PlatformTransactionManager transactionManager, AggregateVersionGuard aggregateVersionGuard) {
+        this(objectMapper, repository, businessMetrics, maxAttempts, consumerName, transactionManager,
+                aggregateVersionGuard, TransactionDefinition.TIMEOUT_DEFAULT);
+    }
+
+    public MessageConsumerTemplate(ObjectMapper objectMapper, ProcessedMessageRepository repository,
+            BusinessMetrics businessMetrics, int maxAttempts, String consumerName,
+            PlatformTransactionManager transactionManager, AggregateVersionGuard aggregateVersionGuard,
+            int transactionTimeoutSeconds) {
         this.objectMapper = objectMapper;
         this.repository = repository;
         this.businessMetrics = businessMetrics;
@@ -49,8 +57,10 @@ public class MessageConsumerTemplate {
         } else {
             this.businessTransaction = new TransactionTemplate(transactionManager);
             this.businessTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.businessTransaction.setTimeout(transactionTimeoutSeconds);
             this.failureTransaction = new TransactionTemplate(transactionManager);
             this.failureTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.failureTransaction.setTimeout(transactionTimeoutSeconds);
         }
     }
 

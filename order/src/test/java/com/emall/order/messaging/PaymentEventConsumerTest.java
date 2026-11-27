@@ -3,6 +3,8 @@ package com.emall.order.messaging;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
+import static org.mockito.ArgumentMatchers.anyLong;
 
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
@@ -21,13 +23,14 @@ class PaymentEventConsumerTest {
             BusinessMetrics.noop(), new InMemoryProcessedMessageRepository(), 2);
 
     @Test
-    void shouldMarkOrderPaidOnceForDuplicatedPaymentSuccessEvent() throws Exception {
+    void shouldRecordPaymentIntentOnceForDuplicatedPaymentSuccessEvent() throws Exception {
         String message = message();
 
         consumer.onPaymentEvent(message);
         consumer.onPaymentEvent(message);
 
-        verify(orderService, times(1)).pay(90001L);
+        verify(orderService, times(1)).deferPaymentConfirmation(90001L);
+        verify(orderService, never()).pay(anyLong());
     }
 
     private String message() throws Exception {

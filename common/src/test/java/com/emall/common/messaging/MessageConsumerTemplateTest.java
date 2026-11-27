@@ -2,6 +2,9 @@ package com.emall.common.messaging;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OrderEventPayload;
@@ -9,10 +12,15 @@ import com.emall.common.event.OutboxEvent;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import com.emall.common.metrics.BusinessMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 class MessageConsumerTemplateTest {
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
@@ -99,6 +107,26 @@ class MessageConsumerTemplateTest {
         assertThatThrownBy(() -> template.consume(malformed, EventTypes.ORDER_PAID, event -> handled.incrementAndGet()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("orderId");
         assertThat(handled).hasValue(0);
+    }
+
+    @Test
+    void shouldApplyTimeoutToBusinessAndFailureTransactions() {
+        PlatformTransactionManager manager = mock(PlatformTransactionManager.class);
+        List<Integer> timeouts = new ArrayList<>();
+        when(manager.getTransaction(any(TransactionDefinition.class))).thenAnswer(call -> {
+            TransactionDefinition definition = call.getArgument(0);
+            assertThat(definition.getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            timeouts.add(definition.getTimeout());
+            return new SimpleTransactionStatus();
+        });
+        MessageConsumerTemplate bounded = new MessageConsumerTemplate(objectMapper, repository, BusinessMetrics.noop(),
+                4, "bounded", manager, new InMemoryAggregateVersionGuard(), 3);
+
+        assertThatThrownBy(() -> bounded.consume(event("bounded-event", 1), EventTypes.ORDER_PAID, event -> {
+            throw new IllegalStateException("local persistence failed");
+        })).hasMessageContaining("local persistence failed");
+
+        assertThat(timeouts).containsExactly(3, 3);
     }
 
     private String message(String eventType) throws Exception {

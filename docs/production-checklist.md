@@ -88,3 +88,31 @@
   保存 MySQL、Redis、Kafka、Elasticsearch 和下单支付、补偿等链路的执行结果，核对跳过项及原因。
 - [ ] 预生产容量与故障验收：按[容量验证说明](capacity-verification.md)记录流量模型、长时间稳定性、
   多可用区及多区域恢复结果；关联镜像版本、部署配置、数据规模和原始报告后才能确认目标达标。
+
+### P0-05 支付消费事务复核
+
+2026-11-27 复核发现历史完成标记遗漏了支付消息消费者的外层事务，以下单独记录修复和验证边界：
+
+- [x] 支付消费者只在本地事务中保存待确认意图、消息处理状态和聚合版本；路由及所有权检查位于事务前。
+- [x] 支付、取消先持久化处理方向再调用下游；CAS 比较状态及待重试原因，旧任务不能覆盖相反方向。
+- [x] 编排入口拒绝已有数据库事务；消费事务及失败记录事务直接配置本地事务超时预算，默认 3 秒。
+- [x] 新增事务契约覆盖消息记录失败回滚、重启补偿、下游不可用、取消冲突、旧快照更新拒绝、
+  支付取消同时读取旧状态后的竞争、订单与 Outbox 原子提交、外层事务误用。
+- [ ] 在 Docker 环境执行同一组 MySQL 契约和生产 Flyway 迁移，保留未跳过的报告。
+- [ ] 在真实 Kafka、RPC 和分片部署下验证重投、节点退出与补偿恢复；确认事务时长及连接占用预算。
+
+H2 验证入口为
+[PaymentEventConsumerTransactionIT](../order/src/test/java/com/emall/order/messaging/PaymentEventConsumerTransactionIT.java)，
+真实 MySQL 验证入口为
+[PaymentEventConsumerMySqlIT](../order/src/test/java/com/emall/order/messaging/PaymentEventConsumerMySqlIT.java)。
+H2 使用测试表结构，MySQL 使用生产迁移；本地测试通过不等于 MySQL、消息中间件及生产容量验收通过。
+
+本次验证命令：
+
+```powershell
+mvn -pl order -am verify '-DskipITs=false' '-Dit.test=PaymentEventConsumer*IT' '-Dfailsafe.failIfNoSpecifiedTests=false'
+```
+
+2026-11-27 结果：构建、Checkstyle 和 240 项单元测试通过（`common` 188、`governance` 6、`order` 46）；
+8 项 H2 事务集成测试通过，8 项 MySQL 测试因没有可用的 Docker 环境而跳过。本命令只选择支付消费集成测试，
+不代表全工程集成测试已执行。发布验收必须增加 `-Demall.integration.require-docker=true`，并完成上面的真实链路检查。

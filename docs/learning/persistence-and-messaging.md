@@ -89,9 +89,16 @@ Kafka 已接收消息、数据库尚未记录成功时进程退出，仍可能�
 独立失败事务避免“业务回滚连失败次数也一起回滚”。但它只处理数据库状态，Kafka 重投与 DLT 行为还要结合
 监听容器错误处理配置和真实 Kafka 测试判断。
 
-特别注意：模板在事务内调用 `handler.accept(event)`。当前 `PaymentEventConsumer` 的 handler 会进入 `OrderService.pay`，
-因此不能仅因 `pay` 方法没有 `@Transactional` 就断言该路径的下游调用在事务外。
-阅读任何带远程调用的 handler，都需要检查整个调用栈及传播行为，不能把模板当成所有流程都适用的短事务封装。
+模板在事务内调用 `handler.accept(event)`，因此 handler 只能做本地数据库工作。
+`PaymentEventConsumer` 在进入模板前完成路由和所有权检查，handler 调用 `deferPaymentConfirmation`，
+将订单转为待确认状态，与消费记录、聚合版本在同一事务中提交。消息已处理表示确认意图已经持久化，不表示订单已经支付完成。
+消费业务事务和独立失败记录事务都使用 `emall.order.local-transaction-timeout-seconds` 的预算，默认 3 秒，范围 1～30 秒；
+不能指望加入已有事务的内层 `REQUIRED` 模板重新设置外层超时。
+
+`OrderCompensationJob` 随后在事务外确认库存和优惠券，再用短事务写入 `PAID` 和 Outbox。
+任务中断或下游不可用时，待确认状态保留，后续任务可以继续处理；下游确认接口仍需幂等。
+支付和取消都必须先通过条件更新确定处理方向，CAS 同时比较状态和待重试原因，防止旧任务覆盖新方向。
+`pay`、`cancel`、`retryPending` 等编排入口还会拒绝已有数据库事务，不能仅靠缺少 `@Transactional` 推断事务边界。
 
 ## 验证入口
 
@@ -102,6 +109,8 @@ Kafka 已接收消息、数据库尚未记录成功时进程退出，仍可能�
 | 发布分支及异步结果处理 | [OutboxPublisherSupportTest](../../common/src/test/java/com/emall/common/outbox/OutboxPublisherSupportTest.java) |
 | 真实 Kafka 发布 | [KafkaOutboxPublisherIT](../../common/src/test/java/com/emall/common/integration/KafkaOutboxPublisherIT.java) |
 | 消费成功、回滚和失败记录 | [MessageConsumerTransactionIT](../../common/src/test/java/com/emall/common/integration/MessageConsumerTransactionIT.java) |
+| 订单消费、重启恢复与支付取消竞争（H2） | [PaymentEventConsumerTransactionIT](../../order/src/test/java/com/emall/order/messaging/PaymentEventConsumerTransactionIT.java) |
+| 同一组事务契约与生产迁移（MySQL） | [PaymentEventConsumerMySqlIT](../../order/src/test/java/com/emall/order/messaging/PaymentEventConsumerMySqlIT.java) |
 | MySQL 库存并发与模式切换 | [InventoryRepositoryIT](../../inventory/src/test/java/com/emall/inventory/repository/InventoryRepositoryIT.java) |
 
 Mock Mapper 测试不能证明 SQL 在 MySQL 上正确；真实组件测试也不能单独证明生产容量。

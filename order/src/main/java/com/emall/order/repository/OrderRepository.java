@@ -18,7 +18,7 @@ public interface OrderRepository {
 
     Optional<Long> findRouteUserIdByRequestId(String requestId);
 
-    boolean updateStatus(long orderId, OrderStatus expectedStatus, Order order);
+    boolean updateStatus(Order expected, Order order);
 
     List<Order> findByStatus(OrderStatus status, int limit);
 }

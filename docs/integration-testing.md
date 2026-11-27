@@ -16,6 +16,9 @@
 ## 当前覆盖
 
 - `common`：MySQL 事务、Kafka Outbox/DLT、Redis 原语、Snowflake worker 租约、分片路由与路由索引。
+- `order`：支付消费意图与消费记录原子提交、失败回滚、重启补偿、下游事务边界、支付取消竞争、订单与 Outbox 原子更新。
+  `PaymentEventConsumerTransactionIT` 在 H2 上运行；`PaymentEventConsumerMySqlIT` 使用 MySQL 8.4 和生产 Flyway
+  迁移运行同一组事务契约。前者不依赖 Docker，但不能替代后者及真实 Kafka、RPC、分片部署验证。
 - `smoke`：带真实身份令牌的下单支付闭环、补偿恢复、对账、可观测、网关路由、幂等和内部操作安全。
 - `chaos`：混沌清单、Kubernetes 清单、Docker Compose 拓扑、可观测配置、安全和灰度清单。
 - 订单、支付、身份、库存、营销等核心模块使用行为测试验证权限边界、资金安全、Saga、资源回收和并发限制；
@@ -55,5 +58,6 @@ mvn -pl smoke -DskipITs=false verify
 
 ## 本地限制
 
-当前机器如果 Docker Desktop 未启动，Testcontainers 测试会自动跳过。此时 `mvn verify -DskipITs=false`
+Docker 未安装、未启动或当前进程无法连接 daemon 时，非强制模式的 Testcontainers 测试可能被跳过。此时
+`mvn verify -DskipITs=false`
 仍然可以通过，但不能说明真实 MySQL、Redis、Kafka 集成路径已经执行；发布门禁必须以具备 Docker 的 CI 结果为准。

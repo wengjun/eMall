@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class OrderService {
@@ -126,6 +127,7 @@ public class OrderService {
 
     public Order create(String requestId, long userId, long skuId, int quantity, OrderClientContext clientContext,
             ClientTrustContext trustContext) {
+        requireNoAmbientTransaction();
         OrderClientContext safeContext = clientContext == null ? OrderClientContext.webDefault() : clientContext;
         ClientTrustContext safeTrustContext = normalizeTrustContext(trustContext, userId, safeContext);
         identityAccessGuard.requireAccess(safeTrustContext, userId, "order:create", "user:" + userId);
@@ -180,92 +182,95 @@ public class OrderService {
     }
 
     public Order pay(long orderId) {
+        requireNoAmbientTransaction();
         return shardRoutingOperations.execute("order_record", orderRouteKey(orderId), () -> payInShard(orderId));
     }
 
     private Order payInShard(long orderId) {
-        ownershipGuard.checkWrite("order", orderId);
-        Order order = get(orderId);
+        Order order = findInCurrentShard(orderId);
+        ownershipGuard.checkWrite("order", order.userId());
+        Order pending = claimPaymentConfirmation(order);
+        return pending.status() == OrderStatus.PAID ? pending : payAfterRetry(pending);
+    }
+
+    // The caller must establish the shard and check ownership before opening the
+    // message transaction.
+    public Order deferPaymentConfirmation(long orderId) {
+        return claimPaymentConfirmation(findInCurrentShard(orderId));
+    }
+
+    private Order claimPaymentConfirmation(Order order) {
         if (order.status() == OrderStatus.PAID) {
+            return order;
+        }
+        if (isPendingConfirmation(order)) {
             return order;
         }
         if (order.status() != OrderStatus.CREATED) {
             throw new BusinessException(ErrorCode.CONFLICT, "order cannot be paid from " + order.status());
         }
-        InventoryReservation reservation = inventoryClient.confirm(order.inventoryReservationId());
-        if (reservation == null || !reservation.confirmed()) {
-            Order pending = order.markPendingRetry("inventory confirm pending");
-            return persistTransition("pay-pending-inventory", order, OrderStatus.CREATED, pending, null);
+        Order pending = persistTransition("defer-payment-confirmation", order,
+                order.markPendingRetry("payment confirm pending"), null);
+        if (pending.status() != OrderStatus.PAID && !isPendingConfirmation(pending)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "order changed before payment confirmation was recorded");
         }
-        if (!marketingClient.confirmCoupon(order.requestId(), order.couponId(), order.orderId())) {
-            Order pending = order.markPendingRetry("coupon confirm pending");
-            return persistTransition("pay-pending-coupon", order, OrderStatus.CREATED, pending, null);
-        }
-        Order paid = order.markPaid();
-        Order persisted = persistTransition("pay", order, OrderStatus.CREATED, paid, EventTypes.ORDER_PAID);
-        if (persisted.equals(paid)) {
-            businessMetrics.increment(BusinessMetricNames.ORDER_PAID, "channel", order.channel());
-        }
-        return persisted;
+        return pending;
     }
 
     public Order cancel(long orderId) {
+        requireNoAmbientTransaction();
         return shardRoutingOperations.execute("order_record", orderRouteKey(orderId), () -> cancelInShard(orderId));
     }
 
     private Order cancelInShard(long orderId) {
-        ownershipGuard.checkWrite("order", orderId);
-        Order order = get(orderId);
+        Order order = findInCurrentShard(orderId);
+        ownershipGuard.checkWrite("order", order.userId());
         if (order.status() == OrderStatus.CANCELLED || order.status() == OrderStatus.CLOSED) {
             return order;
         }
-        if (order.status() == OrderStatus.PAID) {
-            throw new BusinessException(ErrorCode.CONFLICT, "paid order requires refund flow");
+        if (order.status() == OrderStatus.PAID || isPendingConfirmation(order)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "paid or confirming order requires refund flow");
         }
-        InventoryReservation reservation = inventoryClient.release(order.inventoryReservationId());
-        if (reservation == null || !reservation.released()) {
-            Order pending = order.markPendingRetry("inventory release pending");
-            return persistTransition("cancel-pending-inventory", order, order.status(), pending, null);
+        if (isPendingRelease(order)) {
+            return cancelAfterRetry(order);
         }
-        if (!marketingClient.releaseCoupon(order.requestId(), order.couponId(), order.orderId())) {
-            Order pending = order.markPendingRetry("coupon release pending");
-            return persistTransition("cancel-pending-coupon", order, order.status(), pending, null);
+        Order pending = persistTransition("defer-cancellation", order,
+                order.markPendingRetry("inventory release pending"), null);
+        if (pending.status() == OrderStatus.CANCELLED || pending.status() == OrderStatus.CLOSED) {
+            return pending;
         }
-        Order cancelled = order.markCancelled();
-        Order persisted = persistTransition("cancel", order, order.status(), cancelled, EventTypes.ORDER_CANCELLED);
-        if (persisted.equals(cancelled)) {
-            businessMetrics.increment(BusinessMetricNames.ORDER_CANCELLED, "channel", order.channel());
+        if (!isPendingRelease(pending)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "order changed before cancellation was recorded");
         }
-        return persisted;
+        return cancelAfterRetry(pending);
     }
 
     public Order retryPending(long orderId) {
+        requireNoAmbientTransaction();
         return shardRoutingOperations.execute("order_record", orderRouteKey(orderId),
                 () -> retryPendingInShard(orderId));
     }
 
     private Order retryPendingInShard(long orderId) {
-        ownershipGuard.checkWrite("order", orderId);
-        Order order = get(orderId);
+        Order order = findInCurrentShard(orderId);
+        ownershipGuard.checkWrite("order", order.userId());
         if (order.status() != OrderStatus.PENDING_RETRY) {
             return order;
         }
-        String reason = order.failureReason() == null ? "" : order.failureReason();
-        if (reason.contains("confirm")) {
+        if (isPendingConfirmation(order)) {
             return payAfterRetry(order);
         }
-        if (reason.contains("release")) {
+        if (isPendingRelease(order)) {
             return cancelAfterRetry(order);
         }
         InventoryReservation reservation = inventoryClient
                 .reserve(new ReserveInventoryRequest(order.inventoryReservationId(), order.skuId(), order.quantity()));
         if (reservation.reserved()) {
             Order created = order.markCreated();
-            return persistTransition("retry-reserve", order, OrderStatus.PENDING_RETRY, created,
-                    EventTypes.ORDER_CREATED);
+            return persistTransition("retry-reserve", order, created, EventTypes.ORDER_CREATED);
         }
         Order pending = order.markPendingRetry(reservation.reason());
-        return persistTransition("retry-pending", order, OrderStatus.PENDING_RETRY, pending, null);
+        return persistTransition("retry-pending", order, pending, null);
     }
 
     private Order validateIdempotentCreate(Order existing, long userId, long skuId, int quantity,
@@ -289,11 +294,11 @@ public class OrderService {
         InventoryReservation reservation = inventoryClient.confirm(order.inventoryReservationId());
         if (reservation != null && reservation.confirmed()) {
             if (!marketingClient.confirmCoupon(order.requestId(), order.couponId(), order.orderId())) {
-                return order;
+                return persistTransition("pay-pending-coupon", order, order.markPendingRetry("coupon confirm pending"),
+                        null);
             }
             Order paid = order.markPaid();
-            Order persisted =
-                    persistTransition("retry-pay", order, OrderStatus.PENDING_RETRY, paid, EventTypes.ORDER_PAID);
+            Order persisted = persistTransition("retry-pay", order, paid, EventTypes.ORDER_PAID);
             if (persisted.equals(paid)) {
                 businessMetrics.increment(BusinessMetricNames.ORDER_PAID, "channel", order.channel());
             }
@@ -309,8 +314,7 @@ public class OrderService {
                 return order;
             }
             Order cancelled = order.markCancelled();
-            Order persisted = persistTransition("retry-cancel", order, OrderStatus.PENDING_RETRY, cancelled,
-                    EventTypes.ORDER_CANCELLED);
+            Order persisted = persistTransition("retry-cancel", order, cancelled, EventTypes.ORDER_CANCELLED);
             if (persisted.equals(cancelled)) {
                 businessMetrics.increment(BusinessMetricNames.ORDER_CANCELLED, "channel", order.channel());
             }
@@ -319,17 +323,37 @@ public class OrderService {
         return order;
     }
 
-    private Order persistTransition(String operation, Order current, OrderStatus expectedStatus, Order next,
-            String eventType) {
+    private Order persistTransition(String operation, Order current, Order next, String eventType) {
         return localTransaction.execute(operation, () -> {
-            if (!orderRepository.updateStatus(current.orderId(), expectedStatus, next)) {
-                return get(current.orderId());
+            if (!orderRepository.updateStatus(current, next)) {
+                return findInCurrentShard(current.orderId());
             }
             if (eventType != null) {
                 appendEvent(next, eventType);
             }
             return next;
         });
+    }
+
+    private Order findInCurrentShard(long orderId) {
+        return orderRepository.findById(orderId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found"));
+    }
+
+    private boolean isPendingConfirmation(Order order) {
+        return order.status() == OrderStatus.PENDING_RETRY && order.failureReason() != null
+                && order.failureReason().contains("confirm");
+    }
+
+    private boolean isPendingRelease(Order order) {
+        return order.status() == OrderStatus.PENDING_RETRY && order.failureReason() != null
+                && order.failureReason().contains("release");
+    }
+
+    private void requireNoAmbientTransaction() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("order orchestration must run outside a database transaction");
+        }
     }
 
     private void appendEvent(Order order, String eventType) {

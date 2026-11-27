@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.order.domain.Order;
 import com.emall.order.domain.OrderClientContext;
 import com.emall.order.domain.OrderClientType;
@@ -90,6 +91,33 @@ class MybatisPlusOrderRepositoryTest {
         assertThat(order.clientType()).isEqualTo(OrderClientType.APP);
         assertThat(order.deviceId()).isEqualTo("ios-device-001");
         assertThat(order.channel()).isEqualTo("ios-app");
+    }
+
+    @Test
+    void shouldComparePendingDirectionAsWellAsStatus() {
+        Order pending =
+                newOrder(10001L, "pending-cas", OrderClientType.WEB).markPendingRetry("inventory release pending");
+        when(orderMapper.update(isNull(), anyWrapper())).thenAnswer(call -> {
+            UpdateWrapper<OrderEntity> wrapper = call.getArgument(1);
+            assertThat(wrapper.getSqlSegment()).contains("order_id", "status", "failure_reason");
+            assertThat(wrapper.getParamNameValuePairs().values()).contains(10001L, "PENDING_RETRY",
+                    "inventory release pending");
+            return 1;
+        });
+
+        assertThat(repository.updateStatus(pending, pending.markCancelled())).isTrue();
+    }
+
+    @Test
+    void shouldCompareNullReasonWhenClaimingCreatedOrder() {
+        Order created = newOrder(10001L, "created-cas", OrderClientType.WEB);
+        when(orderMapper.update(isNull(), anyWrapper())).thenAnswer(call -> {
+            UpdateWrapper<OrderEntity> wrapper = call.getArgument(1);
+            assertThat(wrapper.getSqlSegment()).contains("failure_reason IS NULL");
+            return 0;
+        });
+
+        assertThat(repository.updateStatus(created, created.markPendingRetry("payment confirm pending"))).isFalse();
     }
 
     private static Order newOrder(long orderId, String requestId, OrderClientType clientType) {

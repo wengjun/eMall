@@ -87,12 +87,19 @@ public class MybatisPlusOrderRepository implements OrderRepository {
     }
 
     @Override
-    public boolean updateStatus(long orderId, OrderStatus expectedStatus, Order order) {
+    public boolean updateStatus(Order expected, Order order) {
         OrderEntity entity = toEntity(order);
-        return orderMapper.update(null,
-                new UpdateWrapper<OrderEntity>().set("status", entity.getStatus())
-                        .set("failure_reason", entity.getFailureReason()).set("updated_at", entity.getUpdatedAt())
-                        .eq("order_id", orderId).eq("status", expectedStatus.name())) == 1;
+        UpdateWrapper<OrderEntity> update = new UpdateWrapper<OrderEntity>().set("status", entity.getStatus())
+                .set("failure_reason", entity.getFailureReason()).set("updated_at", entity.getUpdatedAt())
+                .eq("order_id", expected.orderId()).eq("status", expected.status().name());
+        // Pending payment and cancellation share a status but must never overwrite each
+        // other.
+        if (expected.failureReason() == null) {
+            update.isNull("failure_reason");
+        } else {
+            update.eq("failure_reason", expected.failureReason());
+        }
+        return orderMapper.update(null, update) == 1;
     }
 
     @Override

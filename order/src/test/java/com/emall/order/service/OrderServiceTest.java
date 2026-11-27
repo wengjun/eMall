@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class OrderServiceTest {
     private final InMemoryOutboxRepository outboxRepository = new InMemoryOutboxRepository();
@@ -129,6 +130,68 @@ class OrderServiceTest {
     }
 
     @Test
+    void shouldPersistPaymentIntentWithoutCallingDownstreamAndRecoverIdempotently() {
+        Order created = orderService.create("deferred-payment", 70001L, 30001L, 1);
+
+        Order pending = orderService.deferPaymentConfirmation(created.orderId());
+        assertThat(orderService.deferPaymentConfirmation(created.orderId())).isEqualTo(pending);
+        assertThat(pending.status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(inventoryClient.confirmedRequestId).isNull();
+        assertThatThrownBy(() -> orderService.cancel(created.orderId())).hasMessageContaining("refund flow");
+        assertThat(inventoryClient.releasedRequestId).isNull();
+
+        assertThat(orderService.retryPending(created.orderId()).status()).isEqualTo(OrderStatus.PAID);
+        assertThat(orderService.pay(created.orderId()).status()).isEqualTo(OrderStatus.PAID);
+        assertThat(orderService.deferPaymentConfirmation(created.orderId()).status()).isEqualTo(OrderStatus.PAID);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.created", "order.paid");
+    }
+
+    @Test
+    void shouldKeepIntentWhenDownstreamThrowsAfterClaimingPayment() {
+        Order created = orderService.create("payment-timeout", 70001L, 30001L, 1);
+        inventoryClient.confirmFailure = new IllegalStateException("confirmation timed out");
+
+        assertThatThrownBy(() -> orderService.pay(created.orderId())).hasMessageContaining("timed out");
+        assertThat(orderService.get(created.orderId()).failureReason()).isEqualTo("payment confirm pending");
+        assertThatThrownBy(() -> orderService.cancel(created.orderId())).hasMessageContaining("refund flow");
+
+        inventoryClient.confirmFailure = null;
+        assertThat(orderService.retryPending(created.orderId()).status()).isEqualTo(OrderStatus.PAID);
+    }
+
+    @Test
+    void shouldRejectPaymentWhenCancellationHasAlreadyClaimedOrder() {
+        Order created = orderService.create("cancel-timeout", 70001L, 30001L, 1);
+        inventoryClient.releaseFailure = new IllegalStateException("release timed out");
+
+        assertThatThrownBy(() -> orderService.cancel(created.orderId())).hasMessageContaining("timed out");
+        assertThatThrownBy(() -> orderService.deferPaymentConfirmation(created.orderId()))
+                .hasMessageContaining("cannot be paid");
+        assertThatThrownBy(() -> orderService.pay(created.orderId())).hasMessageContaining("cannot be paid");
+        assertThat(inventoryClient.confirmedRequestId).isNull();
+
+        inventoryClient.releaseFailure = null;
+        assertThat(orderService.retryPending(created.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+    }
+
+    @Test
+    void shouldRejectAmbientTransactionsBeforeAnyRemoteWork() {
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertThatThrownBy(() -> orderService.create("ambient", 70001L, 30001L, 1))
+                    .hasMessageContaining("outside a database transaction");
+            assertThatThrownBy(() -> orderService.pay(1L)).hasMessageContaining("outside a database transaction");
+            assertThatThrownBy(() -> orderService.cancel(1L)).hasMessageContaining("outside a database transaction");
+            assertThatThrownBy(() -> orderService.retryPending(1L))
+                    .hasMessageContaining("outside a database transaction");
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        assertThat(inventoryClient.confirmedRequestId).isNull();
+        assertThat(inventoryClient.releasedRequestId).isNull();
+    }
+
+    @Test
     void shouldRejectSameRequestIdWithDifferentCreatePayload() {
         orderService.create("order-request-002", 70001L, 30001L, 1);
 
@@ -174,6 +237,8 @@ class OrderServiceTest {
         private String confirmedRequestId;
         private String releasedRequestId;
         private String reserveStatus = "RESERVED";
+        private RuntimeException confirmFailure;
+        private RuntimeException releaseFailure;
 
         private FakeInventoryClient() {
             super(null, null);
@@ -189,6 +254,9 @@ class OrderServiceTest {
         @Override
         public InventoryReservation confirm(String requestId) {
             confirmedRequestId = requestId;
+            if (confirmFailure != null) {
+                throw confirmFailure;
+            }
             Instant now = Instant.now();
             return new InventoryReservation(requestId, 30001L, 2, "CONFIRMED", null, now, now, now);
         }
@@ -196,6 +264,9 @@ class OrderServiceTest {
         @Override
         public InventoryReservation release(String requestId) {
             releasedRequestId = requestId;
+            if (releaseFailure != null) {
+                throw releaseFailure;
+            }
             Instant now = Instant.now();
             return new InventoryReservation(requestId, 30001L, 1, "RELEASED", null, now, now, now);
         }

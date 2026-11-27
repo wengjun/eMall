@@ -5,6 +5,7 @@ import com.emall.order.domain.OrderStatus;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -54,10 +55,11 @@ public class InMemoryOrderRepository implements OrderRepository {
     }
 
     @Override
-    public boolean updateStatus(long orderId, OrderStatus expectedStatus, Order order) {
+    public boolean updateStatus(Order expected, Order order) {
         AtomicFlag updated = new AtomicFlag();
-        byId.computeIfPresent(orderId, (id, existing) -> {
-            if (existing.status() != expectedStatus) {
+        byId.computeIfPresent(expected.orderId(), (id, existing) -> {
+            if (existing.status() != expected.status()
+                    || !Objects.equals(existing.failureReason(), expected.failureReason())) {
                 return existing;
             }
             updated.mark();

@@ -1,0 +1,369 @@
+package com.emall.order.messaging;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.emall.common.event.EventTypes;
+import com.emall.common.event.OutboxEvent;
+import com.emall.common.event.PaymentEventPayload;
+import com.emall.common.exception.BusinessException;
+import com.emall.common.id.SnowflakeIdGenerator;
+import com.emall.common.idempotency.IdempotencyService;
+import com.emall.common.idempotency.InMemoryIdempotencyRepository;
+import com.emall.common.messaging.AggregateVersionRecordMapper;
+import com.emall.common.messaging.MybatisPlusAggregateVersionGuard;
+import com.emall.common.messaging.MybatisPlusProcessedMessageRepositorySupport;
+import com.emall.common.messaging.ProcessedMessageRecordMapper;
+import com.emall.common.messaging.ProcessedMessageRepository;
+import com.emall.common.metrics.BusinessMetrics;
+import com.emall.common.outbox.OutboxRepository;
+import com.emall.common.region.OwnershipGuard;
+import com.emall.common.sharding.ShardRouteIndex;
+import com.emall.common.sharding.ShardRoutingOperations;
+import com.emall.common.task.InMemoryDistributedTaskLock;
+import com.emall.common.task.PartitionedShardWorkCoordinator;
+import com.emall.common.trust.IdentityAccessGuard;
+import com.emall.common.trust.RiskGuard;
+import com.emall.order.domain.Order;
+import com.emall.order.domain.OrderClientType;
+import com.emall.order.domain.OrderStatus;
+import com.emall.order.integration.InventoryClient;
+import com.emall.order.integration.InventoryClient.InventoryReservation;
+import com.emall.order.integration.MarketingClient;
+import com.emall.order.integration.PricingClient;
+import com.emall.order.job.OrderCompensationJob;
+import com.emall.order.repository.MybatisPlusOrderRepository;
+import com.emall.order.repository.MybatisPlusOutboxRepository;
+import com.emall.order.repository.OrderMapper;
+import com.emall.order.repository.OrderOutboxEventMapper;
+import com.emall.order.repository.OrderRouteMapper;
+import com.emall.order.saga.OrderSagaCoordinator;
+import com.emall.order.service.OrderService;
+import com.emall.order.service.OrderSubmissionGuard;
+import com.emall.order.transaction.OrderLocalTransaction;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+abstract class PaymentConsumerTransactionContract {
+    private static final long ORDER_ID = 90001L;
+    private static final long USER_ID = 70001L;
+    private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
+    private final InventoryClient inventory = mock(InventoryClient.class);
+    private final MarketingClient marketing = mock(MarketingClient.class);
+    private final ShardRoutingOperations routing = ShardRoutingOperations.noop();
+    private final AtomicBoolean unavailable = new AtomicBoolean();
+    private JdbcTemplate jdbc;
+    private DataSourceTransactionManager transactionManager;
+    private MybatisPlusOrderRepository orders;
+    private OutboxRepository outbox;
+    private ProcessedMessageRepository processed;
+    private AggregateVersionRecordMapper versionMapper;
+    private OrderLocalTransaction localTransaction;
+    private OrderService service;
+
+    protected abstract DataSource dataSource();
+
+    @BeforeEach
+    void configurePersistence() throws Exception {
+        DataSource dataSource = dataSource();
+        jdbc = new JdbcTemplate(dataSource);
+        for (String table : List.of("processed_message", "consumed_aggregate_version", "order_record", "outbox_event",
+                "outbox_aggregate_sequence")) {
+            jdbc.update("DELETE FROM " + table);
+        }
+        transactionManager = new DataSourceTransactionManager(dataSource);
+        MybatisConfiguration configuration = new MybatisConfiguration();
+        configuration.addMapper(OrderMapper.class);
+        configuration.addMapper(OrderRouteMapper.class);
+        configuration.addMapper(OrderOutboxEventMapper.class);
+        configuration.addMapper(ProcessedMessageRecordMapper.class);
+        configuration.addMapper(AggregateVersionRecordMapper.class);
+        MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
+        factory.setDataSource(dataSource);
+        factory.setConfiguration(configuration);
+        SqlSessionTemplate session = new SqlSessionTemplate(factory.getObject());
+        orders = spy(new MybatisPlusOrderRepository(session.getMapper(OrderMapper.class),
+                session.getMapper(OrderRouteMapper.class)));
+        outbox = spy(new MybatisPlusOutboxRepository(session.getMapper(OrderOutboxEventMapper.class), json));
+        processed = spy(new MybatisPlusProcessedMessageRepositorySupport(
+                session.getMapper(ProcessedMessageRecordMapper.class)) {
+        });
+        versionMapper = session.getMapper(AggregateVersionRecordMapper.class);
+        DefaultListableBeanFactory beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("transactionManager", transactionManager);
+        localTransaction = new OrderLocalTransaction(beans.getBeanProvider(PlatformTransactionManager.class),
+                beans.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), 3);
+        when(inventory.confirm(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "CONFIRMED"));
+        when(inventory.release(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
+        when(marketing.confirmCoupon(anyString(), anyString(), anyLong())).thenAnswer(call -> {
+            assertOutsideTransaction();
+            return true;
+        });
+        when(marketing.releaseCoupon(anyString(), anyString(), anyLong())).thenAnswer(call -> {
+            assertOutsideTransaction();
+            return true;
+        });
+        service = newService();
+        Instant now = Instant.now();
+        orders.save(new Order(ORDER_ID, "payment-contract", USER_ID, 30001L, 1, OrderClientType.WEB, "browser", "web",
+                new BigDecimal("99.00"), new BigDecimal("99.00"), BigDecimal.ZERO, new BigDecimal("99.00"), "CNY", 1L,
+                "coupon-1", "reservation-1", OrderStatus.CREATED, null, now, now));
+    }
+
+    @Test
+    void commitsIntentAndReceiptThenRecoversAfterConsumerRestart() throws Exception {
+        consumer(service).onPaymentEvent(message());
+        consumer(newService()).onPaymentEvent(message());
+
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(messageStatus()).isEqualTo("PROCESSED");
+        verify(inventory, never()).confirm(anyString());
+        verify(marketing, never()).confirmCoupon(anyString(), anyString(), anyLong());
+
+        assertThat(runRecovery(newService())).isEqualTo(1);
+        assertThat(runRecovery(newService())).isZero();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(count("outbox_event")).isEqualTo(1);
+        verify(inventory, times(1)).confirm("reservation-1");
+    }
+
+    @Test
+    void rollsBackIntentAndVersionWhenReceiptWriteFailsAndAllowsRedelivery() throws Exception {
+        AtomicBoolean failOnce = new AtomicBoolean(true);
+        doAnswer(call -> {
+            call.callRealMethod();
+            if (failOnce.getAndSet(false)) {
+                throw new IllegalStateException("receipt persistence failed");
+            }
+            return null;
+        }).when(processed).markProcessed(anyString());
+
+        assertThatThrownBy(() -> consumer(service).onPaymentEvent(message()))
+                .hasMessageContaining("receipt persistence failed");
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(messageStatus()).isEqualTo("FAILED");
+        assertThat(count("consumed_aggregate_version")).isZero();
+        verify(inventory, never()).confirm(anyString());
+
+        consumer(newService()).onPaymentEvent(message());
+        assertThat(messageStatus()).isEqualTo("PROCESSED");
+        assertThat(count("consumed_aggregate_version")).isEqualTo(1);
+        runRecovery(newService());
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+    }
+
+    @Test
+    void retainsDurableIntentDuringOutageAndRejectsCancellation() throws Exception {
+        unavailable.set(true);
+        consumer(service).onPaymentEvent(message());
+        runRecovery(service);
+
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThatThrownBy(() -> service.cancel(ORDER_ID)).hasMessageContaining("refund flow");
+        verify(inventory, never()).release(anyString());
+        assertThat(count("outbox_event")).isZero();
+
+        unavailable.set(false);
+        runRecovery(newService());
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+    }
+
+    @Test
+    void doesNotAcknowledgePaymentForCancelledOrder() {
+        service.cancel(ORDER_ID);
+
+        assertThatThrownBy(() -> consumer(service).onPaymentEvent(message())).hasMessageContaining("cannot be paid");
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(messageStatus()).isEqualTo("FAILED");
+        assertThat(count("consumed_aggregate_version")).isZero();
+        verify(inventory, never()).confirm(anyString());
+    }
+
+    @Test
+    void stalePendingSnapshotCannotOverwriteNewCancellationDirection() {
+        Order initial = currentOrder();
+        Order reservePending = initial.markPendingRetry("inventory reserve pending");
+        assertThat(orders.updateStatus(initial, reservePending)).isTrue();
+        assertThat(orders.updateStatus(reservePending, reservePending.markPendingRetry("inventory release pending")))
+                .isTrue();
+
+        assertThat(orders.updateStatus(reservePending, reservePending.markCreated())).isFalse();
+        assertThat(currentOrder().failureReason()).isEqualTo("inventory release pending");
+    }
+
+    @Test
+    void onlyOneDirectionCanCallDownstreamWhenPaymentRacesCancellation() throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch snapshotsReady = new CountDownLatch(2);
+        AtomicInteger reads = new AtomicInteger();
+        doAnswer(call -> {
+            Object snapshot = call.callRealMethod();
+            if (reads.getAndIncrement() < 2) {
+                snapshotsReady.countDown();
+                assertThat(snapshotsReady.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return snapshot;
+        }).when(orders).findById(ORDER_ID);
+        try {
+            var payment = executor.submit(() -> attempt(start, () -> service.pay(ORDER_ID)));
+            var cancellation = executor.submit(() -> attempt(start, () -> service.cancel(ORDER_ID)));
+            start.countDown();
+            assertThat(List.of(payment.get(10, TimeUnit.SECONDS), cancellation.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+            if (currentOrder().status() == OrderStatus.PAID) {
+                verify(inventory, times(1)).confirm("reservation-1");
+                verify(inventory, never()).release(anyString());
+            } else {
+                assertThat(currentOrder().status()).isEqualTo(OrderStatus.CANCELLED);
+                verify(inventory, times(1)).release("reservation-1");
+                verify(inventory, never()).confirm(anyString());
+            }
+            assertThat(count("outbox_event")).isEqualTo(1);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void rollsBackPaidStateAndOutboxTogetherThenRetriesSafely() throws Exception {
+        consumer(service).onPaymentEvent(message());
+        AtomicBoolean failOnce = new AtomicBoolean(true);
+        doAnswer(call -> {
+            Object result = call.callRealMethod();
+            if (failOnce.getAndSet(false)) {
+                throw new IllegalStateException("outbox write failed");
+            }
+            return result;
+        }).when(outbox).save(any(OutboxEvent.class));
+
+        assertThatThrownBy(() -> runRecovery(service)).hasMessageContaining("outbox write failed");
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(count("outbox_event")).isZero();
+        assertThat(count("outbox_aggregate_sequence")).isZero();
+
+        runRecovery(newService());
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(count("outbox_event")).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsOrchestrationInsideRealDatabaseTransaction() {
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            assertThatThrownBy(() -> service.pay(ORDER_ID)).hasMessageContaining("outside a database transaction");
+            assertThatThrownBy(() -> service.cancel(ORDER_ID)).hasMessageContaining("outside a database transaction");
+            assertThatThrownBy(() -> service.retryPending(ORDER_ID))
+                    .hasMessageContaining("outside a database transaction");
+        });
+        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).release(anyString());
+    }
+
+    private boolean attempt(CountDownLatch start, Supplier<Order> action) throws InterruptedException {
+        assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+        try {
+            action.get();
+            return true;
+        } catch (BusinessException conflict) {
+            return false;
+        }
+    }
+
+    private OrderService newService() {
+        return new OrderService(orders, outbox, new SnowflakeIdGenerator(3), inventory, mock(PricingClient.class),
+                marketing, routing, OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(),
+                RiskGuard.noop(),
+                new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(), Duration.ofSeconds(30),
+                        Duration.ofDays(1)),
+                OrderSubmissionGuard.noop(), ShardRouteIndex.local(),
+                OrderSagaCoordinator.local(orders, inventory, marketing), localTransaction);
+    }
+
+    private PaymentEventConsumer consumer(OrderService target) {
+        ShardRouteIndex routes = mock(ShardRouteIndex.class);
+        when(routes.resolveRequired("order-id", Long.toString(ORDER_ID), ORDER_ID)).thenAnswer(call -> {
+            assertOutsideTransaction();
+            return USER_ID;
+        });
+        OwnershipGuard ownership = mock(OwnershipGuard.class);
+        when(ownership.checkWrite("order", USER_ID)).thenAnswer(call -> {
+            assertOutsideTransaction();
+            return null;
+        });
+        return new PaymentEventConsumer(json, target, BusinessMetrics.noop(), processed, 4, transactionManager, routing,
+                routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
+    }
+
+    private int runRecovery(OrderService target) {
+        try (var coordinator = new PartitionedShardWorkCoordinator(routing,
+                new InMemoryDistributedTaskLock(Clock.systemUTC(), "payment-contract"))) {
+            return new OrderCompensationJob(target, coordinator, 1, Duration.ofSeconds(30)).retryPendingOrders(10);
+        }
+    }
+
+    private InventoryReservation reservation(String requestId, String status) {
+        assertOutsideTransaction();
+        if (unavailable.get()) {
+            return null;
+        }
+        Instant now = Instant.now();
+        return new InventoryReservation(requestId, 30001L, 1, status, null, now.plusSeconds(900), now, now);
+    }
+
+    private void assertOutsideTransaction() {
+        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+    }
+
+    private Order currentOrder() {
+        return orders.findById(ORDER_ID).orElseThrow();
+    }
+
+    private String messageStatus() {
+        return jdbc.queryForObject("SELECT status FROM processed_message WHERE message_id = 'payment-contract'",
+                String.class);
+    }
+
+    private int count(String table) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+    }
+
+    private String message() throws Exception {
+        PaymentEventPayload payload =
+                new PaymentEventPayload(80001L, ORDER_ID, USER_ID, new BigDecimal("99.00"), "SUCCEEDED");
+        return json.writeValueAsString(OutboxEvent.create("payment-contract", "Payment", "80001",
+                EventTypes.PAYMENT_SUCCEEDED, "payment", "1.0.0", payload).withAggregateVersion(1));
+    }
+}

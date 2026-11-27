@@ -9,6 +9,7 @@ import com.emall.common.messaging.InMemoryAggregateVersionGuard;
 import com.emall.common.messaging.MessageConsumerTemplate;
 import com.emall.common.messaging.ProcessedMessageRepository;
 import com.emall.common.metrics.BusinessMetrics;
+import com.emall.common.region.OwnershipGuard;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.order.service.OrderService;
@@ -27,12 +28,14 @@ public class PaymentEventConsumer {
     private final ObjectMapper objectMapper;
     private final ShardRoutingOperations shardRoutingOperations;
     private final ShardRouteIndex shardRouteIndex;
+    private final OwnershipGuard ownershipGuard;
 
     public PaymentEventConsumer(ObjectMapper objectMapper, OrderService orderService, BusinessMetrics businessMetrics,
             ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.payment-consumer-max-attempts:4}") int maxAttempts) {
         this(objectMapper, orderService, businessMetrics, processedMessageRepository, maxAttempts, null,
-                ShardRoutingOperations.noop(), ShardRouteIndex.local(), new InMemoryAggregateVersionGuard());
+                ShardRoutingOperations.noop(), ShardRouteIndex.local(), new InMemoryAggregateVersionGuard(),
+                OwnershipGuard.noop(), 3);
     }
 
     @Autowired
@@ -40,13 +43,16 @@ public class PaymentEventConsumer {
             ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.payment-consumer-max-attempts:4}") int maxAttempts,
             PlatformTransactionManager transactionManager, ShardRoutingOperations shardRoutingOperations,
-            ShardRouteIndex shardRouteIndex, AggregateVersionGuard aggregateVersionGuard) {
+            ShardRouteIndex shardRouteIndex, AggregateVersionGuard aggregateVersionGuard, OwnershipGuard ownershipGuard,
+            @Value("${emall.order.local-transaction-timeout-seconds:3}") int transactionTimeoutSeconds) {
         this.orderService = orderService;
         this.objectMapper = objectMapper;
         this.shardRoutingOperations = shardRoutingOperations;
         this.shardRouteIndex = shardRouteIndex;
+        this.ownershipGuard = ownershipGuard;
         this.consumerTemplate = new MessageConsumerTemplate(objectMapper, processedMessageRepository, businessMetrics,
-                maxAttempts, "order-payment-consumer", transactionManager, aggregateVersionGuard);
+                maxAttempts, "order-payment-consumer", transactionManager, aggregateVersionGuard,
+                Math.max(1, Math.min(transactionTimeoutSeconds, 30)));
     }
 
     @KafkaListener(topics = "${emall.events.payment-topic:emall.payment.events}",
@@ -54,17 +60,14 @@ public class PaymentEventConsumer {
     public void onPaymentEvent(String message) throws JsonProcessingException {
         OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
         if (!EventTypes.PAYMENT_SUCCEEDED.equals(event.eventType())) {
-            consumerTemplate.consume(event, EventTypes.PAYMENT_SUCCEEDED, this::markOrderPaid);
             return;
         }
         EventContractRegistry.validate(event);
         long orderId = PaymentEventPayload.from(event).orderId();
         long userId = shardRouteIndex.resolveRequired("order-id", Long.toString(orderId), orderId);
-        shardRoutingOperations.execute("processed_message", userId,
-                () -> consumerTemplate.consume(event, EventTypes.PAYMENT_SUCCEEDED, this::markOrderPaid));
-    }
-
-    private void markOrderPaid(OutboxEvent event) {
-        orderService.pay(PaymentEventPayload.from(event).orderId());
+        ownershipGuard.checkWrite("order", userId);
+        // Keep routing and ownership lookups outside the local consume transaction.
+        shardRoutingOperations.execute("order_record", userId, () -> consumerTemplate.consume(event,
+                EventTypes.PAYMENT_SUCCEEDED, ignored -> orderService.deferPaymentConfirmation(orderId)));
     }
 }
