@@ -103,12 +103,16 @@ public class OrderCreateWorkflow {
                 }
                 promotionQuote = PromotionQuote.none(userId, priceQuote.subtotal());
             }
-            if (!reservation.reserved()) {
+            if (reservation.released()) {
                 saga = sagaCoordinator.advance(saga, OrderSagaStage.RESOURCES_RELEASED, "", requestId);
             }
             Instant now = Instant.now();
-            OrderStatus status = reservation.reserved() ? OrderStatus.CREATED : OrderStatus.PENDING_RETRY;
-            String reason = reservation.reserved() ? null : reservation.reason();
+            OrderStatus status = reservation.reserved()
+                    ? OrderStatus.CREATED
+                    : reservation.released() ? OrderStatus.CANCELLED : OrderStatus.PENDING_RETRY;
+            String reason = reservation.reserved()
+                    ? null
+                    : reservation.released() ? reservation.reason() : "inventory reserve pending";
             PromotionQuote finalPromotionQuote = promotionQuote;
             Order order = localTransaction.execute("create", () -> {
                 Order saved = orderRepository.save(new Order(orderId, requestId, userId, skuId, quantity,
@@ -119,6 +123,8 @@ public class OrderCreateWorkflow {
                 orderRepository.saveRoute(saved.orderId(), saved.requestId(), saved.userId());
                 if (saved.status() == OrderStatus.CREATED) {
                     appendEvent(saved, EventTypes.ORDER_CREATED);
+                } else if (saved.status() == OrderStatus.CANCELLED) {
+                    appendEvent(saved, EventTypes.ORDER_CANCELLED);
                 }
                 return saved;
             });
@@ -127,7 +133,7 @@ public class OrderCreateWorkflow {
             if (order.status() == OrderStatus.CREATED) {
                 businessMetrics.increment(BusinessMetricNames.ORDER_CREATED, "client_type", order.clientType().name(),
                         "channel", order.channel());
-            } else {
+            } else if (order.status() == OrderStatus.PENDING_RETRY) {
                 businessMetrics.increment(BusinessMetricNames.ORDER_PENDING_RETRY, "reason",
                         reason == null ? "unknown" : reason);
             }

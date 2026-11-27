@@ -82,8 +82,7 @@ public class OrderSagaCoordinator {
     public void recover(OrderCreateSaga saga) {
         shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
             OrderCreateSaga current = stateService.require(saga.requestId());
-            if (current.stage() == OrderSagaStage.ORDER_PERSISTED
-                    && orderRepository.findById(current.orderId()).isPresent()) {
+            if (current.stage() == OrderSagaStage.ORDER_PERSISTED && ownsPersistedOrder(current)) {
                 stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
             } else {
                 compensateInShard(current.requestId(), "stale order creation saga");
@@ -97,7 +96,7 @@ public class OrderSagaCoordinator {
         if (current.status() == OrderSagaStatus.COMPLETED || current.status() == OrderSagaStatus.COMPENSATED) {
             return;
         }
-        if (orderRepository.findById(current.orderId()).isPresent()) {
+        if (ownsPersistedOrder(current)) {
             stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
             return;
         }
@@ -124,6 +123,12 @@ public class OrderSagaCoordinator {
         stateService.save(latest.status(OrderSagaStatus.MANUAL_REVIEW,
                 truncate(error + "; inventoryReleased=" + inventoryReleased + "; couponReleased=" + couponReleased),
                 retryAt));
+    }
+
+    private boolean ownsPersistedOrder(OrderCreateSaga saga) {
+        return orderRepository.findById(saga.orderId())
+                .filter(order -> order.userId() == saga.userId() && saga.requestId().equals(order.requestId()))
+                .isPresent();
     }
 
     private boolean releaseInventory(OrderCreateSaga saga) {

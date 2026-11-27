@@ -24,4 +24,7 @@ public class OrderRouteEntity {
 
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
+
+    @TableField("publish_due_at")
+    private LocalDateTime publishDueAt;
 }

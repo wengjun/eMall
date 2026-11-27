@@ -28,24 +28,9 @@ public class MybatisPlusOrderRepository implements OrderRepository {
 
     @Override
     public Order save(Order order) {
-        OrderEntity entity = toEntity(order);
-        try {
-            orderMapper.insert(entity);
-        } catch (DuplicateKeyException ex) {
-            int updated = orderMapper.update(null,
-                    new UpdateWrapper<OrderEntity>().set("unit_price", entity.getUnitPrice())
-                            .set("client_type", entity.getClientType()).set("device_id", entity.getDeviceId())
-                            .set("channel", entity.getChannel()).set("subtotal_amount", entity.getSubtotalAmount())
-                            .set("discount_amount", entity.getDiscountAmount())
-                            .set("payable_amount", entity.getPayableAmount()).set("currency", entity.getCurrency())
-                            .set("price_version", entity.getPriceVersion()).set("coupon_id", entity.getCouponId())
-                            .set("inventory_reservation_id", entity.getInventoryReservationId())
-                            .set("status", entity.getStatus()).set("failure_reason", entity.getFailureReason())
-                            .set("updated_at", entity.getUpdatedAt()).eq("order_id", entity.getOrderId()));
-            if (updated == 0) {
-                return findByRequestId(order.requestId()).orElseThrow(() -> ex);
-            }
-        }
+        // Replays are resolved before creation. A losing insert must roll back its
+        // outbox and route writes.
+        orderMapper.insert(toEntity(order));
         return order;
     }
 
@@ -56,11 +41,22 @@ public class MybatisPlusOrderRepository implements OrderRepository {
         route.setRequestId(requestId);
         route.setUserId(userId);
         route.setCreatedAt(LocalDateTime.now(ZoneOffset.UTC));
+        route.setPublishDueAt(route.getCreatedAt().plusSeconds(5));
         try {
             routeMapper.insert(route);
         } catch (DuplicateKeyException ex) {
-            // The route index is idempotent for retried create requests.
+            OrderRouteEntity current = routeMapper
+                    .selectOne(new QueryWrapper<OrderRouteEntity>().eq("order_id", orderId).last("FOR UPDATE"));
+            if (current == null || current.getUserId() != userId || !requestId.equals(current.getRequestId())) {
+                throw ex;
+            }
         }
+    }
+
+    @Override
+    public void markRoutePublished(long orderId) {
+        routeMapper.update(null, new UpdateWrapper<OrderRouteEntity>().eq("order_id", orderId)
+                .isNotNull("publish_due_at").set("publish_due_at", null));
     }
 
     @Override

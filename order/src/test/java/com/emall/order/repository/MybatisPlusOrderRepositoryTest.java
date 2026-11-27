@@ -41,31 +41,22 @@ class MybatisPlusOrderRepositoryTest {
     }
 
     @Test
-    void shouldUpdateExistingOrderByOrderIdWhenPrimaryKeyAlreadyExists() {
+    void duplicateCreateMustNeverOverwriteAnExistingOrder() {
         Order order = newOrder(10001L, "app-request-001", OrderClientType.APP);
         when(orderMapper.insert(any(OrderEntity.class))).thenThrow(new DuplicateKeyException("duplicate"));
-        when(orderMapper.update(isNull(), anyWrapper())).thenReturn(1);
-
-        Order saved = repository.save(order);
-
-        assertThat(saved).isEqualTo(order);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> repository.save(order))
+                .isInstanceOf(DuplicateKeyException.class);
+        verify(orderMapper, never()).update(isNull(), anyWrapper());
         verify(orderMapper, never()).selectOne(anyWrapper());
     }
 
     @Test
-    void shouldReturnExistingOrderWhenDuplicateRequestRaceLoses() {
-        Order existing = newOrder(10001L, "shared-request-001", OrderClientType.APP);
+    void duplicateRequestMustNotAdoptAnotherOrdersSideEffects() {
         Order competingOrder = newOrder(10002L, "shared-request-001", OrderClientType.WEB);
         when(orderMapper.insert(any(OrderEntity.class))).thenThrow(new DuplicateKeyException("duplicate"));
-        when(orderMapper.update(isNull(), anyWrapper())).thenReturn(0);
-        when(orderMapper.selectOne(anyWrapper())).thenReturn(toEntity(existing));
-
-        Order saved = repository.save(competingOrder);
-
-        assertThat(saved.orderId()).isEqualTo(existing.orderId());
-        assertThat(saved.clientType()).isEqualTo(OrderClientType.APP);
-        assertThat(saved.deviceId()).isEqualTo(OrderClientContext.UNKNOWN_DEVICE);
-        assertThat(saved.channel()).isEqualTo(OrderClientContext.DIRECT_CHANNEL);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> repository.save(competingOrder))
+                .isInstanceOf(DuplicateKeyException.class);
+        verify(orderMapper, never()).selectOne(anyWrapper());
     }
 
     @Test

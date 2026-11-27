@@ -140,32 +140,28 @@ public class OrderService {
         return shardRoutingOperations.execute("order_record", userId, () -> IdempotencyExecutor.execute(
                 idempotencyService, key, "Order", String.valueOf(userId), requestDigest,
                 () -> createIdempotent(requestId, userId, skuId, quantity, safeContext, safeTrustContext),
-                ignored -> replayCreate(requestId),
+                ignored -> validateIdempotentCreate(findByRequestId(requestId), userId, skuId, quantity, safeContext),
                 order -> idempotencyService.digest("orderId=" + order.orderId() + ",status=" + order.status())));
     }
 
     private Order createIdempotent(String requestId, long userId, long skuId, int quantity,
             OrderClientContext safeContext, ClientTrustContext safeTrustContext) {
-        long routeUserId = shardRouteIndex.resolve("order-request", requestId).orElse(userId);
-        return shardRoutingOperations.execute("order_record", routeUserId, () -> {
+        return shardRoutingOperations.execute("order_record", userId, () -> {
             ownershipGuard.checkWrite("order", userId);
             Order order = orderRepository.findByRequestId(requestId)
                     .map(existing -> validateIdempotentCreate(existing, userId, skuId, quantity, safeContext))
-                    .orElseGet(() -> orderCreateWorkflow.create(requestId, userId, skuId, quantity, safeContext,
-                            safeTrustContext));
-            shardRouteIndex.bindUniqueTransactional("order-id", Long.toString(order.orderId()), order.userId());
-            shardRouteIndex.bindUniqueTransactional("order-request", order.requestId(), order.userId());
+                    .orElseGet(() -> {
+                        shardRouteIndex.reserveOwner("order-request", requestId, userId);
+                        return orderCreateWorkflow.create(requestId, userId, skuId, quantity, safeContext,
+                                safeTrustContext);
+                    });
+            shardRouteIndex.publishCommittedUnique("order-id", Long.toString(order.orderId()), order.userId(),
+                    order.createdAt());
+            shardRouteIndex.publishCommittedUnique("order-request", order.requestId(), order.userId(),
+                    order.createdAt());
+            orderRepository.markRoutePublished(order.orderId());
             return order;
         });
-    }
-
-    private Order replayCreate(String requestId) {
-        var routeUserId = shardRouteIndex.resolve("order-request", requestId);
-        if (routeUserId.isPresent()) {
-            return shardRoutingOperations.executeRead("order_record", routeUserId.getAsLong(),
-                    () -> findByRequestId(requestId));
-        }
-        return findByRequestId(requestId);
     }
 
     private Order findByRequestId(String requestId) {
@@ -278,7 +274,10 @@ public class OrderService {
             Order created = order.markCreated();
             return persistTransition("retry-reserve", order, created, EventTypes.ORDER_CREATED);
         }
-        Order pending = order.markPendingRetry(reservation.reason());
+        if (reservation.released()) {
+            return persistTransition("reserve-rejected", order, order.markCancelled(), EventTypes.ORDER_CANCELLED);
+        }
+        Order pending = order.markPendingRetry("inventory reserve pending");
         return persistTransition("retry-pending", order, pending, null);
     }
 
@@ -355,13 +354,12 @@ public class OrderService {
     }
 
     private boolean isPendingConfirmation(Order order) {
-        return order.status() == OrderStatus.PENDING_RETRY && order.failureReason() != null
-                && order.failureReason().contains("confirm");
+        return order.status() == OrderStatus.PENDING_RETRY && ("payment confirm pending".equals(order.failureReason())
+                || "coupon confirm pending".equals(order.failureReason()));
     }
 
     private boolean isPendingRelease(Order order) {
-        return order.status() == OrderStatus.PENDING_RETRY && order.failureReason() != null
-                && order.failureReason().contains("release");
+        return order.status() == OrderStatus.PENDING_RETRY && "inventory release pending".equals(order.failureReason());
     }
 
     private void requireNoAmbientTransaction() {

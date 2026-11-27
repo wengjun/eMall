@@ -23,7 +23,10 @@ public class InMemoryOrderRepository implements OrderRepository {
     private final ConcurrentMap<Long, Long> userIdByOrderId = new ConcurrentHashMap<>();
 
     @Override
-    public Order save(Order order) {
+    public synchronized Order save(Order order) {
+        if (byId.containsKey(order.orderId()) || idByRequest.containsKey(order.requestId())) {
+            throw new org.springframework.dao.DuplicateKeyException("order ID or request ID already exists");
+        }
         byId.put(order.orderId(), order);
         idByRequest.put(order.requestId(), order.orderId());
         userIdByOrderId.put(order.orderId(), order.userId());
@@ -34,6 +37,11 @@ public class InMemoryOrderRepository implements OrderRepository {
     public void saveRoute(long orderId, String requestId, long userId) {
         idByRequest.putIfAbsent(requestId, orderId);
         userIdByOrderId.putIfAbsent(orderId, userId);
+    }
+
+    @Override
+    public void markRoutePublished(long orderId) {
+        // Memory mode has no durable projection queue.
     }
 
     @Override

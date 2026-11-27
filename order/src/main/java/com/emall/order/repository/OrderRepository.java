@@ -10,6 +10,8 @@ public interface OrderRepository {
 
     void saveRoute(long orderId, String requestId, long userId);
 
+    void markRoutePublished(long orderId);
+
     Optional<Order> findById(long orderId);
 
     Optional<Order> findByRequestId(String requestId);

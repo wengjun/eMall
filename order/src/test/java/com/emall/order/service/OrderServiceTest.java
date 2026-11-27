@@ -108,6 +108,25 @@ class OrderServiceTest {
     }
 
     @Test
+    void finalInventoryDenialCancelsExactlyOnceEvenWhenReasonLooksTransient() {
+        inventoryClient.reserveStatus = "REJECTED";
+        var order = orderService.create("out-of-stock", 7L, 3L, 1);
+        assertThat(order.status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(orderService.create("out-of-stock", 7L, 3L, 1).orderId()).isEqualTo(order.orderId());
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.cancelled");
+    }
+
+    @Test
+    void uncertainReservationBecomesTerminalWhenRecoveryReceivesDenial() {
+        inventoryClient.reserveStatus = "UNAVAILABLE";
+        var order = orderService.create("unknown-reservation", 7L, 3L, 1);
+        assertThat(order.status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        inventoryClient.reserveStatus = "REJECTED";
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.cancelled");
+    }
+
+    @Test
     void shouldReleaseCouponAndCreatePendingRetryWhenInventoryReserveFails() {
         FakeInventoryClient failingInventoryClient = new FakeInventoryClient();
         failingInventoryClient.reserveStatus = "UNAVAILABLE";
