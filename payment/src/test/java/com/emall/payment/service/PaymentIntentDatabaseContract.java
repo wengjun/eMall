@@ -18,6 +18,11 @@ import com.emall.payment.channel.ChannelOperationStatus;
 import com.emall.payment.channel.ChannelPaymentResult;
 import com.emall.payment.channel.PaymentChannelClient;
 import com.emall.payment.domain.PaymentStatus;
+import com.emall.payment.domain.PaymentLedgerEntry;
+import com.emall.payment.domain.LedgerDirection;
+import com.emall.payment.repository.MybatisPlusPaymentSettlementRepository;
+import com.emall.payment.repository.PaymentLedgerEntryMapper;
+import com.emall.payment.repository.PaymentRefundOrderMapper;
 import com.emall.payment.integration.OrderClient;
 import com.emall.payment.repository.InMemoryOutboxRepository;
 import com.emall.payment.repository.InMemoryPaymentSettlementRepository;
@@ -40,6 +45,41 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 abstract class PaymentIntentDatabaseContract {
     protected abstract DataSource database();
+
+    @Test
+    void ledgerReplayVerifiesThePostingAndConflictsRollBackTheOtherLeg() throws Exception {
+        var db = database();
+        var repo = settlement(db);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(db));
+        repo.saveLedgerIfAbsent(leg(71, "r1", "1.00"));
+        assertThat(repo.saveLedgerIfAbsent(leg(72, "r1", "1.0")).ledgerId()).isEqualTo(71);
+        assertThatThrownBy(() -> repo.saveLedgerIfAbsent(leg(71, "other", "1.00")))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> tx.executeWithoutResult(t -> {
+            repo.saveLedgerIfAbsent(leg(73, "rolled-back", "1.00"));
+            repo.saveLedgerIfAbsent(leg(74, "r1", "2.00"));
+        })).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(new JdbcTemplate(db).queryForObject(
+                "SELECT COUNT(*) FROM payment_ledger_entry WHERE reference_id = 'rolled-back'", Integer.class))
+                .isZero();
+    }
+
+    private PaymentLedgerEntry leg(long id, String reference, String amount) {
+        return new PaymentLedgerEntry(id, 17, 19, 21, LedgerDirection.CREDIT, "MERCHANT", new BigDecimal(amount), "CNY",
+                "CAPTURE", reference, java.time.Instant.now());
+    }
+
+    private MybatisPlusPaymentSettlementRepository settlement(DataSource db) throws Exception {
+        var config = new MybatisConfiguration();
+        config.addMapper(PaymentLedgerEntryMapper.class);
+        config.addMapper(PaymentRefundOrderMapper.class);
+        var factory = new MybatisSqlSessionFactoryBean();
+        factory.setConfiguration(config);
+        factory.setDataSource(db);
+        var session = new SqlSessionTemplate(factory.getObject());
+        return new MybatisPlusPaymentSettlementRepository(session.getMapper(PaymentRefundOrderMapper.class),
+                session.getMapper(PaymentLedgerEntryMapper.class), null, null);
+    }
 
     @Test
     void competingClientCannotOpenAnotherTradeAndRestartRecoversLostResponse() throws Exception {

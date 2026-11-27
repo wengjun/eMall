@@ -19,6 +19,7 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     private final ConcurrentMap<String, PaymentRefundOrder> refundsByRequest = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, PaymentRefundOrder> refundsById = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PaymentLedgerEntry> ledgerByReference = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, String> ledgerReferencesById = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PaymentChannelStatement> statementsByKey = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, PaymentChannelStatement> statementsById = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, PaymentReconciliationRecord> reconciliationByStatement =
@@ -64,10 +65,19 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     }
 
     @Override
-    public PaymentLedgerEntry saveLedgerIfAbsent(PaymentLedgerEntry entry) {
+    public synchronized PaymentLedgerEntry saveLedgerIfAbsent(PaymentLedgerEntry entry) {
         String key = entry.referenceId() + "|" + entry.accountCode() + "|" + entry.direction();
-        ledgerByReference.putIfAbsent(key, entry);
-        return ledgerByReference.get(key);
+        String previous = ledgerReferencesById.get(entry.ledgerId());
+        if (previous != null && !previous.equals(key)) {
+            throw new org.springframework.dao.DataIntegrityViolationException(
+                    "unexpected ledger primary key collision");
+        }
+        PaymentLedgerEntry existing = ledgerByReference.putIfAbsent(key, entry);
+        if (existing != null) {
+            return existing.requireSamePosting(entry);
+        }
+        ledgerReferencesById.put(entry.ledgerId(), key);
+        return entry;
     }
 
     @Override

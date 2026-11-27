@@ -83,7 +83,20 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
     public PaymentLedgerEntry saveLedgerIfAbsent(PaymentLedgerEntry entry) {
         try {
             ledgerEntryMapper.insert(toEntity(entry));
-        } catch (DuplicateKeyException ignored) {
+        } catch (DuplicateKeyException conflict) {
+            var existing = ledgerEntryMapper.selectOne(new QueryWrapper<PaymentLedgerEntryEntity>()
+                    .eq("reference_id", entry.referenceId()).eq("account_code", entry.accountCode())
+                    .eq("direction", entry.direction().name()).last("FOR UPDATE"));
+            if (existing == null || existing.getLedgerId() != entry.ledgerId()
+                    && ledgerEntryMapper.selectOne(new QueryWrapper<PaymentLedgerEntryEntity>()
+                            .eq("ledger_id", entry.ledgerId()).last("FOR UPDATE")) != null) {
+                throw new org.springframework.dao.DataIntegrityViolationException(
+                        "unexpected ledger primary key collision", conflict);
+            }
+            return new PaymentLedgerEntry(existing.getLedgerId(), existing.getPaymentId(), existing.getOrderId(),
+                    existing.getUserId(), com.emall.payment.domain.LedgerDirection.valueOf(existing.getDirection()),
+                    existing.getAccountCode(), existing.getAmount(), existing.getCurrency(), existing.getBusinessType(),
+                    existing.getReferenceId(), domainTime(existing.getCreatedAt())).requireSamePosting(entry);
         }
         return entry;
     }

@@ -18,6 +18,13 @@ class PaymentIntentTransactionIT extends PaymentIntentDatabaseContract {
         sql.execute("ALTER TABLE payment_order ADD active_order BIGINT GENERATED ALWAYS AS "
                 + "(CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END)");
         sql.execute("CREATE UNIQUE INDEX uk_payment_order_intent ON payment_order(active_order)");
+        sql.execute("""
+                CREATE TABLE payment_ledger_entry (ledger_id BIGINT PRIMARY KEY, payment_id BIGINT,
+                order_id BIGINT, user_id BIGINT, direction VARCHAR(16), account_code VARCHAR(64),
+                amount DECIMAL(18,2), currency VARCHAR(8),
+                business_type VARCHAR(32), reference_id VARCHAR(128), created_at TIMESTAMP(6),
+                UNIQUE(reference_id, account_code, direction))
+                """);
         return db;
     }
 }

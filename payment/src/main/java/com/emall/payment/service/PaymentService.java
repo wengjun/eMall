@@ -645,9 +645,14 @@ public class PaymentService {
 
     private void appendLedger(PaymentOrder payment, LedgerDirection direction, String accountCode, String businessType,
             String referenceId) {
-        settlementRepository.saveLedgerIfAbsent(
-                new PaymentLedgerEntry(idGenerator.nextId(), payment.paymentId(), payment.orderId(), payment.userId(),
-                        direction, accountCode, payment.amount(), "CNY", businessType, referenceId, Instant.now()));
+        try {
+            settlementRepository.saveLedgerIfAbsent(new PaymentLedgerEntry(idGenerator.nextId(), payment.paymentId(),
+                    payment.orderId(), payment.userId(), direction, accountCode, payment.amount(), "CNY", businessType,
+                    referenceId, Instant.now()));
+        } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+            businessMetrics.increment("emall_payment_ledger_conflict", "direction", direction.name());
+            throw ex;
+        }
     }
 
     private PaymentReconciliationRecord buildReconciliationRecord(PaymentChannelStatement statement) {
