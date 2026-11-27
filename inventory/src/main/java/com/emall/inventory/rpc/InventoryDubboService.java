@@ -37,6 +37,11 @@ public class InventoryDubboService implements InventoryRpcService {
         return toView(inventoryService.release(requestId));
     }
 
+    @Override
+    public InventoryReservationView cancelReservation(String requestId, long skuId) {
+        return toView(inventoryService.cancelReservation(requestId, skuId));
+    }
+
     private InventoryReservationView toView(InventoryReservation reservation) {
         return new InventoryReservationView(reservation.requestId(), reservation.skuId(), reservation.quantity(),
                 reservation.status().name(), reservation.reason(), reservation.expiresAt(), reservation.createdAt(),

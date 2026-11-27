@@ -25,6 +25,18 @@ class InventoryServiceTest {
             new InventoryService(inventoryRepository, outboxRepository, new SnowflakeIdGenerator(2));
 
     @Test
+    void durableCancellationBeforeOrAfterReservationPreventsReplay() {
+        inventoryService.addStock("seed", 30001, 8);
+        assertThat(inventoryService.cancelReservation("late", 30001).cancellationFence()).isTrue();
+        assertThat(inventoryService.reserve("late", 30001, 3).status()).isEqualTo(ReservationStatus.RELEASED);
+        inventoryService.reserve("early", 30001, 3);
+        inventoryService.cancelReservation("early", 30001);
+        inventoryService.cancelReservation("early", 30001);
+        assertThat(inventoryService.reserve("early", 30001, 3).status()).isEqualTo(ReservationStatus.RELEASED);
+        assertThat(inventoryService.get(30001).available()).isEqualTo(8);
+    }
+
+    @Test
     void distributesReservationsBeforeTheFirstBucketIsExhausted() {
         inventoryService.addStock("stock-hot", 30001L, 400);
         inventoryService.initializeBuckets(30001L, 4);

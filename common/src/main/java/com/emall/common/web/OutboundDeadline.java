@@ -28,6 +28,10 @@ public final class OutboundDeadline implements AutoCloseable {
         return Math.max(0, CURRENT.get() - System.nanoTime());
     }
 
+    public static long remainingMillis(long maximum) {
+        return CURRENT.get() == null ? maximum : Math.min(maximum, remainingNanos() / 1_000_000);
+    }
+
     @Override
     public void close() {
         if (previous == null) {

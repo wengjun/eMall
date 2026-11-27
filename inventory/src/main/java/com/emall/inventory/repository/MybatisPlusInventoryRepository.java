@@ -213,14 +213,8 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
     @Override
     public InventoryReservation saveReservation(InventoryReservation reservation) {
         InventoryReservationEntity entity = toReservationEntity(reservation);
-        try {
-            reservationMapper.insert(entity);
-        } catch (DuplicateKeyException ex) {
-            reservationMapper.update(null,
-                    new UpdateWrapper<InventoryReservationEntity>().set("status", entity.getStatus())
-                            .set("reason", entity.getReason()).set("updated_at", entity.getUpdatedAt())
-                            .eq("request_id", entity.getRequestId()));
-        }
+        // A competing cancellation must roll back any stock update in this transaction.
+        reservationMapper.insert(entity);
         return reservation;
     }
 

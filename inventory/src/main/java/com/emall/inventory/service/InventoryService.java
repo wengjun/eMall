@@ -166,9 +166,17 @@ public class InventoryService {
         String requestDigest = idempotencyService.digest("skuId=" + skuId + ",quantity=" + quantity);
         return shardRoutingOperations.execute("inventory_item", skuId,
                 () -> IdempotencyExecutor.execute(idempotencyService, key, "InventoryReservation",
-                        String.valueOf(skuId), requestDigest, () -> reserveIdempotent(requestId, skuId, quantity),
-                        ignored -> reservation(requestId), reservation -> idempotencyService
+                        String.valueOf(skuId), requestDigest,
+                        () -> inventoryRepository.mutateReservation(requestId,
+                                () -> reserveIdempotent(requestId, skuId, quantity)),
+                        ignored -> replayReservation(requestId, skuId, quantity), reservation -> idempotencyService
                                 .digest("requestId=" + reservation.requestId() + ",status=" + reservation.status())));
+    }
+
+    private InventoryReservation replayReservation(String requestId, long skuId, int quantity) {
+        return inventoryRepository.findReservation(requestId)
+                .map(existing -> validateIdempotentReserve(existing, skuId, quantity))
+                .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, "committed reservation is unavailable"));
     }
 
     private InventoryReservation reserveIdempotent(String requestId, long skuId, int quantity) {
@@ -224,6 +232,23 @@ public class InventoryService {
     public InventoryReservation release(String requestId) {
         InventoryReservation reservation = reservation(requestId);
         return shardRoutingOperations.execute("inventory_item", reservation.skuId(), () -> releaseInShard(reservation));
+    }
+
+    @Transactional
+    public InventoryReservation cancelReservation(String requestId, long skuId) {
+        return shardRoutingOperations.execute("inventory_item", skuId,
+                () -> inventoryRepository.mutateReservation(requestId, () -> {
+                    ownershipGuard.checkWrite("inventory", skuId);
+                    var result = inventoryRepository.findReservation(requestId).map(existing -> {
+                        if (existing.skuId() != skuId) {
+                            throw new BusinessException(ErrorCode.CONFLICT, "reservation SKU mismatch");
+                        }
+                        return releaseInShard(existing);
+                    }).orElseGet(() -> inventoryRepository
+                            .saveReservation(InventoryReservation.cancelledBeforeReserve(requestId, skuId)));
+                    shardRouteIndex.bindUniqueTransactional("inventory-reservation", requestId, skuId);
+                    return result;
+                }));
     }
 
     private InventoryReservation releaseInShard(InventoryReservation reservation) {
@@ -299,7 +324,7 @@ public class InventoryService {
     }
 
     private InventoryReservation validateIdempotentReserve(InventoryReservation existing, long skuId, int quantity) {
-        if (existing.skuId() != skuId || existing.quantity() != quantity) {
+        if (existing.skuId() != skuId || (!existing.cancellationFence() && existing.quantity() != quantity)) {
             throw new BusinessException(ErrorCode.CONFLICT, "requestId already used by different reservation request");
         }
         return existing;

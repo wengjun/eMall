@@ -20,6 +20,23 @@ class SnowflakeIdGeneratorTest {
     private static final long TEST_TIME = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli();
 
     @Test
+    void newClusterSpreadsActualSparseWorkerIdsAcrossDatabases() {
+        var routing = new com.emall.common.sharding.ShardRoutingProperties();
+        routing.setKeyHash(com.emall.common.sharding.ShardRoutingProperties.KeyHash.MIX64_V2);
+        int[] counts = new int[8];
+        for (int worker = 0; worker < 8; worker++) {
+            var time = new java.util.concurrent.atomic.AtomicLong(TEST_TIME);
+            var ids = new SnowflakeIdGenerator(worker, WorkerIdLease.permanent(worker), time::incrementAndGet, 0);
+            for (int i = 0; i < 4096; i++) {
+                counts[routing.virtualShard(ids.nextId()) % counts.length]++;
+            }
+        }
+        for (int count : counts) {
+            assertThat(count).isBetween(3600, 4600);
+        }
+    }
+
+    @Test
     void generatesUniqueIdsAcrossTwentyConcurrentWorkers() throws Exception {
         int workers = 20;
         int idsPerWorker = 2_000;

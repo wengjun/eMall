@@ -79,7 +79,11 @@ public class OrderCreateWorkflow {
             String reason = reservation.reserved()
                     ? null
                     : reservation.released() ? reservation.reason() : "inventory reserve pending";
-            Order order = localTransaction.execute("create", () -> {
+            OrderCreateSaga expected = saga;
+            CommittedOrder committed = localTransaction.execute("create", () -> {
+                // The versioned write fences compensation until the order and outbox commit.
+                OrderCreateSaga persisted = sagaCoordinator.advance(expected, OrderSagaStage.ORDER_PERSISTED, null,
+                        reservation.requestId());
                 Order saved = orderRepository.save(new Order(orderId, requestId, userId, skuId, quantity,
                         clientContext.clientType(), clientContext.deviceId(), clientContext.channel(),
                         priceQuote.unitPrice(), priceQuote.subtotal(), BigDecimal.ZERO, priceQuote.subtotal(),
@@ -90,9 +94,9 @@ public class OrderCreateWorkflow {
                 } else if (saved.status() == OrderStatus.CANCELLED) {
                     appendEvent(saved, EventTypes.ORDER_CANCELLED);
                 }
-                return saved;
+                return new CommittedOrder(saved, persisted);
             });
-            saga = sagaCoordinator.advance(saga, OrderSagaStage.ORDER_PERSISTED, null, reservation.requestId());
+            Order order = committed.order();
             if (order.status() == OrderStatus.CREATED) {
                 businessMetrics.increment(BusinessMetricNames.ORDER_CREATED, "client_type", order.clientType().name(),
                         "channel", order.channel());
@@ -100,12 +104,15 @@ public class OrderCreateWorkflow {
                 businessMetrics.increment(BusinessMetricNames.ORDER_PENDING_RETRY, "reason",
                         reason == null ? "unknown" : reason);
             }
-            sagaCoordinator.completeAfterCommit(saga);
+            sagaCoordinator.completeAfterCommit(committed.saga());
             return order;
         } catch (RuntimeException ex) {
             sagaCoordinator.compensateAfterRollback(saga, ex.getClass().getSimpleName() + ": " + ex.getMessage());
             throw ex;
         }
+    }
+
+    private record CommittedOrder(Order order, OrderCreateSaga saga) {
     }
 
     private void appendEvent(Order order, String eventType) {

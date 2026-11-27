@@ -6,7 +6,16 @@ import com.emall.common.rpc.InventoryReservationView;
 import com.emall.common.rpc.InventoryRpcService;
 import com.emall.common.rpc.ReserveInventoryCommand;
 import com.emall.governance.recovery.AdaptiveRecoveryController;
+import com.emall.common.web.OutboundDeadline;
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
 import java.time.Instant;
+import java.util.function.Supplier;
+import java.util.concurrent.TimeUnit;
+import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.TimeoutCountDown;
+import static org.apache.dubbo.common.constants.CommonConstants.TIME_COUNTDOWN_KEY;
+import static org.apache.dubbo.common.constants.CommonConstants.TIMEOUT_KEY;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,14 +46,11 @@ public class InventoryClient {
 
     @SentinelResource(value = "order.inventory.reserve", blockHandler = "blockReserve", fallback = "fallbackReserve")
     public InventoryReservation reserve(ReserveInventoryRequest request) {
-        if (!recoveryController.allowRequest()) {
-            return InventoryReservation.unavailable(request.requestId(), request.skuId(), request.quantity(),
-                    "DOWNSTREAM_RECOVERING");
-        }
-        try {
+        requireTime(OutboundDeadline.remainingMillis(2000));
+        return recoveryController.execute(false, () -> {
             InventoryReservation result;
             if (dubboEnabled()) {
-                result = toLocal(inventoryRpcService.reserve(
+                result = rpc(() -> inventoryRpcService.reserve(
                         new ReserveInventoryCommand(request.requestId(), request.skuId(), request.quantity())));
             } else {
                 InventoryApiResponse response = inventoryRestClient.post().uri("/api/inventory/reservations")
@@ -52,19 +58,15 @@ public class InventoryClient {
                         .body(InventoryApiResponse.class);
                 result = response == null ? null : response.data();
             }
-            recoveryController.recordSuccess();
             return result == null
                     ? InventoryReservation.unavailable(request.requestId(), request.skuId(), request.quantity(),
                             "EMPTY_RESPONSE")
                     : result;
-        } catch (RuntimeException ex) {
-            recoveryController.recordFailure();
-            throw ex;
-        }
+        }, result -> !"UNAVAILABLE".equals(result.status()), () -> InventoryReservation.unavailable(request.requestId(),
+                request.skuId(), request.quantity(), "DOWNSTREAM_RECOVERING"));
     }
 
     public InventoryReservation fallbackReserve(ReserveInventoryRequest request, Throwable error) {
-        recoveryController.recordFailure();
         return InventoryReservation.unavailable(request.requestId(), request.skuId(), request.quantity(),
                 "FALLBACK_ACCEPTED_FOR_ASYNC_RETRY");
     }
@@ -77,7 +79,7 @@ public class InventoryClient {
     public InventoryReservation getReservation(String requestId) {
         try {
             if (dubboEnabled()) {
-                return toLocal(inventoryRpcService.getReservation(requestId));
+                return rpc(() -> inventoryRpcService.getReservation(requestId));
             }
             InventoryApiResponse response =
                     inventoryRestClient.get().uri("/api/inventory/reservations/{requestId}", requestId).retrieve()
@@ -90,29 +92,23 @@ public class InventoryClient {
 
     @SentinelResource(value = "order.inventory.confirm", blockHandler = "blockConfirm", fallback = "fallbackConfirm")
     public InventoryReservation confirm(String requestId) {
-        if (!recoveryController.allowRequest()) {
-            return InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING");
-        }
-        try {
+        requireTime(OutboundDeadline.remainingMillis(2000));
+        return recoveryController.execute(true, () -> {
             InventoryReservation result;
             if (dubboEnabled()) {
-                result = toLocal(inventoryRpcService.confirm(requestId));
+                result = rpc(() -> inventoryRpcService.confirm(requestId));
             } else {
                 InventoryApiResponse response =
                         inventoryRestClient.post().uri("/api/inventory/reservations/{requestId}/confirm", requestId)
                                 .retrieve().body(InventoryApiResponse.class);
                 result = response == null ? null : response.data();
             }
-            recoveryController.recordSuccess();
             return result == null ? InventoryReservation.unavailable(requestId, 0L, 0, "EMPTY_RESPONSE") : result;
-        } catch (RuntimeException ex) {
-            recoveryController.recordFailure();
-            throw ex;
-        }
+        }, result -> !"UNAVAILABLE".equals(result.status()),
+                () -> InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING"));
     }
 
     public InventoryReservation fallbackConfirm(String requestId, Throwable error) {
-        recoveryController.recordFailure();
         return InventoryReservation.unavailable(requestId, 0L, 0, "CONFIRM_FALLBACK_ACCEPTED_FOR_ASYNC_RETRY");
     }
 
@@ -122,29 +118,23 @@ public class InventoryClient {
 
     @SentinelResource(value = "order.inventory.release", blockHandler = "blockRelease", fallback = "fallbackRelease")
     public InventoryReservation release(String requestId) {
-        if (!recoveryController.allowRequest()) {
-            return InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING");
-        }
-        try {
+        requireTime(OutboundDeadline.remainingMillis(2000));
+        return recoveryController.execute(true, () -> {
             InventoryReservation result;
             if (dubboEnabled()) {
-                result = toLocal(inventoryRpcService.release(requestId));
+                result = rpc(() -> inventoryRpcService.release(requestId));
             } else {
                 InventoryApiResponse response =
                         inventoryRestClient.post().uri("/api/inventory/reservations/{requestId}/release", requestId)
                                 .retrieve().body(InventoryApiResponse.class);
                 result = response == null ? null : response.data();
             }
-            recoveryController.recordSuccess();
             return result == null ? InventoryReservation.unavailable(requestId, 0L, 0, "EMPTY_RESPONSE") : result;
-        } catch (RuntimeException ex) {
-            recoveryController.recordFailure();
-            throw ex;
-        }
+        }, result -> !"UNAVAILABLE".equals(result.status()),
+                () -> InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING"));
     }
 
     public InventoryReservation fallbackRelease(String requestId, Throwable error) {
-        recoveryController.recordFailure();
         return InventoryReservation.unavailable(requestId, 0L, 0, "RELEASE_FALLBACK_ACCEPTED_FOR_ASYNC_RETRY");
     }
 
@@ -152,8 +142,56 @@ public class InventoryClient {
         return InventoryReservation.unavailable(requestId, 0L, 0, "RELEASE_SENTINEL_BLOCKED_FOR_ASYNC_RETRY");
     }
 
+    public InventoryReservation cancelReservation(String requestId, long skuId) {
+        requireTime(OutboundDeadline.remainingMillis(2000));
+        return recoveryController.execute(true, () -> {
+            if (dubboEnabled()) {
+                return rpc(() -> inventoryRpcService.cancelReservation(requestId, skuId));
+            }
+            InventoryApiResponse response = inventoryRestClient.post()
+                    .uri("/api/inventory/reservations/{requestId}/cancel/{skuId}", requestId, skuId).retrieve()
+                    .body(InventoryApiResponse.class);
+            return response == null ? null : response.data();
+        }, result -> result != null && result.released(), () -> null);
+    }
+
+    private InventoryReservation rpc(Supplier<InventoryReservationView> call) {
+        var context = RpcContext.getClientAttachment();
+        Object previous = context.getObjectAttachment(TIME_COUNTDOWN_KEY);
+        Object oldTimeout = context.getObjectAttachment(TIMEOUT_KEY);
+        long millis = OutboundDeadline.remainingMillis(2000);
+        if (oldTimeout instanceof Number timeout) {
+            millis = Math.min(millis, timeout.longValue());
+        }
+        if (RpcContext.getServerAttachment()
+                .getObjectAttachment(TIME_COUNTDOWN_KEY) instanceof TimeoutCountDown upstream) {
+            millis = Math.min(millis, upstream.timeRemaining(TimeUnit.MILLISECONDS));
+        }
+        if (previous instanceof TimeoutCountDown countdown) {
+            millis = Math.min(millis, countdown.timeRemaining(TimeUnit.MILLISECONDS));
+        }
+        requireTime(millis);
+        try {
+            context.setObjectAttachment(TIME_COUNTDOWN_KEY,
+                    TimeoutCountDown.newCountDown(millis, TimeUnit.MILLISECONDS));
+            context.setObjectAttachment(TIMEOUT_KEY, (int) millis);
+            return toLocal(call.get());
+        } finally {
+            // Dubbo can clear the client attachment after an invocation.
+            var current = RpcContext.getClientAttachment();
+            current.setObjectAttachment(TIME_COUNTDOWN_KEY, previous);
+            current.setObjectAttachment(TIMEOUT_KEY, oldTimeout);
+        }
+    }
+
     private boolean dubboEnabled() {
         return "dubbo".equalsIgnoreCase(rpcProtocol) && inventoryRpcService != null;
+    }
+
+    private void requireTime(long millis) {
+        if (millis <= 0) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "inventory call deadline elapsed");
+        }
     }
 
     private InventoryReservation toLocal(InventoryReservationView view) {

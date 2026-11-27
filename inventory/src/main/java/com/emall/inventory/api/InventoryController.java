@@ -77,6 +77,12 @@ public class InventoryController {
         return ApiResponse.ok(inventoryService.release(requestId));
     }
 
+    @PostMapping("/reservations/{requestId}/cancel/{skuId}")
+    public ApiResponse<InventoryReservation> cancelReservation(@PathVariable String requestId,
+            @PathVariable @Positive long skuId) {
+        return ApiResponse.ok(inventoryService.cancelReservation(requestId, skuId));
+    }
+
     public record AddStockRequest(@NotBlank String requestId, @Positive int quantity) {
     }
 

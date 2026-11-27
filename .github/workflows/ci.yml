@@ -81,6 +81,9 @@ jobs:
           mkdir -p target
           helm lint ops/helm/emall --strict
           helm template emall ops/helm/emall --namespace emall > target/emall-rendered.yml
+          helm template emall ops/helm/emall -f ops/helm/emall/values-empty-cluster.yaml > target/emall-new-cluster.yml
+          grep -q 'EMALL_SHARDING_KEYHASH: "MIX64_V2"' target/emall-new-cluster.yml
+          grep -q 'EMALL_SHARDING_KEYHASH: "MODULO_V1"' target/emall-rendered.yml
           helm lint ops/loadtest --strict
           helm template loadtest-worker ops/loadtest --namespace emall-loadtest \
             --set mode=worker > target/loadtest-worker-rendered.yml

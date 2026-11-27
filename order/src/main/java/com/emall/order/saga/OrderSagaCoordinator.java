@@ -51,10 +51,13 @@ public class OrderSagaCoordinator {
     public OrderCreateSaga advance(OrderCreateSaga saga, OrderSagaStage stage, String couponId,
             String inventoryReservationId) {
         OrderCreateSaga current = stateService.require(saga.requestId());
-        if (current.status() != OrderSagaStatus.RUNNING) {
-            return current;
+        if (current.status() != OrderSagaStatus.RUNNING || !sameVersion(current, saga)) {
+            throw new OrderSagaConcurrencyException(saga.requestId(), saga.version());
         }
         if (current.stage().ordinal() >= stage.ordinal()) {
+            if (stage == OrderSagaStage.ORDER_PERSISTED) {
+                throw new OrderSagaConcurrencyException(saga.requestId(), saga.version());
+            }
             return current;
         }
         return stateService.save(current.advance(stage, couponId, inventoryReservationId));
@@ -63,7 +66,8 @@ public class OrderSagaCoordinator {
     public void completeAfterCommit(OrderCreateSaga saga) {
         shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
             OrderCreateSaga current = stateService.require(saga.requestId());
-            if (current.status() == OrderSagaStatus.RUNNING) {
+            if (sameVersion(current, saga) && current.stage() == OrderSagaStage.ORDER_PERSISTED
+                    && current.status() == OrderSagaStatus.RUNNING) {
                 stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
             }
             return null;
@@ -72,7 +76,7 @@ public class OrderSagaCoordinator {
 
     public void compensateAfterRollback(OrderCreateSaga saga, String error) {
         shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
-            compensateInShard(saga.requestId(), error);
+            compensateInShard(saga, error);
             return null;
         });
     }
@@ -80,17 +84,24 @@ public class OrderSagaCoordinator {
     public void recover(OrderCreateSaga saga) {
         shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
             OrderCreateSaga current = stateService.require(saga.requestId());
+            if (!sameVersion(current, saga)) {
+                return null;
+            }
             if (current.stage() == OrderSagaStage.ORDER_PERSISTED && ownsPersistedOrder(current)) {
                 stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
             } else {
-                compensateInShard(current.requestId(), "stale order creation saga");
+                compensateInShard(current, "stale order creation saga");
             }
             return null;
         });
     }
 
-    private void compensateInShard(String requestId, String error) {
+    private void compensateInShard(OrderCreateSaga expected, String error) {
+        String requestId = expected.requestId();
         OrderCreateSaga current = stateService.require(requestId);
+        if (!sameVersion(current, expected)) {
+            return;
+        }
         if (current.status() == OrderSagaStatus.COMPLETED || current.status() == OrderSagaStatus.COMPENSATED) {
             return;
         }
@@ -112,7 +123,7 @@ public class OrderSagaCoordinator {
                 stateService.save(current.status(OrderSagaStatus.COMPENSATING, truncate(error), nextRetryAt));
         boolean inventoryReleased = releaseInventory(compensating);
         OrderCreateSaga latest = stateService.require(requestId);
-        if (latest.status() == OrderSagaStatus.COMPLETED || latest.status() == OrderSagaStatus.COMPENSATED) {
+        if (!sameVersion(latest, compensating)) {
             return;
         }
         if (inventoryReleased) {
@@ -124,6 +135,10 @@ public class OrderSagaCoordinator {
                 : Instant.now().plus(compensationBackoff(latest.attempts()));
         stateService.save(latest.status(OrderSagaStatus.MANUAL_REVIEW,
                 truncate(error + "; inventoryReleased=" + inventoryReleased), retryAt));
+    }
+
+    private boolean sameVersion(OrderCreateSaga current, OrderCreateSaga expected) {
+        return current.sagaId() == expected.sagaId() && current.version() == expected.version();
     }
 
     private boolean ownsPersistedOrder(OrderCreateSaga saga) {
@@ -138,19 +153,10 @@ public class OrderSagaCoordinator {
             return true;
         }
         try {
-            InventoryClient.InventoryReservation observed =
-                    inventoryClient.getReservation(saga.inventoryReservationId());
-            if (observed == null) {
-                return false;
-            }
-            if (observed.missing() || observed.released()) {
-                return true;
-            }
-            if (!observed.reserved()) {
-                return false;
-            }
-            InventoryClient.InventoryReservation reservation = inventoryClient.release(saga.inventoryReservationId());
-            return reservation != null && reservation.released();
+            InventoryClient.InventoryReservation reservation =
+                    inventoryClient.cancelReservation(saga.inventoryReservationId(), saga.skuId());
+            return reservation != null && reservation.released() && reservation.skuId() == saga.skuId()
+                    && Objects.equals(reservation.requestId(), saga.inventoryReservationId());
         } catch (RuntimeException ex) {
             return false;
         }

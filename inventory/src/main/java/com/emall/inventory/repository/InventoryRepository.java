@@ -52,6 +52,11 @@ public interface InventoryRepository {
 
     InventoryReservation saveReservation(InventoryReservation reservation);
 
+    default InventoryReservation mutateReservation(String requestId,
+            java.util.function.Supplier<InventoryReservation> action) {
+        return action.get();
+    }
+
     boolean updateReservationStatus(String requestId, ReservationStatus expectedStatus,
             InventoryReservation reservation);
 

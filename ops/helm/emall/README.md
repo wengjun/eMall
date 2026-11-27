@@ -53,14 +53,22 @@ Kind 集群执行 `kubectl apply --server-side --dry-run=server`，标准资源�
 
 ## 生产发布
 
-环境差异通过独立且受审计的 values 文件覆盖，不修改模板，也不提交渲染产物：
+仅在已核实所有物理库均为空时，使用新集群配置。它显式选择 `MIX64_V2`：
 
 ```powershell
-helm upgrade --install emall ops/helm/emall `
+helm install emall ops/helm/emall `
     --namespace emall `
     --create-namespace `
-    --values values-production.yml
+    --values values-production.yml `
+    --values ops/helm/emall/values-empty-cluster.yaml
 ```
+
+存量集群升级必须沿用已安装的 `EMALL_SHARDING_KEYHASH`，即使更换命名空间或重新安装也不例外。
+不要用空库配置直接升级旧库。跨算法迁移需要独立的迁移、校验和切流流程。
+
+订单补偿协议升级时，先发布所有库存实例，再发布订单实例。旧库存实例不支持按 SKU 和请求号写取消记录，
+且旧版本的重复写可能覆盖取消状态；因此不能混用新补偿和旧库存写入器。严格切换时先排空旧订单请求和恢复任务。
+上线后不要清理仍可能收到重放的取消记录；它们阻止迟到的预占，并不代表实际扣过库存。
 
 不要对包含全部服务的发布使用全局 `--atomic --wait`，否则单服务迁移故障会人为扩大成整个平台回滚。发布控制器应分别
 跟踪 8 个 Job 和 9 个 Rollout 的状态，只重试或回滚失败服务。镜像 tag 不能是 `latest`；生产流水线应进一步使用

@@ -21,6 +21,40 @@ import org.springframework.http.client.ClientHttpResponse;
 
 class OutboundHttpClientInterceptorTest {
     @Test
+    void abandonedBodyReturnsExactlyOnePermitOnExpiry() throws Exception {
+        var props = new OutboundHttpClientProperties();
+        props.setTotalTimeout(Duration.ofMillis(150));
+        var permits = new Semaphore(1);
+        var client = new OutboundHttpClientInterceptor("abandoned", props, permits,
+                new DownstreamRetryBudget(0, 0, System::nanoTime), null);
+        var ok = response(HttpStatus.OK);
+        when(ok.getBody()).thenReturn(new java.io.ByteArrayInputStream(new byte[]{1}));
+        var response = client.intercept(request(HttpMethod.GET, "/", null), new byte[0], (r, b) -> ok);
+        assertThat(permits.tryAcquire(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        response.close();
+        assertThat(permits.availablePermits()).isZero();
+    }
+    @Test
+    void holdsPermitUntilEofAndDoesNotReleaseTwiceOnClose() throws Exception {
+        var properties = new OutboundHttpClientProperties();
+        properties.setBulkheadMaxConcurrent(1);
+        var client = new OutboundHttpClientInterceptor("slow-body", properties);
+        var get = request(HttpMethod.GET, "/", null);
+        ClientHttpRequestExecution send = (req, bytes) -> {
+            var ok = response(HttpStatus.OK);
+            when(ok.getBody()).thenReturn(new java.io.ByteArrayInputStream(new byte[]{1}));
+            return ok;
+        };
+        var first = client.intercept(get, new byte[0], send);
+        assertThatThrownBy(() -> client.intercept(get, new byte[0], send)).isInstanceOf(OutboundClientException.class);
+        assertThat(first.getBody().readAllBytes()).containsExactly(1);
+        try (var second = client.intercept(get, new byte[0], send)) {
+            first.close();
+            assertThatThrownBy(() -> client.intercept(get, new byte[0], send))
+                    .isInstanceOf(OutboundClientException.class);
+        }
+    }
+    @Test
     void shouldRetryRetriableServerResponse() throws Exception {
         OutboundHttpClientProperties properties = new OutboundHttpClientProperties();
         properties.setMaxAttempts(2);

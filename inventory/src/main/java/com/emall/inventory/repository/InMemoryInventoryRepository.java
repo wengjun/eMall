@@ -19,6 +19,16 @@ import org.springframework.stereotype.Repository;
 @Repository
 @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
 public class InMemoryInventoryRepository implements InventoryRepository {
+    private final Object[] reservationLocks =
+            java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
+
+    @Override
+    public InventoryReservation mutateReservation(String requestId,
+            java.util.function.Supplier<InventoryReservation> action) {
+        synchronized (reservationLocks[Math.floorMod(requestId.hashCode(), reservationLocks.length)]) {
+            return action.get();
+        }
+    }
     private final ConcurrentMap<Long, InventoryItem> items = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, InventoryBucket> buckets = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, InventoryReservation> reservations = new ConcurrentHashMap<>();
@@ -203,7 +213,9 @@ public class InMemoryInventoryRepository implements InventoryRepository {
 
     @Override
     public InventoryReservation saveReservation(InventoryReservation reservation) {
-        reservations.put(reservation.requestId(), reservation);
+        if (reservations.putIfAbsent(reservation.requestId(), reservation) != null) {
+            throw new org.springframework.dao.DuplicateKeyException("reservation already exists");
+        }
         return reservation;
     }
 

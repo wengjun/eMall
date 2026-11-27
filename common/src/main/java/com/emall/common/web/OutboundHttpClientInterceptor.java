@@ -41,13 +41,14 @@ public class OutboundHttpClientInterceptor implements ClientHttpRequestIntercept
         if (!bulkhead.tryAcquire()) {
             throw exception(OutboundClientErrorCategory.BULKHEAD_REJECTED, "bulkhead rejected", null);
         }
+        boolean handedOff = false;
         try (var ignored = OutboundDeadline.start(properties.getTotalTimeout())) {
             int attempts = replayable(request) ? Math.max(1, properties.getMaxAttempts()) : 1;
             for (int attempt = 1;; attempt++) {
                 if (OutboundDeadline.remainingNanos() < 1_000_000) {
                     throw exception(OutboundClientErrorCategory.TIMEOUT, "outbound deadline elapsed", null);
                 }
-                ClientHttpResponse response;
+                DeadlineResponse response;
                 try {
                     response =
                             new DeadlineResponse(execution.execute(request, body), OutboundDeadline.remainingNanos());
@@ -68,6 +69,8 @@ public class OutboundHttpClientInterceptor implements ClientHttpRequestIntercept
                         response.close();
                         continue;
                     }
+                    response.onCompletion(bulkhead::release);
+                    handedOff = true;
                     return response;
                 } catch (RuntimeException | IOException ex) {
                     response.close();
@@ -75,7 +78,9 @@ public class OutboundHttpClientInterceptor implements ClientHttpRequestIntercept
                 }
             }
         } finally {
-            bulkhead.release();
+            if (!handedOff) {
+                bulkhead.release();
+            }
         }
     }
 

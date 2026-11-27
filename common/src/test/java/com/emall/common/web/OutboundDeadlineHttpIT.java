@@ -23,8 +23,11 @@ class OutboundDeadlineHttpIT {
                 exchange.sendResponseHeaders(204, -1);
             }
         });
+        var props = new OutboundHttpClientProperties();
+        props.setMaxAttempts(1);
+        props.setReadTimeout(Duration.ofSeconds(5));
         server.start();
-        try (var factory = new OutboundHttpClientFactory(new OutboundHttpClientProperties())) {
+        try (var factory = new OutboundHttpClientFactory(props)) {
             var client = factory.restClient("deadline", "http://127.0.0.1:" + server.getAddress().getPort());
             try (var ignored = OutboundDeadline.start(Duration.ofNanos(1))) {
                 assertThatThrownBy(() -> client.get().retrieve().toBodilessEntity())

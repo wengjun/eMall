@@ -13,6 +13,7 @@ import com.emall.inventory.domain.InventoryBucket;
 import com.emall.inventory.domain.InventoryItem;
 import com.emall.inventory.domain.InventoryLedgerOperation;
 import com.emall.inventory.domain.InventoryMode;
+import com.emall.inventory.domain.InventoryReservation;
 import com.emall.inventory.domain.InventoryStockLedger;
 import com.emall.inventory.domain.InventoryStockSummary;
 import java.time.Duration;
@@ -28,6 +29,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.dao.DuplicateKeyException;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -46,6 +50,25 @@ class InventoryRepositoryIT {
 
     @Autowired
     private OutboxRepository outboxRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @Test
+    void lateReservationInsertRollsBackStockWithoutOverwritingCancellation() {
+        var tx = new TransactionTemplate(transactionManager);
+        long sku = 9901L;
+        String key = "late-reserve";
+        inventoryRepository.saveItem(new InventoryItem(sku, 10, 0, 0, Instant.now()));
+        inventoryRepository.saveReservation(InventoryReservation.cancelledBeforeReserve(key, sku));
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+            assertThat(inventoryRepository.reserveItem(sku, 2)).isTrue();
+            inventoryRepository
+                    .saveReservation(InventoryReservation.reserved(key, sku, 2, null, Instant.now().plusSeconds(60)));
+        })).isInstanceOf(DuplicateKeyException.class);
+        assertThat(inventoryRepository.findItem(sku).orElseThrow().available()).isEqualTo(10);
+        assertThat(inventoryRepository.findReservation(key).orElseThrow().cancellationFence()).isTrue();
+    }
 
     @Autowired
     private AggregateVersionGuard aggregateVersionGuard;

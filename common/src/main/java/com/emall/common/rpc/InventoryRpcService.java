@@ -8,4 +8,6 @@ public interface InventoryRpcService {
     InventoryReservationView confirm(String requestId);
 
     InventoryReservationView release(String requestId);
+
+    InventoryReservationView cancelReservation(String requestId, long skuId);
 }

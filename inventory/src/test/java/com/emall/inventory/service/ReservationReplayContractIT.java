@@ -38,5 +38,11 @@ class ReservationReplayContractIT {
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.data.status").value("RESERVED"));
         assertThat(stock.get(3).reserved()).isEqualTo(2);
         assertThat(stock.get(3).available()).isEqualTo(18);
+        mvc.perform(post(path + "/late/cancel/3")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("RELEASED"));
+        mvc.perform(post(path).header("Idempotency-Key", "late").contentType("application/json")
+                .content(body.replace("checkout", "late"))).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.status").value("RELEASED"));
+        assertThat(stock.get(3).reserved()).isEqualTo(2);
     }
 }
