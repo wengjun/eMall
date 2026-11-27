@@ -27,14 +27,7 @@ public class MybatisPlusPaymentRepository implements PaymentRepository {
     @Override
     public PaymentOrder save(PaymentOrder payment) {
         PaymentOrderEntity entity = toEntity(payment);
-        try {
-            paymentOrderMapper.insert(entity);
-        } catch (DuplicateKeyException ex) {
-            paymentOrderMapper.update(null,
-                    new UpdateWrapper<PaymentOrderEntity>().set("channel_trade_no", entity.getChannelTradeNo())
-                            .set("status", entity.getStatus()).set("order_confirmed", entity.getOrderConfirmed())
-                            .set("updated_at", entity.getUpdatedAt()).eq("payment_id", entity.getPaymentId()));
-        }
+        paymentOrderMapper.insert(entity);
         return payment;
     }
 
@@ -111,6 +104,13 @@ public class MybatisPlusPaymentRepository implements PaymentRepository {
                         new QueryWrapper<PaymentOrderEntity>().eq("status", status.name()).eq("order_confirmed", false)
                                 .orderByAsc("updated_at").last("LIMIT " + BoundedQuery.limit(limit)))
                 .stream().map(this::toDomain).toList();
+    }
+
+    @Override
+    public void recordRecoveryAttempt(long paymentId, PaymentStatus expectedStatus) {
+        paymentOrderMapper.update(null,
+                new UpdateWrapper<PaymentOrderEntity>().eq("payment_id", paymentId).eq("status", expectedStatus.name())
+                        .eq("order_confirmed", false).set("updated_at", LocalDateTime.now(ZoneOffset.UTC)));
     }
 
     private PaymentOrderEntity toEntity(PaymentOrder payment) {

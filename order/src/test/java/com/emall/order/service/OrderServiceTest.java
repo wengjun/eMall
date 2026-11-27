@@ -89,6 +89,14 @@ class OrderServiceTest {
     }
 
     @Test
+    void cancelsInsteadOfRetryingPaymentForeverOnceTheReservationIsReleased() {
+        Order created = orderService.create("expired-reservation", 70001L, 30001L, 1);
+        inventoryClient.confirmStatus = "RELEASED";
+        assertThat(orderService.pay(created.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).doesNotContain("order.paid");
+    }
+
+    @Test
     void shouldCancelCreatedOrderAndReleaseInventoryReservation() {
         Order created = orderService.create("cancel-request-001", 70001L, 30001L, 1);
 
@@ -237,6 +245,7 @@ class OrderServiceTest {
         private String confirmedRequestId;
         private String releasedRequestId;
         private String reserveStatus = "RESERVED";
+        private String confirmStatus = "CONFIRMED";
         private RuntimeException confirmFailure;
         private RuntimeException releaseFailure;
 
@@ -258,7 +267,7 @@ class OrderServiceTest {
                 throw confirmFailure;
             }
             Instant now = Instant.now();
-            return new InventoryReservation(requestId, 30001L, 2, "CONFIRMED", null, now, now, now);
+            return new InventoryReservation(requestId, 30001L, 2, confirmStatus, null, now, now, now);
         }
 
         @Override

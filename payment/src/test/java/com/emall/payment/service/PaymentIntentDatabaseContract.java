@@ -1,0 +1,102 @@
+package com.emall.payment.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.emall.common.id.SnowflakeIdGenerator;
+import com.emall.common.rpc.OrderPaymentSnapshot;
+import com.emall.payment.channel.ChannelOperationStatus;
+import com.emall.payment.channel.ChannelPaymentResult;
+import com.emall.payment.channel.PaymentChannelClient;
+import com.emall.payment.domain.PaymentStatus;
+import com.emall.payment.integration.OrderClient;
+import com.emall.payment.repository.InMemoryOutboxRepository;
+import com.emall.payment.repository.InMemoryPaymentSettlementRepository;
+import com.emall.payment.repository.MybatisPlusPaymentRepository;
+import com.emall.payment.repository.PaymentOrderMapper;
+import com.emall.payment.repository.PaymentRouteMapper;
+import com.emall.payment.security.PaymentCallbackReplayGuard;
+import com.emall.payment.security.PaymentCallbackVerifier;
+import java.math.BigDecimal;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+abstract class PaymentIntentDatabaseContract {
+    protected abstract DataSource database();
+
+    @Test
+    void competingClientCannotOpenAnotherTradeAndRestartRecoversLostResponse() throws Exception {
+        DataSource db = database();
+        var channel = mock(PaymentChannelClient.class);
+        var orders = mock(OrderClient.class);
+        var amount = new BigDecimal("99.00");
+        when(orders.paymentSnapshot(1001L)).thenReturn(new OrderPaymentSnapshot(1001, 2001, amount, "CNY", "CREATED"));
+        var inChannel = new CountDownLatch(1);
+        var dropReply = new CountDownLatch(1);
+        var sql = new JdbcTemplate(db);
+        when(channel.createPayment(anyString(), anyLong(), anyLong(), any(), anyString(), anyString()))
+                .thenAnswer(call -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                    assertThat(sql.queryForObject("SELECT status FROM payment_order WHERE payment_id = ?", String.class,
+                            (long) call.getArgument(1))).isEqualTo("INITIATING");
+                    inChannel.countDown();
+                    assertThat(dropReply.await(10, TimeUnit.SECONDS)).isTrue();
+                    throw new IllegalStateException("response lost after acceptance");
+                });
+        var first = service(db, channel, orders);
+        var restarted = service(db, channel, orders);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var response = worker.submit(() -> first.create("web", 1001, 2001, amount, "alipay"));
+            assertThat(inChannel.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> restarted.create("app", 1001, 2001, amount, "wechat"))
+                    .hasMessageContaining("already has a payment intent");
+            dropReply.countDown();
+            assertThatThrownBy(() -> response.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseMessage("response lost after acceptance");
+        } finally {
+            dropReply.countDown();
+            worker.shutdownNow();
+        }
+        var candidate = restarted.findInitiating(1).get(0);
+        when(channel.findByMerchantPaymentId("alipay", candidate.paymentId())).thenReturn(Optional
+                .of(new ChannelPaymentResult("trade-1", ChannelOperationStatus.PROCESSING, amount, "CNY", "accepted")));
+        assertThat(restarted.recoverIntent(candidate).status()).isEqualTo(PaymentStatus.CREATED);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_order", Long.class)).isOne();
+        verify(channel, times(1)).createPayment(anyString(), anyLong(), anyLong(), any(), anyString(), anyString());
+    }
+
+    private PaymentService service(DataSource db, PaymentChannelClient channel, OrderClient orders) throws Exception {
+        var configuration = new MybatisConfiguration();
+        configuration.addMapper(PaymentOrderMapper.class);
+        configuration.addMapper(PaymentRouteMapper.class);
+        var factory = new MybatisSqlSessionFactoryBean();
+        factory.setDataSource(db);
+        factory.setConfiguration(configuration);
+        var session = new SqlSessionTemplate(factory.getObject());
+        var repository = new MybatisPlusPaymentRepository(session.getMapper(PaymentOrderMapper.class),
+                session.getMapper(PaymentRouteMapper.class));
+        var service = new PaymentService(repository, new InMemoryPaymentSettlementRepository(),
+                new InMemoryOutboxRepository(), new SnowflakeIdGenerator(1), orders,
+                mock(PaymentCallbackVerifier.class), mock(PaymentCallbackReplayGuard.class), channel);
+        service.configureLocalTransaction(new DataSourceTransactionManager(db));
+        return service;
+    }
+}

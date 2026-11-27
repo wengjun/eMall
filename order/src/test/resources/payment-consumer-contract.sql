@@ -22,6 +22,15 @@ CREATE TABLE order_record (
     updated_at TIMESTAMP(6) NOT NULL
 );
 
+CREATE TABLE order_payment_confirmation (
+    order_id BIGINT PRIMARY KEY,
+    payment_id BIGINT NOT NULL UNIQUE,
+    paid_amount DECIMAL(19, 2) NOT NULL,
+    currency VARCHAR(8) NOT NULL,
+    channel_trade_no VARCHAR(128) NOT NULL UNIQUE,
+    confirmed_at TIMESTAMP(6) NOT NULL
+);
+
 CREATE TABLE processed_message (
     message_id VARCHAR(128) PRIMARY KEY,
     status VARCHAR(32) NOT NULL,

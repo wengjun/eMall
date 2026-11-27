@@ -44,6 +44,9 @@ import com.emall.order.integration.InventoryClient.InventoryReservation;
 import com.emall.order.integration.MarketingClient;
 import com.emall.order.integration.PricingClient;
 import com.emall.order.job.OrderCompensationJob;
+import com.emall.order.payment.PaymentBindingFixture;
+import com.emall.order.payment.OrderPaymentConfirmationRepository;
+import com.emall.order.payment.OrderPaymentConfirmationService;
 import com.emall.order.repository.MybatisPlusOrderRepository;
 import com.emall.order.repository.MybatisPlusOutboxRepository;
 import com.emall.order.repository.OrderMapper;
@@ -90,6 +93,7 @@ abstract class PaymentConsumerTransactionContract {
     private OutboxRepository outbox;
     private ProcessedMessageRepository processed;
     private AggregateVersionRecordMapper versionMapper;
+    private OrderPaymentConfirmationRepository bindings;
     private OrderLocalTransaction localTransaction;
     private OrderService service;
 
@@ -100,7 +104,7 @@ abstract class PaymentConsumerTransactionContract {
         DataSource dataSource = dataSource();
         jdbc = new JdbcTemplate(dataSource);
         for (String table : List.of("processed_message", "consumed_aggregate_version", "order_record", "outbox_event",
-                "outbox_aggregate_sequence")) {
+                "outbox_aggregate_sequence", "order_payment_confirmation")) {
             jdbc.update("DELETE FROM " + table);
         }
         transactionManager = new DataSourceTransactionManager(dataSource);
@@ -110,6 +114,7 @@ abstract class PaymentConsumerTransactionContract {
         configuration.addMapper(OrderOutboxEventMapper.class);
         configuration.addMapper(ProcessedMessageRecordMapper.class);
         configuration.addMapper(AggregateVersionRecordMapper.class);
+        PaymentBindingFixture.register(configuration);
         MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -121,6 +126,7 @@ abstract class PaymentConsumerTransactionContract {
                 session.getMapper(ProcessedMessageRecordMapper.class)) {
         });
         versionMapper = session.getMapper(AggregateVersionRecordMapper.class);
+        bindings = PaymentBindingFixture.repository(session);
         DefaultListableBeanFactory beans = new DefaultListableBeanFactory();
         beans.registerSingleton("transactionManager", transactionManager);
         localTransaction = new OrderLocalTransaction(beans.getBeanProvider(PlatformTransactionManager.class),
@@ -323,8 +329,9 @@ abstract class PaymentConsumerTransactionContract {
             assertOutsideTransaction();
             return null;
         });
-        return new PaymentEventConsumer(json, target, BusinessMetrics.noop(), processed, 4, transactionManager, routing,
-                routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
+        var confirmation = new OrderPaymentConfirmationService(target, bindings, routing, routes, localTransaction);
+        return new PaymentEventConsumer(json, confirmation, BusinessMetrics.noop(), processed, 4, transactionManager,
+                routing, routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
     }
 
     private int runRecovery(OrderService target) {
@@ -361,8 +368,8 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     private String message() throws Exception {
-        PaymentEventPayload payload =
-                new PaymentEventPayload(80001L, ORDER_ID, USER_ID, new BigDecimal("99.00"), "SUCCEEDED");
+        PaymentEventPayload payload = new PaymentEventPayload(80001L, ORDER_ID, USER_ID, new BigDecimal("99.00"),
+                "SUCCEEDED", "CNY", "trade-1");
         return json.writeValueAsString(OutboxEvent.create("payment-contract", "Payment", "80001",
                 EventTypes.PAYMENT_SUCCEEDED, "payment", "1.0.0", payload).withAggregateVersion(1));
     }

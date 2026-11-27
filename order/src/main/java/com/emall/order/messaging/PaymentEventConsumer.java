@@ -12,7 +12,8 @@ import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.region.OwnershipGuard;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
-import com.emall.order.service.OrderService;
+import com.emall.order.payment.OrderPaymentConfirmationService;
+import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -23,29 +24,29 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 @Component
 public class PaymentEventConsumer {
-    private final OrderService orderService;
+    private final OrderPaymentConfirmationService confirmations;
     private final MessageConsumerTemplate consumerTemplate;
     private final ObjectMapper objectMapper;
     private final ShardRoutingOperations shardRoutingOperations;
     private final ShardRouteIndex shardRouteIndex;
     private final OwnershipGuard ownershipGuard;
 
-    public PaymentEventConsumer(ObjectMapper objectMapper, OrderService orderService, BusinessMetrics businessMetrics,
-            ProcessedMessageRepository processedMessageRepository,
+    public PaymentEventConsumer(ObjectMapper objectMapper, OrderPaymentConfirmationService confirmations,
+            BusinessMetrics businessMetrics, ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.payment-consumer-max-attempts:4}") int maxAttempts) {
-        this(objectMapper, orderService, businessMetrics, processedMessageRepository, maxAttempts, null,
+        this(objectMapper, confirmations, businessMetrics, processedMessageRepository, maxAttempts, null,
                 ShardRoutingOperations.noop(), ShardRouteIndex.local(), new InMemoryAggregateVersionGuard(),
                 OwnershipGuard.noop(), 3);
     }
 
     @Autowired
-    public PaymentEventConsumer(ObjectMapper objectMapper, OrderService orderService, BusinessMetrics businessMetrics,
-            ProcessedMessageRepository processedMessageRepository,
+    public PaymentEventConsumer(ObjectMapper objectMapper, OrderPaymentConfirmationService confirmations,
+            BusinessMetrics businessMetrics, ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.payment-consumer-max-attempts:4}") int maxAttempts,
             PlatformTransactionManager transactionManager, ShardRoutingOperations shardRoutingOperations,
             ShardRouteIndex shardRouteIndex, AggregateVersionGuard aggregateVersionGuard, OwnershipGuard ownershipGuard,
             @Value("${emall.order.local-transaction-timeout-seconds:3}") int transactionTimeoutSeconds) {
-        this.orderService = orderService;
+        this.confirmations = confirmations;
         this.objectMapper = objectMapper;
         this.shardRoutingOperations = shardRoutingOperations;
         this.shardRouteIndex = shardRouteIndex;
@@ -63,11 +64,24 @@ public class PaymentEventConsumer {
             return;
         }
         EventContractRegistry.validate(event);
-        long orderId = PaymentEventPayload.from(event).orderId();
+        PaymentEventPayload payload = PaymentEventPayload.from(event);
+        // Legacy events lack a trade reference; the payment confirmation worker will
+        // deliver the full command.
+        if (payload.channelTradeNo() == null) {
+            return;
+        }
+        long orderId = payload.orderId();
         long userId = shardRouteIndex.resolveRequired("order-id", Long.toString(orderId), orderId);
         ownershipGuard.checkWrite("order", userId);
         // Keep routing and ownership lookups outside the local consume transaction.
-        shardRoutingOperations.execute("order_record", userId, () -> consumerTemplate.consume(event,
-                EventTypes.PAYMENT_SUCCEEDED, ignored -> orderService.deferPaymentConfirmation(orderId)));
+        shardRoutingOperations.execute("order_record", userId,
+                () -> consumerTemplate.consume(event, EventTypes.PAYMENT_SUCCEEDED, ignored -> {
+                    if (!"SUCCEEDED".equals(payload.status())
+                            || !Long.toString(payload.paymentId()).equals(event.aggregateId())) {
+                        throw new IllegalArgumentException("payment event identity or status is inconsistent");
+                    }
+                    confirmations.defer(new OrderPaymentConfirmationCommand(orderId, payload.paymentId(),
+                            payload.amount(), payload.currency(), payload.channelTradeNo()), payload.userId());
+                }));
     }
 }

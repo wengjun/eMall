@@ -33,6 +33,34 @@ import org.junit.jupiter.api.Test;
 import org.springframework.web.client.RestClient;
 
 class PaymentServiceTest {
+    @Test
+    void recoversLostCreateResponseWithoutOpeningASecondChannelPayment() {
+        ControlledPaymentChannelClient channel = new ControlledPaymentChannelClient();
+        channel.lostCreateResponses = 1;
+        PaymentService service = newPaymentService(new InMemoryPaymentSettlementRepository(), channel);
+        BigDecimal amount = new BigDecimal("99.00");
+        assertThatThrownBy(() -> service.create("web", 1001, 2001, amount, "alipay"))
+                .hasMessageContaining("response lost");
+        var intent = service.findInitiating(1).get(0);
+        assertThatThrownBy(() -> service.create("app", 1001, 2001, amount, "wechat"))
+                .hasMessageContaining("already has a payment intent");
+        assertThat(service.recoverIntent(intent).status()).isEqualTo(PaymentStatus.CREATED);
+        assertThat(service.create("web", 1001, 2001, amount, "alipay").paymentId()).isEqualTo(intent.paymentId());
+        assertThat(channel.payments).hasSize(1);
+        assertThat(service.findInitiating(1)).isEmpty();
+    }
+
+    @Test
+    void queuesOneRefundWhenLatePaymentCannotFulfillACancelledOrder() {
+        RecordingOrderClient client = new RecordingOrderClient();
+        PaymentService service = newPaymentServiceWithOrderClient(client);
+        var payment = service.create("late-pay", 1010, 2010, new BigDecimal("21.00"), "alipay");
+        client.status = "CANCELLED";
+        assertThat(service.callback(payment.channelTradeNo(), payment.paymentId(), payment.amount()).status())
+                .isEqualTo(PaymentStatus.REFUNDING);
+        service.retryOrderConfirmation(payment.paymentId());
+        assertThat(service.findCreatedRefunds(10)).hasSize(1);
+    }
 
     @Test
     void reconcilesMatchedPaymentStatement() {
@@ -370,6 +398,7 @@ class PaymentServiceTest {
     }
 
     private static final class RecordingOrderClient extends OrderClient {
+        private String status = "CREATED";
         private boolean confirmOrders;
         private int payOrderCalls;
 
@@ -385,7 +414,7 @@ class PaymentServiceTest {
 
         @Override
         public OrderPaymentSnapshot paymentSnapshot(long orderId) {
-            return new OrderPaymentSnapshot(orderId, 2010L, new BigDecimal("21.00"), "CNY", "CREATED");
+            return new OrderPaymentSnapshot(orderId, 2010L, new BigDecimal("21.00"), "CNY", status);
         }
 
         @Override
@@ -401,6 +430,12 @@ class PaymentServiceTest {
         private ChannelOperationStatus refundRequestStatus = ChannelOperationStatus.PROCESSING;
         private int refundFailuresRemaining;
         private int refundRequests;
+        private int lostCreateResponses;
+
+        @Override
+        public java.util.Optional<ChannelPaymentResult> findByMerchantPaymentId(String channel, long paymentId) {
+            return java.util.Optional.ofNullable(payments.get(channel + ":controlled-pay-" + paymentId));
+        }
 
         @Override
         public ChannelPaymentResult createPayment(String requestId, long paymentId, long orderId, BigDecimal amount,
@@ -408,6 +443,9 @@ class PaymentServiceTest {
             ChannelPaymentResult result = new ChannelPaymentResult("controlled-pay-" + paymentId,
                     ChannelOperationStatus.PROCESSING, amount, currency, "created");
             payments.put(channel + ':' + result.channelTradeNo(), result);
+            if (lostCreateResponses-- > 0) {
+                throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "create response lost");
+            }
             return result;
         }
 

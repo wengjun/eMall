@@ -8,7 +8,9 @@
     "orderId": {"type": "integer"},
     "userId": {"type": "integer"},
     "amount": {"type": "number"},
-    "status": {"type": "string"}
+    "status": {"type": "string"},
+    "currency": {"type": "string"},
+    "channelTradeNo": {"type": "string"}
   },
   "additionalProperties": true
 }

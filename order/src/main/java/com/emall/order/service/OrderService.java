@@ -292,6 +292,11 @@ public class OrderService {
 
     private Order payAfterRetry(Order order) {
         InventoryReservation reservation = inventoryClient.confirm(order.inventoryReservationId());
+        if (reservation != null && reservation.released()) {
+            Order releasing = persistTransition("cancel-unfulfillable-payment", order,
+                    order.markPendingRetry("inventory release pending"), null);
+            return isPendingRelease(releasing) ? cancelAfterRetry(releasing) : releasing;
+        }
         if (reservation != null && reservation.confirmed()) {
             if (!marketingClient.confirmCoupon(order.requestId(), order.couponId(), order.orderId())) {
                 return persistTransition("pay-pending-coupon", order, order.markPendingRetry("coupon confirm pending"),
@@ -335,7 +340,7 @@ public class OrderService {
         });
     }
 
-    private Order findInCurrentShard(long orderId) {
+    public Order findInCurrentShard(long orderId) {
         return orderRepository.findById(orderId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found"));
     }

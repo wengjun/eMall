@@ -3,8 +3,11 @@ package com.emall.common.event;
 import java.math.BigDecimal;
 import java.util.Map;
 
-public record PaymentEventPayload(long paymentId, long orderId, long userId, BigDecimal amount,
-        String status) implements VersionedEventPayload {
+public record PaymentEventPayload(long paymentId, long orderId, long userId, BigDecimal amount, String status,
+        String currency, String channelTradeNo) implements VersionedEventPayload {
+    public PaymentEventPayload(long paymentId, long orderId, long userId, BigDecimal amount, String status) {
+        this(paymentId, orderId, userId, amount, status, null, null);
+    }
     public static final int CURRENT_SCHEMA_VERSION = 1;
 
     @Override
@@ -14,7 +17,13 @@ public record PaymentEventPayload(long paymentId, long orderId, long userId, Big
 
     @Override
     public Map<String, Object> toMap() {
-        return Map.of("paymentId", paymentId, "orderId", orderId, "userId", userId, "amount", amount, "status", status);
+        Map<String, Object> fields = new java.util.HashMap<>(Map.of("paymentId", paymentId, "orderId", orderId,
+                "userId", userId, "amount", amount, "status", status));
+        if (currency != null && channelTradeNo != null) {
+            fields.put("currency", currency);
+            fields.put("channelTradeNo", channelTradeNo);
+        }
+        return Map.copyOf(fields);
     }
 
     public static PaymentEventPayload from(OutboxEvent event) {
@@ -24,6 +33,8 @@ public record PaymentEventPayload(long paymentId, long orderId, long userId, Big
                 EventPayloadValues.requiredLong(payload, "orderId"),
                 EventPayloadValues.optionalLong(payload, "userId", 0L),
                 EventPayloadValues.optionalDecimal(payload, "amount", BigDecimal.ZERO),
-                EventPayloadValues.optionalString(payload, "status", "UNKNOWN"));
+                EventPayloadValues.optionalString(payload, "status", "UNKNOWN"),
+                EventPayloadValues.optionalString(payload, "currency", null),
+                EventPayloadValues.optionalString(payload, "channelTradeNo", null));
     }
 }

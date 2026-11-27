@@ -80,6 +80,21 @@
 - 下游恢复时逐步放量。
 - 失败状态必须可查询、可重试、可审计。
 
+## 交易链升级与恢复
+
+- 升级前在每个支付物理分表检查历史冲突：
+  `SELECT order_id, COUNT(*) FROM payment_order WHERE status <> 'CLOSED' GROUP BY order_id HAVING COUNT(*) > 1`。
+  先对账，不要直接删除重复记录。支付 V12 使用 MySQL 8 函数唯一索引。
+  检查每个实际读写的分表及归档表都已升级。先迁移，再切换服务；切换期间暂停旧版支付写入并排空在途请求。
+  旧节点不能识别 `INITIATING`，不要在仍有该状态时直接回滚旧版本。
+- 渠道必须按 `Idempotency-Key: pay-{paymentId}` 原子去重，并支持
+  `GET /v1/payments/{channel}/merchant/{paymentId}` 按商户支付号查单。
+  只有权威的“未创建”才返回 404；超时、鉴权错误或不可确定的状态不能映射为 404。
+  退款提交同样必须按 `refund-{refundId}` 去重。未通过渠道契约联调前，不应接入真实资金。
+- 渠道受理后丢失响应：查本地 `INITIATING` 记录和原商户支付号，不能人工换号补发。
+  库存释放且订单已取消时，已收款的支付进入原支付单的退款流程；确认渠道退款终态后再关闭告警。
+  对长期未推进的支付、退款失败以及 `order_confirmed=false` 的成功支付分别对账。
+
 ## 容灾
 
 真实生产应验证：

@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class PaymentCompensationJob {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(PaymentCompensationJob.class);
     private final PaymentService paymentService;
     private final PartitionedShardWorkCoordinator workCoordinator;
     private final int maxPartitionsPerRun;
@@ -23,6 +24,23 @@ public class PaymentCompensationJob {
         this.workCoordinator = workCoordinator;
         this.maxPartitionsPerRun = maxPartitionsPerRun;
         this.leaseTtl = leaseTtl;
+    }
+
+    @Scheduled(fixedDelay = 5000)
+    public void recoverIntents() {
+        executePartitioned("payment.compensation.recover-intents", "payment_order", 100, (limit, lease) -> {
+            int attempted = 0;
+            for (var intent : paymentService.findInitiating(limit)) {
+                lease.requireValid();
+                try {
+                    paymentService.recoverIntent(intent);
+                } catch (RuntimeException ex) {
+                    LOG.warn("Payment intent {} is awaiting channel recovery", intent.paymentId(), ex);
+                }
+                attempted++;
+            }
+            return attempted;
+        });
     }
 
     @Scheduled(fixedDelay = 5000)
@@ -39,7 +57,11 @@ public class PaymentCompensationJob {
         int processed = 0;
         for (var payment : paymentService.findSucceededButUnconfirmed(limit)) {
             lease.requireValid();
-            paymentService.retryOrderConfirmation(payment.paymentId());
+            try {
+                paymentService.retryOrderConfirmation(payment.paymentId());
+            } catch (RuntimeException ex) {
+                LOG.warn("Payment {} is awaiting order confirmation", payment.paymentId(), ex);
+            }
             processed++;
         }
         return processed;

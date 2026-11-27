@@ -25,4 +25,6 @@ public interface PaymentRepository {
     boolean markOrderConfirmed(long paymentId, PaymentStatus expectedStatus, PaymentOrder payment);
 
     List<PaymentOrder> findUnconfirmedByStatus(PaymentStatus status, int limit);
+
+    void recordRecoveryAttempt(long paymentId, PaymentStatus expectedStatus);
 }

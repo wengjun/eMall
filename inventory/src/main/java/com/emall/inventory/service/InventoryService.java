@@ -191,7 +191,8 @@ public class InventoryService {
 
     private InventoryReservation confirmInShard(InventoryReservation reservation) {
         ownershipGuard.checkWrite("inventory", reservation.skuId());
-        if (reservation.status() == ReservationStatus.CONFIRMED) {
+        if (reservation.status() == ReservationStatus.CONFIRMED || reservation.status() == ReservationStatus.RELEASED
+                || reservation.status() == ReservationStatus.REJECTED) {
             return reservation;
         }
         if (reservation.status() != ReservationStatus.RESERVED) {

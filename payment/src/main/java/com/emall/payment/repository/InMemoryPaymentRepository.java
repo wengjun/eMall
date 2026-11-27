@@ -14,12 +14,18 @@ import org.springframework.stereotype.Repository;
 @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
 public class InMemoryPaymentRepository implements PaymentRepository {
     private final ConcurrentMap<Long, PaymentOrder> byId = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, Long> idByOrder = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Long> idByRequest = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Long> idByTradeNo = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, Long> orderIdByPaymentId = new ConcurrentHashMap<>();
 
     @Override
-    public PaymentOrder save(PaymentOrder payment) {
+    public synchronized PaymentOrder save(PaymentOrder payment) {
+        if (idByOrder.containsKey(payment.orderId()) || byId.containsKey(payment.paymentId())
+                || idByRequest.containsKey(payment.requestId())) {
+            throw new org.springframework.dao.DuplicateKeyException("payment intent already exists");
+        }
+        idByOrder.put(payment.orderId(), payment.paymentId());
         byId.put(payment.paymentId(), payment);
         idByRequest.put(payment.requestId(), payment.paymentId());
         orderIdByPaymentId.put(payment.paymentId(), payment.orderId());
@@ -74,6 +80,9 @@ public class InMemoryPaymentRepository implements PaymentRepository {
             if (payment.channelTradeNo() != null && !payment.channelTradeNo().isBlank()) {
                 idByTradeNo.put(tradeKey(payment.channel(), payment.channelTradeNo()), payment.paymentId());
             }
+            if (payment.status() == PaymentStatus.CLOSED) {
+                idByOrder.remove(payment.orderId(), payment.paymentId());
+            }
             return payment;
         });
         return updated.value();
@@ -97,6 +106,15 @@ public class InMemoryPaymentRepository implements PaymentRepository {
         return byId.values().stream().filter(payment -> payment.status() == status)
                 .filter(payment -> !payment.orderConfirmed()).sorted(Comparator.comparing(PaymentOrder::updatedAt))
                 .limit(limit).toList();
+    }
+
+    @Override
+    public void recordRecoveryAttempt(long paymentId, PaymentStatus expectedStatus) {
+        byId.computeIfPresent(paymentId,
+                (id, p) -> p.status() != expectedStatus || p.orderConfirmed()
+                        ? p
+                        : new PaymentOrder(id, p.requestId(), p.orderId(), p.userId(), p.amount(), p.channel(),
+                                p.channelTradeNo(), p.status(), false, p.createdAt(), java.time.Instant.now()));
     }
 
     private static final class AtomicFlag {

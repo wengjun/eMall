@@ -54,6 +54,27 @@ public class OrderPaymentConfirmationService {
                 && order.status() != OrderStatus.PAID) {
             return false;
         }
+        bind(command);
+        if (order.status() == OrderStatus.PAID) {
+            return true;
+        }
+        return orderService.pay(command.orderId()).status() == OrderStatus.PAID;
+    }
+
+    // The consumer establishes the shard and a local transaction before calling
+    // this method.
+    public void defer(OrderPaymentConfirmationCommand command, long userId) {
+        validate(command);
+        Order order = orderService.findInCurrentShard(command.orderId());
+        if (order.userId() != userId || order.payableAmount().compareTo(command.paidAmount()) != 0
+                || !order.currency().equals(command.currency())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "payment event does not match order");
+        }
+        bind(command);
+        orderService.deferPaymentConfirmation(command.orderId());
+    }
+
+    private void bind(OrderPaymentConfirmationCommand command) {
         OrderPaymentConfirmation supplied = new OrderPaymentConfirmation(command.orderId(), command.paymentId(),
                 command.paidAmount(), command.currency(), command.channelTradeNo(), Instant.now());
         OrderPaymentConfirmation persisted =
@@ -61,11 +82,6 @@ public class OrderPaymentConfirmationService {
         if (!persisted.matches(command)) {
             throw new BusinessException(ErrorCode.CONFLICT, "order is already bound to another payment");
         }
-        if (order.status() == OrderStatus.PAID) {
-            return true;
-        }
-        orderService.pay(command.orderId());
-        return true;
     }
 
     private void validate(OrderPaymentConfirmationCommand command) {
