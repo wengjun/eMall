@@ -27,9 +27,7 @@ public class OrderDubboService implements OrderRpcService {
 
     @Override
     public OrderPaymentSnapshot paymentSnapshot(long orderId) {
-        var order = orderService.get(orderId);
-        return new OrderPaymentSnapshot(order.orderId(), order.userId(), order.payableAmount(), order.currency(),
-                order.status().name());
+        return orderService.paymentSnapshot(orderId);
     }
 
     @Override

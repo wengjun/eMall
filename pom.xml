@@ -124,16 +124,6 @@
             </dependency>
             <dependency>
                 <groupId>com.emall</groupId>
-                <artifactId>pricing</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.emall</groupId>
-                <artifactId>marketing</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.emall</groupId>
                 <artifactId>chaos</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -199,8 +189,6 @@
                 <module>inventory</module>
                 <module>order</module>
                 <module>payment</module>
-                <module>pricing</module>
-                <module>marketing</module>
                 <module>chaos</module>
                 <module>identity</module>
                 <module>risk</module>

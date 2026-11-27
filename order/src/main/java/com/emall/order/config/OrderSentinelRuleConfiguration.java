@@ -29,11 +29,10 @@ public class OrderSentinelRuleConfiguration {
     @PostConstruct
     void loadRules() {
         FlowRuleManager.loadRules(List.of(flow("order.inventory.reserve", 5000), flow("order.inventory.confirm", 5000),
-                flow("order.inventory.release", 5000), flow("order.pricing.quote", 5000),
-                flow("order.marketing.quote", 3000)));
+                flow("order.inventory.release", 5000), flow("order.product.quote", 5000)));
         DegradeRuleManager.loadRules(List.of(degrade("order.inventory.reserve", 0.5, 30, 50),
                 degrade("order.inventory.confirm", 0.5, 30, 50), degrade("order.inventory.release", 0.5, 30, 50),
-                degrade("order.pricing.quote", 0.5, 10, 20), degrade("order.marketing.quote", 0.5, 10, 20)));
+                degrade("order.product.quote", 0.5, 10, 20)));
     }
 
     @EventListener(EnvironmentChangeEvent.class)

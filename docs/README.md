@@ -41,7 +41,7 @@
 
 ## 部署资产
 
-- [生产部署 Chart](../ops/helm/emall/README.md)：11 个扩展拓扑在线服务的唯一 Kubernetes 部署事实源。
+- [生产部署 Chart](../ops/helm/emall/README.md)：9 个扩展拓扑在线服务的唯一 Kubernetes 部署事实源。
 - [Kubernetes 辅助资产](../ops/k8s/README.md)：ExternalSecret、迁移过渡入口和混沌演练边界。
 - [运维配置索引](../ops/README.md)：本地运行和部署配置地图。
 - `../compose.yml`：本地运行拓扑。

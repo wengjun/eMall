@@ -76,8 +76,8 @@
         },
         "services": {
             "type": "array",
-            "minItems": 11,
-            "maxItems": 11,
+            "minItems": 9,
+            "maxItems": 9,
             "items": {
                 "type": "object",
                 "required": ["name", "port", "tier"],

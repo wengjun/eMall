@@ -40,8 +40,6 @@ HTTP 地址，方便本地临时直连和故障排查。
 核心交易链内部同步调用已增加 Dubbo RPC：
 
 - `order -> inventory`：库存预占、确认和释放。
-- `order -> pricing`：价格快照查询。
-- `order -> marketing`：优惠快照查询。
 - `payment -> order`：支付成功后通知订单状态流转。
 
 RPC 契约统一放在 `common/src/main/java/com/emall/common/rpc`，服务提供方使用 `@DubboService` 暴露，调用方使用
@@ -83,8 +81,7 @@ $env:EMALL_SENTINEL_API_PORT = "8719"
 当前 `order` 和 `payment` 的下游保护已经从 Resilience4j 收敛到 Sentinel：
 
 - `order.inventory.reserve`、`order.inventory.confirm`、`order.inventory.release`：库存预占、确认和释放。
-- `order.pricing.quote`：价格报价。
-- `order.marketing.quote`：促销报价，降级为无优惠。
+- `order.product.quote`：从商品分片走 HTTP 获取成交报价；异常时不使用默认价格。
 - `payment.order.pay`：支付成功后通知订单。
 
 这些资源使用 `@SentinelResource` 声明保护点，并提供 `blockHandler` 和 `fallback`。`blockHandler` 处理限流、
@@ -194,12 +191,12 @@ L2 缓存的读路径：
 3. Redis 未命中再加载数据库，随后同时写入 Redis 和本地缓存。
 4. 写操作先更新数据库，再删除或更新缓存，避免脏数据长期停留。
 
-`gateway`、`product`、`pricing` 增加了 `redis-cluster` profile，可以通过
+`gateway`、`product` 增加了 `redis-cluster` profile，可以通过
 `EMALL_REDIS_CLUSTER_NODES` 接入 Redis Cluster。默认本地仍然使用单节点 Redis，避免开发环境复杂化。
 
 ### Helm 部署
 
-`ops/helm/emall` 是 11 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
+`ops/helm/emall` 是 9 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
 拓扑分散、安全上下文、NetworkPolicy、Gateway API 和统一运行环境变量。`ops/k8s` 只保留不与在线工作负载竞争的
 ExternalSecret、迁移过渡入口和混沌演练。
 
@@ -211,4 +208,4 @@ Secret 管理、ALB、证书、预生产集群和云上托管中间件。
 
 可以这样总结：
 
-> 下单链路重点验证幂等、库存并发控制、Outbox 和失败恢复。扩展拓扑再引入 Nacos、Dubbo、独立报价与鉴权；是否达到容量目标以实测为准。
+> 下单链路重点验证幂等、库存并发控制、Outbox 和失败恢复。扩展拓扑再引入 Nacos、Dubbo、鉴权；是否达到容量目标以实测为准。

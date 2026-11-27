@@ -312,16 +312,6 @@ services:
     port: 8086
     tier: transaction
     sharding: true
-  - name: pricing
-    port: 8087
-    tier: core
-    sharding: true
-    rpcProvider: true
-  - name: marketing
-    port: 8088
-    tier: core
-    sharding: true
-    rpcProvider: true
   - name: identity
     port: 8097
     tier: transaction

@@ -14,6 +14,7 @@ import com.emall.common.metrics.BusinessMetricNames;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.outbox.OutboxRepository;
 import com.emall.common.region.OwnershipGuard;
+import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.trust.ClientTrustContext;
@@ -28,8 +29,7 @@ import com.emall.order.domain.OrderStatus;
 import com.emall.order.integration.InventoryClient;
 import com.emall.order.integration.InventoryClient.InventoryReservation;
 import com.emall.order.integration.InventoryClient.ReserveInventoryRequest;
-import com.emall.order.integration.MarketingClient;
-import com.emall.order.integration.PricingClient;
+import com.emall.order.integration.ProductQuoteClient;
 import com.emall.order.repository.OrderRepository;
 import com.emall.order.repository.CompensationCandidate;
 import com.emall.order.saga.OrderSagaCoordinator;
@@ -50,8 +50,6 @@ public class OrderService {
     private final OutboxRepository outboxRepository;
     private final SnowflakeIdGenerator idGenerator;
     private final InventoryClient inventoryClient;
-    private final PricingClient pricingClient;
-    private final MarketingClient marketingClient;
     private final ShardRoutingOperations shardRoutingOperations;
     private final ShardRouteIndex shardRouteIndex;
     private final OwnershipGuard ownershipGuard;
@@ -64,41 +62,37 @@ public class OrderService {
     private final OrderLocalTransaction localTransaction;
 
     public OrderService(OrderRepository orderRepository, OutboxRepository outboxRepository,
-            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, PricingClient pricingClient,
-            MarketingClient marketingClient) {
-        this(orderRepository, outboxRepository, idGenerator, inventoryClient, pricingClient, marketingClient,
+            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, ProductQuoteClient productQuoteClient) {
+        this(orderRepository, outboxRepository, idGenerator, inventoryClient, productQuoteClient,
                 ShardRoutingOperations.noop(), OwnershipGuard.noop(), BusinessMetrics.noop(),
                 IdentityAccessGuard.noop(), RiskGuard.noop(), localIdempotencyService(), OrderSubmissionGuard.noop(),
-                ShardRouteIndex.local(), OrderSagaCoordinator.local(orderRepository, inventoryClient, marketingClient),
+                ShardRouteIndex.local(), OrderSagaCoordinator.local(orderRepository, inventoryClient),
                 OrderLocalTransaction.direct());
     }
 
     public OrderService(OrderRepository orderRepository, OutboxRepository outboxRepository,
-            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, PricingClient pricingClient,
-            MarketingClient marketingClient, ShardRoutingOperations shardRoutingOperations,
-            OwnershipGuard ownershipGuard, BusinessMetrics businessMetrics, IdentityAccessGuard identityAccessGuard,
-            RiskGuard riskGuard, IdempotencyService idempotencyService, OrderSubmissionGuard orderSubmissionGuard) {
-        this(orderRepository, outboxRepository, idGenerator, inventoryClient, pricingClient, marketingClient,
+            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, ProductQuoteClient productQuoteClient,
+            ShardRoutingOperations shardRoutingOperations, OwnershipGuard ownershipGuard,
+            BusinessMetrics businessMetrics, IdentityAccessGuard identityAccessGuard, RiskGuard riskGuard,
+            IdempotencyService idempotencyService, OrderSubmissionGuard orderSubmissionGuard) {
+        this(orderRepository, outboxRepository, idGenerator, inventoryClient, productQuoteClient,
                 shardRoutingOperations, ownershipGuard, businessMetrics, identityAccessGuard, riskGuard,
                 idempotencyService, orderSubmissionGuard, ShardRouteIndex.local(),
-                OrderSagaCoordinator.local(orderRepository, inventoryClient, marketingClient),
-                OrderLocalTransaction.direct());
+                OrderSagaCoordinator.local(orderRepository, inventoryClient), OrderLocalTransaction.direct());
     }
 
     @Autowired
     public OrderService(OrderRepository orderRepository, OutboxRepository outboxRepository,
-            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, PricingClient pricingClient,
-            MarketingClient marketingClient, ShardRoutingOperations shardRoutingOperations,
-            OwnershipGuard ownershipGuard, BusinessMetrics businessMetrics, IdentityAccessGuard identityAccessGuard,
-            RiskGuard riskGuard, IdempotencyService idempotencyService, OrderSubmissionGuard orderSubmissionGuard,
+            SnowflakeIdGenerator idGenerator, InventoryClient inventoryClient, ProductQuoteClient productQuoteClient,
+            ShardRoutingOperations shardRoutingOperations, OwnershipGuard ownershipGuard,
+            BusinessMetrics businessMetrics, IdentityAccessGuard identityAccessGuard, RiskGuard riskGuard,
+            IdempotencyService idempotencyService, OrderSubmissionGuard orderSubmissionGuard,
             ShardRouteIndex shardRouteIndex, OrderSagaCoordinator sagaCoordinator,
             OrderLocalTransaction localTransaction) {
         this.orderRepository = orderRepository;
         this.outboxRepository = outboxRepository;
         this.idGenerator = idGenerator;
         this.inventoryClient = inventoryClient;
-        this.pricingClient = pricingClient;
-        this.marketingClient = marketingClient;
         this.shardRoutingOperations = shardRoutingOperations;
         this.shardRouteIndex = shardRouteIndex;
         this.ownershipGuard = ownershipGuard;
@@ -108,9 +102,8 @@ public class OrderService {
         this.idempotencyService = idempotencyService;
         this.orderSubmissionGuard = orderSubmissionGuard;
         this.localTransaction = localTransaction;
-        this.orderCreateWorkflow =
-                new OrderCreateWorkflow(orderRepository, outboxRepository, idGenerator, inventoryClient, pricingClient,
-                        marketingClient, businessMetrics, riskGuard, sagaCoordinator, localTransaction);
+        this.orderCreateWorkflow = new OrderCreateWorkflow(orderRepository, outboxRepository, idGenerator,
+                inventoryClient, productQuoteClient, businessMetrics, riskGuard, sagaCoordinator, localTransaction);
     }
 
     public Order create(String requestId, long userId, long skuId, int quantity) {
@@ -174,6 +167,17 @@ public class OrderService {
                 .findById(orderId).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found")));
     }
 
+    public OrderPaymentSnapshot paymentSnapshot(long orderId) {
+        return shardRoutingOperations.execute("order_record", orderRouteKey(orderId), () -> {
+            Order order = findInCurrentShard(orderId);
+            if (order.status() == OrderStatus.CREATED || order.status() == OrderStatus.PENDING_RETRY) {
+                requireSettledLegacyCoupon(order);
+            }
+            return new OrderPaymentSnapshot(orderId, order.userId(), order.payableAmount(), order.currency(),
+                    order.status().name());
+        });
+    }
+
     public List<CompensationCandidate> dueCompensations(int limit, Instant now) {
         return orderRepository.dueCompensations(now, Math.max(1, Math.min(limit, 1000)));
     }
@@ -208,6 +212,7 @@ public class OrderService {
         if (order.status() == OrderStatus.PAID) {
             return order;
         }
+        requireSettledLegacyCoupon(order);
         if (isPendingConfirmation(order)) {
             return order;
         }
@@ -233,6 +238,7 @@ public class OrderService {
         if (order.status() == OrderStatus.CANCELLED || order.status() == OrderStatus.CLOSED) {
             return order;
         }
+        requireSettledLegacyCoupon(order);
         if (order.status() == OrderStatus.PAID || isPendingConfirmation(order)) {
             throw new BusinessException(ErrorCode.CONFLICT, "paid or confirming order requires refund flow");
         }
@@ -262,6 +268,7 @@ public class OrderService {
         if (order.status() != OrderStatus.PENDING_RETRY) {
             return order;
         }
+        requireSettledLegacyCoupon(order);
         if (isPendingConfirmation(order)) {
             return payAfterRetry(order);
         }
@@ -306,10 +313,6 @@ public class OrderService {
             return isPendingRelease(releasing) ? cancelAfterRetry(releasing) : releasing;
         }
         if (reservation != null && reservation.confirmed()) {
-            if (!marketingClient.confirmCoupon(order.requestId(), order.couponId(), order.orderId())) {
-                return persistTransition("pay-pending-coupon", order, order.markPendingRetry("coupon confirm pending"),
-                        null);
-            }
             Order paid = order.markPaid();
             Order persisted = persistTransition("retry-pay", order, paid, EventTypes.ORDER_PAID);
             if (persisted.equals(paid)) {
@@ -323,9 +326,6 @@ public class OrderService {
     private Order cancelAfterRetry(Order order) {
         InventoryReservation reservation = inventoryClient.release(order.inventoryReservationId());
         if (reservation != null && reservation.released()) {
-            if (!marketingClient.releaseCoupon(order.requestId(), order.couponId(), order.orderId())) {
-                return order;
-            }
             Order cancelled = order.markCancelled();
             Order persisted = persistTransition("retry-cancel", order, cancelled, EventTypes.ORDER_CANCELLED);
             if (persisted.equals(cancelled)) {
@@ -356,6 +356,13 @@ public class OrderService {
     private boolean isPendingConfirmation(Order order) {
         return order.status() == OrderStatus.PENDING_RETRY && ("payment confirm pending".equals(order.failureReason())
                 || "coupon confirm pending".equals(order.failureReason()));
+    }
+
+    private void requireSettledLegacyCoupon(Order order) {
+        if ((order.couponId() != null && !order.couponId().isBlank())
+                || "coupon confirm pending".equals(order.failureReason())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "legacy coupon requires reconciliation");
+        }
     }
 
     private boolean isPendingRelease(Order order) {

@@ -13,29 +13,15 @@ class GatewayRoutingContractIT {
         String baseUrl = ProductionHttpGate.envOrDefault("EMALL_BASE_URL", "http://localhost:8080");
         String suffix = String.valueOf(System.currentTimeMillis());
 
-        long userId = ProductionHttpGate.registerShopper(baseUrl, "166" + suffix.substring(suffix.length() - 8),
-                "gateway-contract");
-        long skuId = ProductionHttpGate.postJson(baseUrl, "/api/products",
-                Map.of("spuId", Long.parseLong("7" + suffix.substring(suffix.length() - 8)), "title",
-                        "gateway contract sku " + suffix, "category", "contract", "price", BigDecimal.valueOf(1999, 0)),
-                null).path("data").path("skuId").asLong();
-
-        ProductionHttpGate.postJson(baseUrl, "/api/prices",
-                Map.of("skuId", skuId, "listPrice", BigDecimal.valueOf(1999, 0), "salePrice",
-                        BigDecimal.valueOf(1799, 0), "currency", "CNY", "active", true),
-                null);
+        String setupToken = ProductionHttpGate.requireEnv("EMALL_SMOKE_SETUP_ACCESS_TOKEN");
+        long skuId = ProductionHttpGate.createOnSaleProduct(baseUrl, suffix, new BigDecimal("1799.00"), setupToken);
         ProductionHttpGate.postJson(baseUrl, "/api/inventory/" + skuId + "/stock",
-                Map.of("requestId", "routing-stock-" + skuId, "quantity", 5), null);
+                Map.of("requestId", "routing-stock-" + skuId, "quantity", 5), null,
+                Map.of("Authorization", "Bearer " + setupToken));
 
         assertThat(ProductionHttpGate.getJson(baseUrl, "/api/products/" + skuId).path("data").path("skuId").asLong())
                 .isEqualTo(skuId);
-        assertThat(
-                ProductionHttpGate.postJson(baseUrl, "/api/prices/quotes", Map.of("skuId", skuId, "quantity", 2), null)
-                        .path("data").path("subtotal").decimalValue())
-                .isEqualByComparingTo(BigDecimal.valueOf(3598, 0));
-        assertThat(ProductionHttpGate
-                .postJson(baseUrl, "/api/marketing/quotes",
-                        Map.of("userId", userId, "orderAmount", BigDecimal.valueOf(3598, 0)), null)
-                .path("data").path("payableAmount").decimalValue()).isPositive();
+        assertThat(ProductionHttpGate.getJson(baseUrl, "/api/products/" + skuId + "/quote?quantity=2").path("data")
+                .path("subtotal").decimalValue()).isEqualByComparingTo(BigDecimal.valueOf(3598, 0));
     }
 }

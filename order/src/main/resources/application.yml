@@ -82,8 +82,7 @@ emall:
     topic: emall.order.events
   downstream:
     inventory-url: ${EMALL_INVENTORY_URL:http://localhost:8083}
-    pricing-url: ${EMALL_PRICING_URL:http://localhost:8087}
-    marketing-url: ${EMALL_MARKETING_URL:http://localhost:8088}
+    product-url: ${EMALL_PRODUCT_URL:http://localhost:8082}
   rpc:
     protocol: ${EMALL_RPC_PROTOCOL:http}
   http-client:
@@ -111,10 +110,8 @@ emall:
           qps: ${EMALL_SENTINEL_ORDER_INVENTORY_CONFIRM_QPS:5000}
         order.inventory.release:
           qps: ${EMALL_SENTINEL_ORDER_INVENTORY_RELEASE_QPS:5000}
-        order.pricing.quote:
-          qps: ${EMALL_SENTINEL_ORDER_PRICING_QUOTE_QPS:5000}
-        order.marketing.quote:
-          qps: ${EMALL_SENTINEL_ORDER_MARKETING_QUOTE_QPS:3000}
+        order.product.quote:
+          qps: ${EMALL_SENTINEL_ORDER_PRODUCT_QUOTE_QPS:5000}
 
 dubbo:
   application:

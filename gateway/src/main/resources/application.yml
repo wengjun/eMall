@@ -70,14 +70,6 @@ spring:
           uri: ${EMALL_PAYMENT_URL:lb://payment}
           predicates:
             - Path=/api/payments/**
-        - id: pricing
-          uri: ${EMALL_PRICING_URL:lb://pricing}
-          predicates:
-            - Path=/api/prices/**
-        - id: marketing
-          uri: ${EMALL_MARKETING_URL:lb://marketing}
-          predicates:
-            - Path=/api/marketing/**
         - id: identity
           uri: ${EMALL_IDENTITY_URL:lb://identity}
           predicates:

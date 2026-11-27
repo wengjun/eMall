@@ -9,10 +9,8 @@ import com.emall.order.domain.Order;
 import com.emall.order.integration.InventoryClient;
 import com.emall.order.integration.InventoryClient.InventoryReservation;
 import com.emall.order.integration.InventoryClient.ReserveInventoryRequest;
-import com.emall.order.integration.MarketingClient;
-import com.emall.order.integration.MarketingClient.PromotionQuote;
-import com.emall.order.integration.PricingClient;
-import com.emall.order.integration.PricingClient.PriceQuote;
+import com.emall.order.integration.ProductQuoteClient;
+import com.emall.common.rpc.PriceQuoteView;
 import com.emall.order.repository.InMemoryOrderRepository;
 import com.emall.order.repository.InMemoryOutboxRepository;
 import java.math.BigDecimal;
@@ -31,9 +29,8 @@ class OrderConcurrencyTest {
     @Test
     void shouldPublishPaidEventOnceWhenPayRequestsRace() throws Exception {
         InMemoryOutboxRepository outboxRepository = new InMemoryOutboxRepository();
-        OrderService orderService =
-                new OrderService(new InMemoryOrderRepository(), outboxRepository, new SnowflakeIdGenerator(3),
-                        new AlwaysConfirmInventoryClient(), new FixedPricingClient(), new NoDiscountMarketingClient());
+        OrderService orderService = new OrderService(new InMemoryOrderRepository(), outboxRepository,
+                new SnowflakeIdGenerator(3), new AlwaysConfirmInventoryClient(), new FixedProductQuoteClient());
         Order order = orderService.create("order-race-001", 70001L, 30001L, 1);
 
         ExecutorService executor = Executors.newFixedThreadPool(8);
@@ -93,27 +90,17 @@ class OrderConcurrencyTest {
         }
     }
 
-    private static final class FixedPricingClient extends PricingClient {
-        private FixedPricingClient() {
+    private static final class FixedProductQuoteClient extends ProductQuoteClient {
+        private FixedProductQuoteClient() {
             super(null);
         }
 
         @Override
-        public PriceQuote quote(long skuId, int quantity) {
+        public PriceQuoteView quote(long skuId, int quantity) {
             BigDecimal unitPrice = new BigDecimal("100.00");
-            return new PriceQuote(skuId, unitPrice, quantity, unitPrice.multiply(BigDecimal.valueOf(quantity)), "CNY",
-                    1L, Instant.now());
+            return new PriceQuoteView(skuId, unitPrice, quantity, unitPrice.multiply(BigDecimal.valueOf(quantity)),
+                    "CNY", 1L, Instant.now());
         }
     }
 
-    private static final class NoDiscountMarketingClient extends MarketingClient {
-        private NoDiscountMarketingClient() {
-            super(null);
-        }
-
-        @Override
-        public PromotionQuote quote(long userId, BigDecimal orderAmount) {
-            return new PromotionQuote(userId, orderAmount, BigDecimal.ZERO, orderAmount, null, Instant.now());
-        }
-    }
 }

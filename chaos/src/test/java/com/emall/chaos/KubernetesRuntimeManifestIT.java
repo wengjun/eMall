@@ -25,8 +25,8 @@ class KubernetesRuntimeManifestIT {
     private static final Path REPOSITORY_ROOT = Path.of("..").normalize();
     private static final Path MANIFEST_DIR = REPOSITORY_ROOT.resolve("ops/k8s");
     private static final Path CHART_DIR = REPOSITORY_ROOT.resolve("ops/helm/emall");
-    private static final List<String> ONLINE_SERVICES = List.of("gateway", "routing", "user", "product", "inventory",
-            "order", "payment", "pricing", "marketing", "identity", "risk");
+    private static final List<String> ONLINE_SERVICES =
+            List.of("gateway", "routing", "user", "product", "inventory", "order", "payment", "identity", "risk");
     private static final List<String> MIGRATION_RUNNER_SERVICES =
             ONLINE_SERVICES.stream().filter(service -> !service.equals("gateway")).sorted().toList();
 
@@ -64,8 +64,8 @@ class KubernetesRuntimeManifestIT {
         String network = Files.readString(CHART_DIR.resolve("templates/network-policy.yaml"));
 
         assertThat(chart).contains("emall.io/deployment-source: authoritative").contains("kubeVersion:");
-        assertThat(schema).contains("\"minItems\": 11").contains("\"maxItems\": 11")
-                .contains("\"not\": {\"enum\": [\"latest\"]}");
+        assertThat(schema).contains("\"minItems\": " + ONLINE_SERVICES.size())
+                .contains("\"maxItems\": " + ONLINE_SERVICES.size()).contains("\"not\": {\"enum\": [\"latest\"]}");
         assertThat(rollout).contains("kind: Rollout").contains("topologySpreadConstraints:")
                 .contains("podAntiAffinity:").contains("runAsNonRoot: true").contains("readOnlyRootFilesystem: true")
                 .contains("allowPrivilegeEscalation: false").contains("startupProbe:").contains("readinessProbe:")

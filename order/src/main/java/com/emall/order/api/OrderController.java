@@ -95,9 +95,7 @@ public class OrderController {
     @GetMapping("/{orderId}/payment-snapshot")
     public ApiResponse<OrderPaymentSnapshot> paymentSnapshot(@PathVariable long orderId) {
         authorizationGuard.requireServiceOrOperator();
-        Order order = orderService.get(orderId);
-        return ApiResponse.ok(new OrderPaymentSnapshot(order.orderId(), order.userId(), order.payableAmount(),
-                order.currency(), order.status().name()));
+        return ApiResponse.ok(orderService.paymentSnapshot(orderId));
     }
 
     @PostMapping("/{orderId}/confirm-payment")

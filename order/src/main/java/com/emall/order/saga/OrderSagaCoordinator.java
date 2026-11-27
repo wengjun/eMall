@@ -1,7 +1,6 @@
 package com.emall.order.saga;
 
 import com.emall.order.integration.InventoryClient;
-import com.emall.order.integration.MarketingClient;
 import com.emall.order.repository.OrderRepository;
 import com.emall.common.sharding.ShardRoutingOperations;
 import java.time.Duration;
@@ -15,29 +14,28 @@ public class OrderSagaCoordinator {
     private final OrderSagaStateService stateService;
     private final OrderRepository orderRepository;
     private final InventoryClient inventoryClient;
-    private final MarketingClient marketingClient;
     private final ShardRoutingOperations shardRoutingOperations;
 
     public OrderSagaCoordinator(OrderSagaStateService stateService, OrderRepository orderRepository,
-            InventoryClient inventoryClient, MarketingClient marketingClient,
-            ShardRoutingOperations shardRoutingOperations) {
+            InventoryClient inventoryClient, ShardRoutingOperations shardRoutingOperations) {
         this.stateService = stateService;
         this.orderRepository = orderRepository;
         this.inventoryClient = inventoryClient;
-        this.marketingClient = marketingClient;
         this.shardRoutingOperations = shardRoutingOperations;
     }
 
-    public static OrderSagaCoordinator local(OrderRepository orderRepository, InventoryClient inventoryClient,
-            MarketingClient marketingClient) {
+    public static OrderSagaCoordinator local(OrderRepository orderRepository, InventoryClient inventoryClient) {
         return new OrderSagaCoordinator(new OrderSagaStateService(new InMemoryOrderSagaRepository()), orderRepository,
-                inventoryClient, marketingClient, ShardRoutingOperations.noop());
+                inventoryClient, ShardRoutingOperations.noop());
     }
 
     public OrderCreateSaga start(long sagaId, String requestId, long orderId, long userId, long skuId) {
         return stateService.find(requestId).map(existing -> {
             if (existing.userId() != userId || existing.skuId() != skuId) {
                 throw new IllegalStateException("order saga request ID was reused with different arguments");
+            }
+            if (requiresLegacyReconciliation(existing)) {
+                throw new IllegalStateException("legacy coupon saga requires reconciliation");
             }
             if (existing.status() == OrderSagaStatus.COMPENSATED) {
                 return stateService.save(existing.restart(Instant.now()));
@@ -100,6 +98,11 @@ public class OrderSagaCoordinator {
             stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
             return;
         }
+        if (requiresLegacyReconciliation(current)) {
+            stateService
+                    .save(current.status(OrderSagaStatus.MANUAL_REVIEW, "legacy coupon requires reconciliation", null));
+            return;
+        }
         if (current.attempts() >= MAXIMUM_COMPENSATION_ATTEMPTS) {
             stateService.save(current.status(OrderSagaStatus.MANUAL_REVIEW, truncate(error), null));
             return;
@@ -108,12 +111,11 @@ public class OrderSagaCoordinator {
         OrderCreateSaga compensating =
                 stateService.save(current.status(OrderSagaStatus.COMPENSATING, truncate(error), nextRetryAt));
         boolean inventoryReleased = releaseInventory(compensating);
-        boolean couponReleased = releaseCoupon(compensating);
         OrderCreateSaga latest = stateService.require(requestId);
         if (latest.status() == OrderSagaStatus.COMPLETED || latest.status() == OrderSagaStatus.COMPENSATED) {
             return;
         }
-        if (inventoryReleased && couponReleased) {
+        if (inventoryReleased) {
             stateService.save(latest.status(OrderSagaStatus.COMPENSATED, truncate(error), null));
             return;
         }
@@ -121,8 +123,7 @@ public class OrderSagaCoordinator {
                 ? null
                 : Instant.now().plus(compensationBackoff(latest.attempts()));
         stateService.save(latest.status(OrderSagaStatus.MANUAL_REVIEW,
-                truncate(error + "; inventoryReleased=" + inventoryReleased + "; couponReleased=" + couponReleased),
-                retryAt));
+                truncate(error + "; inventoryReleased=" + inventoryReleased), retryAt));
     }
 
     private boolean ownsPersistedOrder(OrderCreateSaga saga) {
@@ -155,26 +156,8 @@ public class OrderSagaCoordinator {
         }
     }
 
-    private boolean releaseCoupon(OrderCreateSaga saga) {
-        if (saga.stage().ordinal() < OrderSagaStage.COUPON_RESERVING.ordinal() || saga.couponId() == null
-                || saga.couponId().isBlank()) {
-            return true;
-        }
-        try {
-            MarketingClient.CouponReservation observed = marketingClient.getCoupon(saga.couponId());
-            if (observed == null) {
-                return false;
-            }
-            if (!"RESERVED".equals(observed.status())) {
-                return !"USED".equals(observed.status());
-            }
-            if (!saga.requestId().equals(observed.reservationId()) || saga.orderId() != observed.orderId()) {
-                return true;
-            }
-            return marketingClient.releaseCoupon(saga.requestId(), saga.couponId(), saga.orderId());
-        } catch (RuntimeException ex) {
-            return false;
-        }
+    private boolean requiresLegacyReconciliation(OrderCreateSaga saga) {
+        return (saga.couponId() != null && !saga.couponId().isBlank()) || saga.stage().name().startsWith("COUPON_");
     }
 
     private Duration compensationBackoff(int attempts) {

@@ -19,7 +19,7 @@
 
 ## Kubernetes
 
-- `helm/emall`：11 个在线服务的唯一生产部署事实源，统一生成 Rollout、Service、PDB、HPA、探针、资源、RBAC、
+- `helm/emall`：9 个在线服务的唯一生产部署事实源，统一生成 Rollout、Service、PDB、HPA、探针、资源、RBAC、
   NetworkPolicy 和 Gateway API。
 - `k8s`：只保存 ExternalSecret、迁移过渡入口和非生产混沌演练，不再保存第二套在线服务清单。
 - 真实集群使用前需要修改镜像仓库、域名、证书、Secret 和资源规格。

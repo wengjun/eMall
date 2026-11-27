@@ -537,8 +537,8 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
   或 Outbox 写入失败时，没有持久化 Saga 状态保证释放优惠券和库存。优惠券预占没有独立超时时间和自动回收任务。
 - 影响：优惠券可能永久被锁定，库存可能泄漏；重试后还可能出现优惠券、库存和订单状态不一致。
 - 证据：[OrderCreateWorkflow.java](../order/src/main/java/com/emall/order/workflow/OrderCreateWorkflow.java#L54)、
-  [Coupon.java](../marketing/src/main/java/com/emall/marketing/domain/Coupon.java#L27)、
-  [MarketingService.java](../marketing/src/main/java/com/emall/marketing/service/MarketingService.java#L70)。
+  [退役前的 Coupon.java](https://github.com/wengjun/eMall/blob/dd71741/marketing/src/main/java/com/emall/marketing/domain/Coupon.java#L27)、
+  [退役前的 MarketingService.java](https://github.com/wengjun/eMall/blob/dd71741/marketing/src/main/java/com/emall/marketing/service/MarketingService.java#L70)。
 - 修复方向：先完成身份、风控和价格检查，再建立可持久化的订单/Saga 记录；为每个远程步骤记录状态、幂等键、
   补偿动作和重试时间；优惠券和库存预占都必须有租约和兜底扫描。
 - 验收标准：在每个步骤注入超时、进程崩溃、数据库异常和重复请求后，系统最终收敛且没有资源泄漏。

@@ -21,7 +21,7 @@
   迁移运行同一组事务契约。前者不依赖 Docker，但不能替代后者及真实 Kafka、RPC、分片部署验证。
 - `smoke`：带真实身份令牌的下单支付闭环、补偿恢复、对账、可观测、网关路由、幂等和内部操作安全。
 - `chaos`：混沌清单、Kubernetes 清单、Docker Compose 拓扑、可观测配置、安全和灰度清单。
-- 订单、支付、身份、库存、营销等核心模块使用行为测试验证权限边界、资金安全、Saga、资源回收和并发限制；
+- 订单、支付、身份、库存、商品等核心模块使用行为测试验证权限边界、资金安全、Saga、资源回收和并发限制；
   已删除只读取源码并断言字符串的伪集成测试。
 
 ## 环境开关
@@ -36,7 +36,7 @@ $env:EMALL_RUN_OBSERVABILITY_IT="true"
 $env:EMALL_RUN_GATEWAY_CONTRACT_IT="true"
 $env:EMALL_RUN_IDEMPOTENCY_IT="true"
 $env:EMALL_RUN_INTERNAL_SECURITY_IT="true"
-$env:EMALL_SMOKE_SETUP_ACCESS_TOKEN="<具备 pricing、inventory 服务权限的访问令牌>"
+$env:EMALL_SMOKE_SETUP_ACCESS_TOKEN="<具备 product、inventory 服务权限的访问令牌>"
 $env:EMALL_PAYMENT_CALLBACK_SECRET="<与 payment 服务 mock 渠道一致的回调密钥>"
 mvn -pl smoke -DskipITs=false verify
 ```

@@ -14,7 +14,7 @@ public final class ChaosDrillCatalog {
     public static ChaosDrill redisFailure() {
         return new ChaosDrill("redis-failure", DrillType.REDIS_FAILURE, "redis", BlastRadius.SINGLE_SERVICE,
                 Duration.ofMinutes(10), standardPrerequisites(),
-                List.of("pause redis pod network for cache clients", "verify pricing/product cache fallback"),
+                List.of("pause redis pod network for cache clients", "verify product cache fallback"),
                 standardAbortConditions(),
                 List.of("redis ready probe is healthy", "cache hit ratio returns above 80 percent"));
     }

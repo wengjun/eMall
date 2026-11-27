@@ -74,6 +74,19 @@ final class ProductionHttpGate {
         throw new AssertionError("registration did not become active: " + registrationId);
     }
 
+    static long createOnSaleProduct(String baseUrl, String suffix, java.math.BigDecimal price, String token)
+            throws Exception {
+        var headers = Map.of("Authorization", "Bearer " + token);
+        long skuId = postJson(baseUrl, "/api/products",
+                Map.of("spuId", 1L, "title", "contract-" + suffix, "category", "contract", "price", price), null,
+                headers).required("data").required("skuId").longValue();
+        var status = requestBuilder(baseUrl, "/api/products/" + skuId + "/status", null)
+                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .method("PATCH", HttpRequest.BodyPublishers.ofString("{\"status\":\"ON_SALE\"}")).build();
+        sendApiRequest(status, "publish product");
+        return skuId;
+    }
+
     static JsonNode patchJson(String baseUrl, String path, Object body, String token)
             throws IOException, InterruptedException {
         HttpRequest request = requestBuilder(baseUrl, path, token).header("Content-Type", "application/json")

@@ -2,7 +2,7 @@
 
 [项目首页](../../../README.md) | [运维配置索引](../../README.md) | [Kubernetes 辅助资产](../../k8s/README.md)
 
-`ops/helm/emall` 是 11 个在线 Java 服务的唯一生产部署事实源。仓库不提交手工同步的渲染结果，也不再维护另一套服务级
+`ops/helm/emall` 是 9 个在线 Java 服务的唯一生产部署事实源。仓库不提交手工同步的渲染结果，也不再维护另一套服务级
 Kubernetes 清单。
 
 Chart 统一生成以下对象：
@@ -10,8 +10,8 @@ Chart 统一生成以下对象：
 - Argo Rollout、Service、HPA、PDB、ServiceAccount 和最小权限迁移门禁 RBAC。
 - ConfigMap、NetworkPolicy、拓扑分散、Pod 反亲和、安全上下文、探针、优雅关闭和资源规格。
 - Gateway API HTTPS 入口、发布 AnalysisTemplate，以及可选 Istio mTLS 策略。
-- 11 个服务的端口、数据库地址、服务地址、容量等级和分片/RPC 差异配置。
-- 10 个数据库服务各自独立的迁移 Job、迁移镜像、ExternalSecret、ServiceAccount 和应用启动门禁。
+- 9 个服务的端口、数据库地址、服务地址、容量等级和分片/RPC 差异配置。
+- 8 个数据库服务各自独立的迁移 Job、迁移镜像、ExternalSecret、ServiceAccount 和应用启动门禁。
 
 ## 前置条件
 
@@ -63,5 +63,5 @@ helm upgrade --install emall ops/helm/emall `
 ```
 
 不要对包含全部服务的发布使用全局 `--atomic --wait`，否则单服务迁移故障会人为扩大成整个平台回滚。发布控制器应分别
-跟踪 10 个 Job 和 11 个 Rollout 的状态，只重试或回滚失败服务。镜像 tag 不能是 `latest`；生产流水线应进一步使用
+跟踪 8 个 Job 和 9 个 Rollout 的状态，只重试或回滚失败服务。镜像 tag 不能是 `latest`；生产流水线应进一步使用
 不可变 digest，并在预生产环境完成 Server-Side Dry Run、策略检查、容量门禁和渐进式发布后再提升版本。

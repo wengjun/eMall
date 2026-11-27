@@ -41,8 +41,7 @@ import com.emall.order.domain.OrderClientType;
 import com.emall.order.domain.OrderStatus;
 import com.emall.order.integration.InventoryClient;
 import com.emall.order.integration.InventoryClient.InventoryReservation;
-import com.emall.order.integration.MarketingClient;
-import com.emall.order.integration.PricingClient;
+import com.emall.order.integration.ProductQuoteClient;
 import com.emall.order.job.OrderCompensationJob;
 import com.emall.order.payment.PaymentBindingFixture;
 import com.emall.order.payment.OrderPaymentConfirmationRepository;
@@ -84,7 +83,6 @@ abstract class PaymentConsumerTransactionContract {
     private static final long USER_ID = 70001L;
     private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
     private final InventoryClient inventory = mock(InventoryClient.class);
-    private final MarketingClient marketing = mock(MarketingClient.class);
     private final ShardRoutingOperations routing = ShardRoutingOperations.noop();
     private final AtomicBoolean unavailable = new AtomicBoolean();
     private final Clock recoveryClock = Clock.fixed(Instant.now().plusSeconds(60), java.time.ZoneOffset.UTC);
@@ -134,19 +132,11 @@ abstract class PaymentConsumerTransactionContract {
                 beans.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), 3);
         when(inventory.confirm(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "CONFIRMED"));
         when(inventory.release(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
-        when(marketing.confirmCoupon(anyString(), anyString(), anyLong())).thenAnswer(call -> {
-            assertOutsideTransaction();
-            return true;
-        });
-        when(marketing.releaseCoupon(anyString(), anyString(), anyLong())).thenAnswer(call -> {
-            assertOutsideTransaction();
-            return true;
-        });
         service = newService();
         Instant now = Instant.now();
         orders.save(new Order(ORDER_ID, "payment-contract", USER_ID, 30001L, 1, OrderClientType.WEB, "browser", "web",
                 new BigDecimal("99.00"), new BigDecimal("99.00"), BigDecimal.ZERO, new BigDecimal("99.00"), "CNY", 1L,
-                "coupon-1", "reservation-1", OrderStatus.CREATED, null, now, now));
+                null, "reservation-1", OrderStatus.CREATED, null, now, now));
     }
 
     @Test
@@ -157,7 +147,6 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThat(messageStatus()).isEqualTo("PROCESSED");
         verify(inventory, never()).confirm(anyString());
-        verify(marketing, never()).confirmCoupon(anyString(), anyString(), anyLong());
 
         assertThat(runRecovery(newService())).isEqualTo(1);
         assertThat(runRecovery(newService())).isZero();
@@ -314,13 +303,12 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     private OrderService newService() {
-        return new OrderService(orders, outbox, new SnowflakeIdGenerator(3), inventory, mock(PricingClient.class),
-                marketing, routing, OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(),
-                RiskGuard.noop(),
+        return new OrderService(orders, outbox, new SnowflakeIdGenerator(3), inventory, mock(ProductQuoteClient.class),
+                routing, OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(), RiskGuard.noop(),
                 new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(), Duration.ofSeconds(30),
                         Duration.ofDays(1)),
-                OrderSubmissionGuard.noop(), ShardRouteIndex.local(),
-                OrderSagaCoordinator.local(orders, inventory, marketing), localTransaction);
+                OrderSubmissionGuard.noop(), ShardRouteIndex.local(), OrderSagaCoordinator.local(orders, inventory),
+                localTransaction);
     }
 
     private PaymentEventConsumer consumer(OrderService target) {

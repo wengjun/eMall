@@ -3,8 +3,6 @@ CREATE DATABASE IF NOT EXISTS emall_product CHARACTER SET utf8mb4 COLLATE utf8mb
 CREATE DATABASE IF NOT EXISTS emall_inventory CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS emall_order CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS emall_payment CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-CREATE DATABASE IF NOT EXISTS emall_pricing CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-CREATE DATABASE IF NOT EXISTS emall_marketing CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS emall_identity CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS emall_risk CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS emall_routing CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
@@ -20,10 +18,6 @@ CREATE USER IF NOT EXISTS 'order_migration'@'%' IDENTIFIED BY 'local-migration-o
 GRANT ALL PRIVILEGES ON emall_order.* TO 'order_migration'@'%';
 CREATE USER IF NOT EXISTS 'payment_migration'@'%' IDENTIFIED BY 'local-migration-only';
 GRANT ALL PRIVILEGES ON emall_payment.* TO 'payment_migration'@'%';
-CREATE USER IF NOT EXISTS 'pricing_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_pricing.* TO 'pricing_migration'@'%';
-CREATE USER IF NOT EXISTS 'marketing_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_marketing.* TO 'marketing_migration'@'%';
 CREATE USER IF NOT EXISTS 'identity_migration'@'%' IDENTIFIED BY 'local-migration-only';
 GRANT ALL PRIVILEGES ON emall_identity.* TO 'identity_migration'@'%';
 CREATE USER IF NOT EXISTS 'risk_migration'@'%' IDENTIFIED BY 'local-migration-only';

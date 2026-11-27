@@ -50,7 +50,8 @@ class CheckoutSmokeApplicationTest {
         assertThat(authorizationByPath.keySet()).anyMatch(path -> path.startsWith("/api/identity/registrations/"));
         assertThat(authorizationByPath.get("/api/identity/sessions")).isEmpty();
         assertThat(authorizationByPath.get("/api/users/70001")).isEqualTo("Bearer shopper-token");
-        assertThat(authorizationByPath.get("/api/prices")).isEqualTo("Bearer setup-token");
+        assertThat(authorizationByPath.get("/api/products")).isEqualTo("Bearer setup-token");
+        assertThat(authorizationByPath.get("/api/products/10001/status")).isEqualTo("Bearer setup-token");
         assertThat(authorizationByPath.get("/api/inventory/10001/stock")).isEqualTo("Bearer setup-token");
         assertThat(authorizationByPath.get("/api/orders")).isEqualTo("Bearer shopper-token");
         assertThat(authorizationByPath.get("/api/payments")).isEqualTo("Bearer shopper-token");
@@ -68,6 +69,8 @@ class CheckoutSmokeApplicationTest {
                 case "/api/orders" -> "{\"orderId\":41,\"status\":\"CREATED\",\"payableAmount\":24.68}";
                 case "/api/payments" -> "{\"paymentId\":51}";
                 case "/api/payments/51/callbacks" -> "{\"status\":\"SUCCEEDED\"}";
+                case "/api/payments/51/refund" -> "{\"paymentId\":51,\"amount\":24.68,\"status\":\"REFUNDING\"}";
+                case "/api/payments/51" -> "{\"paymentId\":51,\"amount\":24.68,\"status\":\"REFUNDED\"}";
                 case "/api/orders/41" -> "{\"status\":\"PAID\"}";
                 case "/api/inventory/31" -> "{\"reserved\":0,\"sold\":2}";
                 default -> null;
@@ -104,6 +107,7 @@ class CheckoutSmokeApplicationTest {
         String response = switch (path) {
             case "/api/identity/registrations" -> "{\"success\":true,\"data\":{\"accountId\":70001}}";
             case "/api/identity/sessions" -> "{\"success\":true,\"data\":{\"accessToken\":\"shopper-token\"}}";
+            case "/api/products" -> "{\"success\":true,\"data\":{\"skuId\":10001}}";
             case "/api/users/70001" -> "{\"success\":true,\"data\":{\"userId\":70001}}";
             case "/api/orders" -> "{\"success\":true,\"data\":{\"orderId\":80001,\"payableAmount\":3799}}";
             case "/api/payments" -> "{\"success\":true,\"data\":{\"paymentId\":90001}}";

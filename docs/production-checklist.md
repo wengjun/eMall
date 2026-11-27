@@ -57,7 +57,7 @@
 - 敏感字段需要加密或脱敏存储。
 - 内部运维接口必须有内部令牌、操作人和审计记录。
 - 外部开放平台必须校验签名、时间戳、nonce 和配额。
-- 登录、注册、优惠券、下单、支付、退款、秒杀都需要风控。
+- 登录、注册、下单、支付、退款都需要风控。
 - 生产密钥必须通过密钥管理系统轮换，不能写死在配置中。
 - 平台团队必须预先创建 `ClusterSecretStore/emall-platform-vault`；仓库中的 `ExternalSecret` 只引用该受管入口，
   不保存 Vault 地址、认证材料或静态 Kubernetes `Secret`。
@@ -138,3 +138,14 @@ mvn -pl order -am verify '-DskipITs=false' '-Dit.test=PaymentEventConsumer*IT' '
 2026-11-27 结果：构建、Checkstyle 和 240 项单元测试通过（`common` 188、`governance` 6、`order` 46）；
 8 项 H2 事务集成测试通过，8 项 MySQL 测试因没有可用的 Docker 环境而跳过。本命令只选择支付消费集成测试，
 不代表全工程集成测试已执行。发布验收必须增加 `-Demall.integration.require-docker=true`，并完成上面的真实链路检查。
+
+### 切换到商品报价
+
+1. 冻结报价变更，逐分片核对旧 `price_book` 的有效 SKU、成交价、币种、上架状态与商品主库。
+   新报价仅支持 CNY；外币、金额不一致或缺失的 SKU 先下架并对账，不能将旧金额直接作为人民币使用。
+2. 停止新用券，保留旧订单和营销服务，排空在途支付与取消。在所有物理分片检查仍有
+   `coupon_id` 的非终态订单、`coupon confirm pending`、未完成的用券 Saga 和未结清的券预占。
+   任一项未清零，不切流。新版遇到遗漏的旧券订单会拒绝自动推进，不重算金额或自动核销。
+3. 先发布支持 `GET /api/products/{skuId}/quote?quantity=2` 的商品服务及订单到商品的网络授权，
+   再发布订单和网关，最后下线旧服务。核对订单金额、支付和退款流水。保留历史库、折扣和券号供审计；
+   本次不执行删库、删列或改写历史迁移。

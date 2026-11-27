@@ -16,8 +16,8 @@ public class ProductionRuntimeGuard implements ApplicationRunner {
     private static final int MINIMUM_SECRET_BYTES = 32;
     private static final Set<String> UNSAFE_EXACT_VALUES =
             Set.of("root", "admin", "password", "secret", "changeme", "replace-me", "replace-in-production", "unknown");
-    private static final Set<String> SHARDED_SERVICES = Set.of("user", "product", "inventory", "order", "cart",
-            "payment", "pricing", "marketing", "search", "flash-sale");
+    private static final Set<String> SHARDED_SERVICES =
+            Set.of("user", "product", "inventory", "order", "cart", "payment", "search", "flash-sale");
     private static final List<String> DEFAULT_REQUIRED_PROPERTIES =
             List.of("emall.internal.operations-token", "emall.security.auth.token-secret");
 

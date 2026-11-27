@@ -20,7 +20,7 @@ class OutboundHttpClientInterceptorTest {
         OutboundHttpClientProperties properties = new OutboundHttpClientProperties();
         properties.setMaxAttempts(2);
         properties.setRetryBackoff(Duration.ZERO);
-        OutboundHttpClientInterceptor interceptor = new OutboundHttpClientInterceptor("pricing-retry-test", properties);
+        OutboundHttpClientInterceptor interceptor = new OutboundHttpClientInterceptor("product-retry-test", properties);
         ClientHttpResponse first = response(HttpStatus.INTERNAL_SERVER_ERROR);
         ClientHttpResponse second = response(HttpStatus.OK);
         AtomicInteger calls = new AtomicInteger();

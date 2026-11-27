@@ -20,15 +20,9 @@ public class OrderConfig {
     }
 
     @Bean
-    RestClient pricingRestClient(OutboundHttpClientFactory httpClientFactory,
-            @Value("${emall.downstream.pricing-url}") String pricingUrl) {
-        return httpClientFactory.restClient("pricing", pricingUrl);
-    }
-
-    @Bean
-    RestClient marketingRestClient(OutboundHttpClientFactory httpClientFactory,
-            @Value("${emall.downstream.marketing-url}") String marketingUrl) {
-        return httpClientFactory.restClient("marketing", marketingUrl);
+    RestClient productRestClient(OutboundHttpClientFactory httpClientFactory,
+            @Value("${emall.downstream.product-url}") String productUrl) {
+        return httpClientFactory.restClient("product", productUrl);
     }
 
     @Bean

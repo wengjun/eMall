@@ -113,6 +113,32 @@ spec:
 apiVersion: security.istio.io/v1beta1
 kind: AuthorizationPolicy
 metadata:
+  name: allow-order-to-product-quotes
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: product
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - {{ printf "%s/ns/%s/sa/order" .Values.serviceMesh.trustDomain .Release.Namespace | quote }}
+      to:
+        - operation:
+            methods: ["GET"]
+            paths: ["/api/products/{*}/quote"]
+            ports:
+              {{- range .Values.services }}
+              {{- if eq .name "product" }}
+              - {{ .port | quote }}
+              {{- end }}
+              {{- end }}
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
   name: allow-payment-to-order-rpc
   labels:
     {{- include "emall.labels" . | nindent 4 }}

@@ -66,8 +66,9 @@ public final class CheckoutSmokeApplication {
                 if (stock.required("reserved").longValue() != 0 || stock.required("sold").longValue() != 2) {
                     throw new IllegalStateException("Paid order did not consume exactly two stock units");
                 }
-                System.out.printf("Core checkout succeeded. skuId=%d, orderId=%d, paymentId=%d%n", skuId, orderId,
-                        paymentId);
+                verifyMockRefund(paymentId, amount);
+                System.out.printf("Core checkout and refund succeeded. skuId=%d, orderId=%d, paymentId=%d%n", skuId,
+                        orderId, paymentId);
                 return;
             }
             Thread.sleep(250);
@@ -95,18 +96,26 @@ public final class CheckoutSmokeApplication {
 
         JsonNode user = get("/api/users/" + accountId, shopperAccessToken);
 
-        post("/api/prices", Map.of("skuId", 10001L, "listPrice", BigDecimal.valueOf(3999, 0), "salePrice",
-                BigDecimal.valueOf(3799, 0), "currency", "CNY", "active", true), setupAccessToken);
+        long skuId =
+                post("/api/products",
+                        Map.of("spuId", 1L, "title", "Smoke keyboard", "category", "office", "price",
+                                new BigDecimal("3799.00")),
+                        setupAccessToken).required("data").required("skuId").longValue();
+        write("PATCH", "/api/products/" + skuId + "/status", Map.of("status", "ON_SALE"), setupAccessToken, Map.of());
 
-        post("/api/inventory/10001/stock", Map.of("requestId", "smoke-stock-" + suffix, "quantity", 10),
+        post("/api/inventory/" + skuId + "/stock", Map.of("requestId", "smoke-stock-" + suffix, "quantity", 10),
                 setupAccessToken);
 
         JsonNode order = post("/api/orders",
                 Map.of("requestId", "smoke-order-" + suffix, "userId", user.path("data").path("userId").asLong(),
-                        "skuId", 10001L, "quantity", 1, "clientType", "WEB", "deviceId", "java-smoke", "channel",
+                        "skuId", skuId, "quantity", 1, "clientType", "WEB", "deviceId", "java-smoke", "channel",
                         "web-smoke"),
                 shopperAccessToken);
         BigDecimal payableAmount = order.path("data").path("payableAmount").decimalValue();
+
+        if (payableAmount.compareTo(new BigDecimal("3799.00")) != 0) {
+            throw new IllegalStateException("Order did not retain the product quote");
+        }
 
         JsonNode payment = post("/api/payments",
                 Map.of("requestId", "smoke-payment-" + suffix, "orderId", order.path("data").path("orderId").asLong(),
@@ -127,6 +136,27 @@ public final class CheckoutSmokeApplication {
             Thread.sleep(250);
         }
         throw new IllegalStateException("Order did not become PAID: " + orderId);
+    }
+
+    private void verifyMockRefund(long paymentId, BigDecimal amount) throws IOException, InterruptedException {
+        String path = "/api/payments/" + paymentId;
+        JsonNode result = post(path + "/refund", Map.of(), null).required("data");
+        for (int attempt = 0; attempt < 120; attempt++) {
+            if (result.required("paymentId").longValue() != paymentId
+                    || amount.compareTo(result.required("amount").decimalValue()) != 0) {
+                throw new IllegalStateException("Refund does not match the original payment");
+            }
+            String status = result.required("status").asText();
+            if ("REFUNDED".equals(status)) {
+                return;
+            }
+            if (!"REFUNDING".equals(status)) {
+                throw new IllegalStateException("Unexpected refund status: " + status);
+            }
+            Thread.sleep(500);
+            result = get(path, null).required("data");
+        }
+        throw new IllegalStateException("Refund did not settle: " + paymentId);
     }
 
     private void confirmMockPayment(long paymentId, BigDecimal payableAmount, String suffix)

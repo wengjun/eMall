@@ -9,9 +9,9 @@ import org.springframework.util.AntPathMatcher;
 public final class EndpointAuthorizationPolicy {
     private static final Map<String, String> API_DOMAINS = Map.ofEntries(Map.entry("users", "user"),
             Map.entry("products", "product"), Map.entry("inventory", "inventory"), Map.entry("orders", "order"),
-            Map.entry("carts", "cart"), Map.entry("payments", "payment"), Map.entry("prices", "pricing"),
-            Map.entry("marketing", "marketing"), Map.entry("search", "search"), Map.entry("fulfillment", "fulfillment"),
-            Map.entry("reviews", "review"), Map.entry("after-sales", "after-sales"), Map.entry("merchants", "merchant"),
+            Map.entry("carts", "cart"), Map.entry("payments", "payment"), Map.entry("search", "search"),
+            Map.entry("fulfillment", "fulfillment"), Map.entry("reviews", "review"),
+            Map.entry("after-sales", "after-sales"), Map.entry("merchants", "merchant"),
             Map.entry("flash-sales", "flash-sale"), Map.entry("recommendations", "recommendation"),
             Map.entry("cost", "cost"), Map.entry("identity", "identity"), Map.entry("risk", "risk"),
             Map.entry("operations", "operations"), Map.entry("openapi", "openapi"), Map.entry("catalog", "catalog"),

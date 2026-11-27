@@ -19,11 +19,8 @@ import com.emall.order.domain.OrderStatus;
 import com.emall.order.integration.InventoryClient;
 import com.emall.order.integration.InventoryClient.InventoryReservation;
 import com.emall.order.integration.InventoryClient.ReserveInventoryRequest;
-import com.emall.order.integration.MarketingClient;
-import com.emall.order.integration.MarketingClient.CouponReservation;
-import com.emall.order.integration.MarketingClient.PromotionQuote;
-import com.emall.order.integration.PricingClient;
-import com.emall.order.integration.PricingClient.PriceQuote;
+import com.emall.order.integration.ProductQuoteClient;
+import com.emall.common.rpc.PriceQuoteView;
 import com.emall.order.repository.InMemoryOrderRepository;
 import com.emall.order.repository.InMemoryOutboxRepository;
 import java.math.BigDecimal;
@@ -42,7 +39,7 @@ class OrderServiceTest {
     private final InMemoryOutboxRepository outboxRepository = new InMemoryOutboxRepository();
     private final FakeInventoryClient inventoryClient = new FakeInventoryClient();
     private final OrderService orderService = new OrderService(new InMemoryOrderRepository(), outboxRepository,
-            new SnowflakeIdGenerator(3), inventoryClient, new FakePricingClient(), new FakeMarketingClient());
+            new SnowflakeIdGenerator(3), inventoryClient, new FakeProductQuoteClient());
 
     @Test
     void orchestrationEntryPointsMustNotOpenDatabaseTransactions() {
@@ -66,7 +63,8 @@ class OrderServiceTest {
         assertThat(created.channel()).isEqualTo(OrderClientContext.DIRECT_CHANNEL);
         assertThat(created.status()).isEqualTo(OrderStatus.CREATED);
         assertThat(paid.status()).isEqualTo(OrderStatus.PAID);
-        assertThat(paid.payableAmount()).isEqualByComparingTo("190.00");
+        assertThat(paid.payableAmount()).isEqualByComparingTo("200.00");
+        assertThat(orderService.paymentSnapshot(created.orderId()).payableAmount()).isEqualByComparingTo("200.00");
         assertThat(inventoryClient.confirmedRequestId).isEqualTo(created.inventoryReservationId());
         List<OutboxEvent> events = drainOutbox();
         assertThat(events).hasSize(2).extracting(OutboxEvent::aggregateVersion).containsExactly(1L, 2L);
@@ -127,33 +125,48 @@ class OrderServiceTest {
     }
 
     @Test
-    void shouldReleaseCouponAndCreatePendingRetryWhenInventoryReserveFails() {
+    void shouldKeepTheQuotedAmountWhenInventoryReserveIsUncertain() {
         FakeInventoryClient failingInventoryClient = new FakeInventoryClient();
         failingInventoryClient.reserveStatus = "UNAVAILABLE";
-        FakeMarketingClient marketingClient = new FakeMarketingClient();
         OrderService service = new OrderService(new InMemoryOrderRepository(), new InMemoryOutboxRepository(),
-                new SnowflakeIdGenerator(4), failingInventoryClient, new FakePricingClient(), marketingClient);
+                new SnowflakeIdGenerator(4), failingInventoryClient, new FakeProductQuoteClient());
 
         Order created = service.create("pending-request-001", 70001L, 30001L, 1);
 
         assertThat(created.status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThat(created.discountAmount()).isZero();
         assertThat(created.couponId()).isNull();
-        assertThat(marketingClient.releasedReservationId).isEqualTo("pending-request-001");
+        assertThat(created.payableAmount()).isEqualByComparingTo("100.00");
     }
 
     @Test
-    void shouldMarkPendingRetryWhenCouponConfirmFails() {
-        FakeMarketingClient marketingClient = new FakeMarketingClient();
-        marketingClient.confirmSuccessful = false;
-        OrderService service = new OrderService(new InMemoryOrderRepository(), new InMemoryOutboxRepository(),
-                new SnowflakeIdGenerator(5), new FakeInventoryClient(), new FakePricingClient(), marketingClient);
-        Order created = service.create("coupon-confirm-request-001", 70001L, 30001L, 1);
+    void repricingAProductAffectsNewOrdersButNotReplaysOrPaymentSnapshots() {
+        var catalog = new FakeProductQuoteClient();
+        var service = new OrderService(new InMemoryOrderRepository(), outboxRepository, new SnowflakeIdGenerator(5),
+                inventoryClient, catalog);
+        var first = service.create("before-reprice", 7, 3, 2);
+        catalog.unitPrice = new BigDecimal("80.00");
+        assertThat(service.create("before-reprice", 7, 3, 2).orderId()).isEqualTo(first.orderId());
+        assertThat(service.paymentSnapshot(first.orderId()).payableAmount()).isEqualByComparingTo("200.00");
+        assertThat(service.create("after-reprice", 7, 3, 2).payableAmount()).isEqualByComparingTo("160.00");
+    }
 
-        Order paid = service.pay(created.orderId());
-
-        assertThat(paid.status()).isEqualTo(OrderStatus.PENDING_RETRY);
-        assertThat(paid.failureReason()).isEqualTo("coupon confirm pending");
+    @Test
+    void refusesToAdvanceOutstandingLegacyCouponWithoutRepricingIt() {
+        var repo = new InMemoryOrderRepository();
+        var service = new OrderService(repo, outboxRepository, new SnowflakeIdGenerator(5), inventoryClient,
+                new FakeProductQuoteClient());
+        var now = Instant.now();
+        var old = new Order(11, "old", 7, 3, 1, OrderClientType.WEB, "web", "web", BigDecimal.TEN, BigDecimal.TEN,
+                BigDecimal.ONE, new BigDecimal("9.00"), "CNY", 1, "old-coupon", "old", OrderStatus.CREATED, null, now,
+                now);
+        repo.save(old);
+        assertThatThrownBy(() -> service.paymentSnapshot(11)).hasMessageContaining("reconciliation");
+        assertThatThrownBy(() -> service.pay(11)).hasMessageContaining("reconciliation");
+        assertThatThrownBy(() -> service.cancel(11)).hasMessageContaining("reconciliation");
+        assertThat(repo.findById(11)).contains(old);
+        assertThat(inventoryClient.confirmedRequestId).isNull();
+        assertThat(inventoryClient.releasedRequestId).isNull();
     }
 
     @Test
@@ -230,10 +243,10 @@ class OrderServiceTest {
     void shouldRouteReadsAndWritesWithCreatedOrderUserId() {
         RecordingShardRoutingOperations routingOperations = new RecordingShardRoutingOperations();
         OrderService service = new OrderService(new InMemoryOrderRepository(), new InMemoryOutboxRepository(),
-                new SnowflakeIdGenerator(33), inventoryClient, new FakePricingClient(), new FakeMarketingClient(),
-                routingOperations, OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(),
-                RiskGuard.noop(), new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(),
-                        Duration.ofSeconds(30), Duration.ofDays(1)),
+                new SnowflakeIdGenerator(33), inventoryClient, new FakeProductQuoteClient(), routingOperations,
+                OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(), RiskGuard.noop(),
+                new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(), Duration.ofSeconds(30),
+                        Duration.ofDays(1)),
                 OrderSubmissionGuard.noop());
         Order created = service.create("route-request-001", 70001L, 30001L, 1);
 
@@ -300,49 +313,17 @@ class OrderServiceTest {
         }
     }
 
-    private static final class FakePricingClient extends PricingClient {
-        private FakePricingClient() {
+    private static final class FakeProductQuoteClient extends ProductQuoteClient {
+        private BigDecimal unitPrice = new BigDecimal("100.00");
+
+        private FakeProductQuoteClient() {
             super(null);
         }
 
         @Override
-        public PriceQuote quote(long skuId, int quantity) {
-            BigDecimal unitPrice = new BigDecimal("100.00");
-            return new PriceQuote(skuId, unitPrice, quantity, unitPrice.multiply(BigDecimal.valueOf(quantity)), "CNY",
-                    1L, Instant.now());
-        }
-    }
-
-    private static final class FakeMarketingClient extends MarketingClient {
-        private boolean confirmSuccessful = true;
-        private String releasedReservationId;
-
-        private FakeMarketingClient() {
-            super(null);
-        }
-
-        @Override
-        public PromotionQuote quote(long userId, BigDecimal orderAmount) {
-            return new PromotionQuote(userId, orderAmount, new BigDecimal("10.00"),
-                    orderAmount.subtract(new BigDecimal("10.00")), "coupon-001", Instant.now());
-        }
-
-        @Override
-        public CouponReservation reserveCoupon(String reservationId, long userId, String couponId,
-                BigDecimal orderAmount, long orderId) {
-            return new CouponReservation(reservationId, userId, couponId, "RESERVED", new BigDecimal("10.00"), orderId,
-                    Instant.now(), null);
-        }
-
-        @Override
-        public boolean confirmCoupon(String reservationId, String couponId, long orderId) {
-            return confirmSuccessful;
-        }
-
-        @Override
-        public boolean releaseCoupon(String reservationId, String couponId, long orderId) {
-            releasedReservationId = reservationId;
-            return true;
+        public PriceQuoteView quote(long skuId, int quantity) {
+            return new PriceQuoteView(skuId, unitPrice, quantity, unitPrice.multiply(BigDecimal.valueOf(quantity)),
+                    "CNY", 1L, Instant.now());
         }
     }
 
