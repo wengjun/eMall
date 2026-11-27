@@ -43,6 +43,35 @@ mvn -pl smoke -DskipITs=false verify
 
 `EMALL_RUN_*_IT` 未设置时，对应真实环境测试会被跳过。默认结账测试使用本地交易核心版，模拟渠道的签名密钥要与支付服务一致。独立鉴权与 Dubbo 拓扑使用 `authenticated` 冒烟模式。
 
+## 库存已预占但下单未收到响应
+
+`trade-core` 的下单 HTTP 路径为报价和库存调用共享一个本地截止时间。默认总预算 1100 ms，
+每次最多尝试 2 次（含首次），只对 GET、HEAD 和显式登记的幂等库存预占 POST 重试。
+预占重试复用正文中的业务请求号作为 `Idempotency-Key`。库存服务仍兼容不带该头的请求；
+若请求头和正文业务号不同则返回 400，不扣库存。其他写入即使带此头也不自动重放。
+每个服务实例按下游共享重试令牌桶，默认容量 10、每秒补充 5 个。首次请求不消耗令牌；
+遇到 `Retry-After` 不在当前调用中等待。对应配置为 `emall.http-client.total-timeout`、
+`retry-burst`、`retries-per-second`（后两项同前缀）。此预算不强制中断数据库事务，也不更改 Dubbo。
+
+先用 `mvn -pl inventory,order -am "-DskipITs=false" verify` 运行无需 Docker 的 HTTP 回归：
+`ReservationReplayHttpIT` 在第一次回包前关闭测试连接，核对两次发送的键和数量相同、重复下单只写一条订单事件。
+该用例使用内存订单仓库及库存替身；`ReservationReplayContractIT` 另在普通及分桶库存上验证重复预占只生效一次。
+
+要验证真实订单和库存，请在空闲的本地 8080、18083 端口上使用**独立测试环境**，不要连接已有商城：
+
+```powershell
+docker compose -p emall-loss-it -f compose.yml -f ops/test/reservation-response-loss.yml up --build --wait
+$env:EMALL_BASE_URL = "http://localhost:8080"
+$env:EMALL_RUN_RESERVATION_LOSS_IT = "true"
+mvn -pl smoke "-DskipITs=false" "-Dit.test=ReservationResponseLossIT" verify
+Remove-Item Env:EMALL_RUN_RESERVATION_LOSS_IT
+docker compose -p emall-loss-it -f compose.yml -f ops/test/reservation-response-loss.yml down
+```
+
+测试代理只丢弃本次请求的第一条成功预占响应，收到库存服务的 HTTP 202 后才断开连接。
+验收条件：总共转发两次预占、丢一次回包；相同请求再次下单返回原订单号，订单为 `CREATED`；
+新 SKU 的 5 件库存只预占 2 件，售出 0 件。测试代理不进入默认 Compose、应用制品或生产部署。
+
 ## 执行要求
 
 - 常规单元测试应尽量不依赖 Docker。

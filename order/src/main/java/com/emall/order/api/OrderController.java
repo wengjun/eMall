@@ -4,6 +4,8 @@ import com.emall.common.api.ApiResponse;
 import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.common.security.AuthorizationGuard;
 import com.emall.common.trust.ClientTrustContext;
+import com.emall.common.web.OutboundDeadline;
+import com.emall.common.web.OutboundHttpClientProperties;
 import com.emall.order.domain.Order;
 import com.emall.order.domain.OrderClientContext;
 import com.emall.order.domain.OrderClientType;
@@ -32,19 +34,22 @@ public class OrderController {
     private final OrderService orderService;
     private final AuthorizationGuard authorizationGuard;
     private final OrderPaymentConfirmationService paymentConfirmationService;
+    private final OutboundHttpClientProperties httpProperties;
 
     public OrderController(OrderService orderService) {
         this.orderService = orderService;
         this.authorizationGuard = AuthorizationGuard.noop();
         this.paymentConfirmationService = null;
+        this.httpProperties = new OutboundHttpClientProperties();
     }
 
     @Autowired
     public OrderController(OrderService orderService, AuthorizationGuard authorizationGuard,
-            OrderPaymentConfirmationService paymentConfirmationService) {
+            OrderPaymentConfirmationService paymentConfirmationService, OutboundHttpClientProperties httpProperties) {
         this.orderService = orderService;
         this.authorizationGuard = authorizationGuard;
         this.paymentConfirmationService = paymentConfirmationService;
+        this.httpProperties = httpProperties;
     }
 
     public ApiResponse<Order> createOrder(CreateOrderRequest request, String deviceIdHeader, String channelHeader) {
@@ -69,8 +74,10 @@ public class OrderController {
         OrderClientContext context = OrderClientContext.of(request.clientType(), deviceId, channel);
         ClientTrustContext trustContext = ClientTrustContext.fromBearerHeader(authenticatedAccountId, authorization,
                 deviceId, firstPresent(forwardedFor, realIp), channel);
-        return ApiResponse.ok(orderService.create(request.requestId(), request.userId(), request.skuId(),
-                request.quantity(), context, trustContext));
+        try (var ignored = OutboundDeadline.start(httpProperties.getTotalTimeout())) {
+            return ApiResponse.ok(orderService.create(request.requestId(), request.userId(), request.skuId(),
+                    request.quantity(), context, trustContext));
+        }
     }
 
     @GetMapping("/{orderId}")

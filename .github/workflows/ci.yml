@@ -27,12 +27,18 @@ jobs:
         run: |
           docker compose -f compose.yml up -d --build --wait --wait-timeout 360
           mvn -B -pl smoke exec:java "-Dexec.args=http://127.0.0.1:8080 trade-core"
+      - name: Verify recovery after a committed reservation loses its response
+        env:
+          EMALL_RUN_RESERVATION_LOSS_IT: "true"
+        run: |
+          docker compose -f compose.yml -f ops/test/reservation-response-loss.yml up -d --wait --wait-timeout 360 order
+          mvn -B -pl smoke -DskipITs=false -Dit.test=ReservationResponseLossIT verify
       - name: Show core service diagnostics
         if: failure()
-        run: docker compose -f compose.yml logs --tail=100
+        run: docker compose -f compose.yml -f ops/test/reservation-response-loss.yml logs --tail=100
       - name: Stop the core services
         if: always()
-        run: docker compose -f compose.yml down
+        run: docker compose -f compose.yml -f ops/test/reservation-response-loss.yml down
 
   integration-tests:
     runs-on: ubuntu-latest

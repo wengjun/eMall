@@ -13,4 +13,11 @@ public class OutboundHttpClientProperties {
     private int bulkheadMaxConcurrent = 128;
     private int maxAttempts = 2;
     private Duration retryBackoff = Duration.ofMillis(50);
+    private Duration totalTimeout;
+    private int retryBurst = 10;
+    private int retriesPerSecond = 5;
+
+    public Duration getTotalTimeout() {
+        return totalTimeout == null ? connectTimeout.plus(readTimeout) : totalTimeout;
+    }
 }

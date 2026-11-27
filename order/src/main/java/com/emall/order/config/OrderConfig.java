@@ -16,7 +16,7 @@ public class OrderConfig {
     @Bean
     RestClient inventoryRestClient(OutboundHttpClientFactory httpClientFactory,
             @Value("${emall.downstream.inventory-url}") String inventoryUrl) {
-        return httpClientFactory.restClient("inventory", inventoryUrl);
+        return httpClientFactory.restClientWithIdempotentPost("inventory", inventoryUrl, "/api/inventory/reservations");
     }
 
     @Bean

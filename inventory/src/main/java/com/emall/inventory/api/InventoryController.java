@@ -1,6 +1,8 @@
 package com.emall.inventory.api;
 
 import com.emall.common.api.ApiResponse;
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
 import com.emall.inventory.domain.InventoryBucket;
 import com.emall.inventory.domain.InventoryItem;
 import com.emall.inventory.domain.InventoryReservation;
@@ -15,6 +17,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
@@ -51,7 +54,11 @@ public class InventoryController {
 
     @PostMapping("/reservations")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public ApiResponse<InventoryReservation> reserve(@Valid @RequestBody ReserveInventoryRequest request) {
+    public ApiResponse<InventoryReservation> reserve(@Valid @RequestBody ReserveInventoryRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        if (key != null && !key.equals(request.requestId())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "idempotency key must match the reservation request ID");
+        }
         return ApiResponse.ok(inventoryService.reserve(request.requestId(), request.skuId(), request.quantity()));
     }
 

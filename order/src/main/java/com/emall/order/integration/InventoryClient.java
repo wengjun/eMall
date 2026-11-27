@@ -48,7 +48,8 @@ public class InventoryClient {
                         new ReserveInventoryCommand(request.requestId(), request.skuId(), request.quantity())));
             } else {
                 InventoryApiResponse response = inventoryRestClient.post().uri("/api/inventory/reservations")
-                        .body(request).retrieve().body(InventoryApiResponse.class);
+                        .header("Idempotency-Key", request.requestId()).body(request).retrieve()
+                        .body(InventoryApiResponse.class);
                 result = response == null ? null : response.data();
             }
             recoveryController.recordSuccess();

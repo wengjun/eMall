@@ -1,0 +1,22 @@
+services:
+  reservation-proxy:
+    image: eclipse-temurin:17-jdk
+    command: ["java", "/test/ReservationResponseLossProxy.java"]
+    volumes:
+      - ./smoke/src/test/java/com/emall/smoke/ReservationResponseLossProxy.java:/test/ReservationResponseLossProxy.java:ro
+    ports:
+      - "127.0.0.1:18083:18083"
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/18083; printf 'GET /ready HTTP/1.0\r\n\r\n' >&3; head -n 1 <&3 | grep -q ' 204 '"]
+      interval: 2s
+      timeout: 2s
+      retries: 45
+  order:
+    depends_on:
+      reservation-proxy: {condition: service_healthy}
+    environment:
+      EMALL_INVENTORY_URL: http://reservation-proxy:18083
+      EMALL_HTTP_MAX_ATTEMPTS: "2"
+      EMALL_HTTPCLIENT_RETRYBURST: "1"
+      EMALL_HTTPCLIENT_RETRIESPERSECOND: "1"
+      EMALL_HTTPCLIENT_TOTALTIMEOUT: 5s
