@@ -14,7 +14,7 @@ import lombok.Setter;
 @Setter
 public class IdempotencyRecordEntity {
     @TableId(value = "idempotency_key", type = IdType.INPUT)
-    private String key;
+    private String idempotencyKey;
 
     @TableField("request_id")
     private String requestId;
@@ -42,6 +42,9 @@ public class IdempotencyRecordEntity {
 
     @TableField("locked_until")
     private LocalDateTime lockedUntil;
+
+    @TableField("attempt_id")
+    private String attemptId;
 
     @TableField("expires_at")
     private LocalDateTime expiresAt;

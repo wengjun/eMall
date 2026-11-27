@@ -8,7 +8,7 @@ public interface IdempotencyRepository {
 
     boolean insertProcessing(IdempotencyRecord record);
 
-    boolean replace(String key, IdempotencyStatus expectedStatus, IdempotencyRecord record);
+    boolean replace(IdempotencyRecord expected, IdempotencyRecord record);
 
     int deleteExpired(Instant now, int limit);
 }

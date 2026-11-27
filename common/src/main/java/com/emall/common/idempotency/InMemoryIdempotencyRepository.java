@@ -21,37 +21,16 @@ public class InMemoryIdempotencyRepository implements IdempotencyRepository {
     }
 
     @Override
-    public boolean replace(String key, IdempotencyStatus expectedStatus, IdempotencyRecord record) {
-        AtomicFlag updated = new AtomicFlag();
-        records.computeIfPresent(key, (currentKey, existing) -> {
-            if (existing.status() != expectedStatus) {
-                return existing;
-            }
-            updated.set();
-            return record;
-        });
-        return updated.value();
+    public boolean replace(IdempotencyRecord expected, IdempotencyRecord record) {
+        return records.replace(expected.key(), expected, record);
     }
 
     @Override
     public int deleteExpired(Instant now, int limit) {
-        List<String> expiredKeys = records.values().stream()
+        List<IdempotencyRecord> expired = records.values().stream()
                 .filter(record -> record.expiresAt() != null && !record.expiresAt().isAfter(now))
-                .sorted(Comparator.comparing(IdempotencyRecord::expiresAt)).limit(limit).map(IdempotencyRecord::key)
-                .toList();
-        expiredKeys.forEach(records::remove);
-        return expiredKeys.size();
-    }
-
-    private static final class AtomicFlag {
-        private boolean value;
-
-        void set() {
-            value = true;
-        }
-
-        boolean value() {
-            return value;
-        }
+                .filter(record -> !record.processingLockActive(now))
+                .sorted(Comparator.comparing(IdempotencyRecord::expiresAt)).limit(limit).toList();
+        return (int) expired.stream().filter(record -> records.remove(record.key(), record)).count();
     }
 }

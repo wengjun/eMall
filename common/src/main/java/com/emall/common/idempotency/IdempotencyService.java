@@ -36,16 +36,16 @@ public class IdempotencyService {
         return existingResult(storageKey, requestDigest, now);
     }
 
-    public IdempotencyRecord markSucceeded(String key, String responseDigest) {
-        return transitionFromProcessing(key, responseDigest, IdempotencyStatus.SUCCEEDED);
+    public IdempotencyRecord markSucceeded(IdempotencyRecord attempt, String responseDigest) {
+        return transitionFromProcessing(attempt, responseDigest, IdempotencyStatus.SUCCEEDED);
     }
 
-    public IdempotencyRecord markRetryableFailed(String key, String responseDigest) {
-        return transitionFromProcessing(key, responseDigest, IdempotencyStatus.RETRYABLE_FAILED);
+    public IdempotencyRecord markRetryableFailed(IdempotencyRecord attempt, String responseDigest) {
+        return transitionFromProcessing(attempt, responseDigest, IdempotencyStatus.RETRYABLE_FAILED);
     }
 
-    public IdempotencyRecord markTerminalFailed(String key, String responseDigest) {
-        return transitionFromProcessing(key, responseDigest, IdempotencyStatus.TERMINAL_FAILED);
+    public IdempotencyRecord markTerminalFailed(IdempotencyRecord attempt, String responseDigest) {
+        return transitionFromProcessing(attempt, responseDigest, IdempotencyStatus.TERMINAL_FAILED);
     }
 
     public String digest(String canonicalPayload) {
@@ -72,25 +72,26 @@ public class IdempotencyService {
         if (existing.processingLockActive(now)) {
             return new IdempotencyStartResult(IdempotencyStartStatus.IN_PROGRESS, existing);
         }
-        IdempotencyRecord next = existing.processingAgain(now.plus(processingTtl), now);
-        if (repository.replace(key, existing.status(), next)) {
+        IdempotencyRecord next = existing.processingAgain(now.plus(processingTtl), now.plus(recordTtl), now);
+        if (repository.replace(existing, next)) {
             return new IdempotencyStartResult(IdempotencyStartStatus.STARTED, next);
         }
-        return existingResult(key, requestDigest, now);
+        throw new BusinessException(ErrorCode.SYSTEM_BUSY, "idempotent request was concurrently claimed");
     }
 
-    private IdempotencyRecord transitionFromProcessing(String key, String responseDigest,
+    private IdempotencyRecord transitionFromProcessing(IdempotencyRecord existing, String responseDigest,
             IdempotencyStatus targetStatus) {
         Instant now = clock.instant();
-        IdempotencyRecord existing = repository.find(key)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "idempotency record not found"));
+        if (existing.status() != IdempotencyStatus.PROCESSING || existing.attemptId() == null) {
+            throw new IllegalArgumentException("a claimed execution attempt is required");
+        }
         IdempotencyRecord next = switch (targetStatus) {
             case SUCCEEDED -> existing.succeeded(responseDigest, now);
             case RETRYABLE_FAILED -> existing.retryableFailed(responseDigest, now);
             case TERMINAL_FAILED -> existing.terminalFailed(responseDigest, now);
             case PROCESSING -> throw new IllegalArgumentException("targetStatus must be terminal or failed");
         };
-        if (!repository.replace(key, IdempotencyStatus.PROCESSING, next)) {
+        if (!repository.replace(existing, next)) {
             throw new BusinessException(ErrorCode.CONFLICT, "idempotency record is not processing");
         }
         return next;

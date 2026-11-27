@@ -21,22 +21,31 @@ public final class IdempotencyExecutor {
                 throw new BusinessException(ErrorCode.CONFLICT, "idempotent request is still being processed");
             case TERMINAL_FAILED ->
                 throw new BusinessException(ErrorCode.CONFLICT, "idempotent request has already failed terminally");
-            case STARTED -> executeStarted(service, result.record().key(), action, responseDigest);
+            case STARTED -> executeStarted(service, result.record(), action, responseDigest);
         };
     }
 
-    private static <T> T executeStarted(IdempotencyService service, String storageKey, Supplier<T> action,
+    private static <T> T executeStarted(IdempotencyService service, IdempotencyRecord attempt, Supplier<T> action,
             Function<T, String> responseDigest) {
+        T value;
         try {
-            T value = action.get();
-            service.markSucceeded(storageKey, responseDigest.apply(value));
-            return value;
+            value = action.get();
         } catch (BusinessException ex) {
-            service.markTerminalFailed(storageKey, service.digest(ex.errorCode() + ":" + ex.getMessage()));
+            String digest = service.digest(ex.errorCode() + ":" + ex.getMessage());
+            switch (ex.errorCode()) {
+                case DOWNSTREAM_UNAVAILABLE, INTERNAL_ERROR -> {
+                    // The remote effect may have committed. Keep the lease until reconciliation or
+                    // takeover.
+                }
+                case TOO_MANY_REQUESTS, SYSTEM_BUSY, CONFLICT -> service.markRetryableFailed(attempt, digest);
+                default -> service.markTerminalFailed(attempt, digest);
+            }
             throw ex;
         } catch (RuntimeException ex) {
-            service.markRetryableFailed(storageKey, service.digest(ex.getClass().getName() + ":" + ex.getMessage()));
+            service.markRetryableFailed(attempt, service.digest(ex.getClass().getName() + ":" + ex.getMessage()));
             throw ex;
         }
+        service.markSucceeded(attempt, responseDigest.apply(value));
+        return value;
     }
 }

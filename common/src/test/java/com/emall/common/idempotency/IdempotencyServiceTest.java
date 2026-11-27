@@ -52,11 +52,40 @@ class IdempotencyServiceTest {
         String digest = service.digest("payment:90001:100.00");
         IdempotencyStartResult started = service.begin(key, "PAYMENT", "90001", digest);
 
-        service.markSucceeded(started.record().key(), service.digest("payment-created:90001"));
+        service.markSucceeded(started.record(), service.digest("payment-created:90001"));
 
         IdempotencyStartResult duplicate = service.begin(key, "PAYMENT", "90001", digest);
         assertThat(duplicate.status()).isEqualTo(IdempotencyStartStatus.REPLAY_SUCCEEDED);
         assertThat(duplicate.shouldExecute()).isFalse();
+    }
+
+    @Test
+    void expiredOwnerCannotCompleteAfterTakeover() {
+        var key = IdempotencyKey.of("order", "7", "retry", "create");
+        var first = service.begin(key, "order", "7", "same").record();
+        var restarted = new IdempotencyService(repository, Clock.fixed(first.lockedUntil(), ZoneOffset.UTC),
+                Duration.ofSeconds(30), Duration.ofDays(7));
+        var second = restarted.begin(key, "order", "7", "same").record();
+        assertThat(second.attemptId()).isNotEqualTo(first.attemptId());
+        assertThatThrownBy(() -> service.markTerminalFailed(first, "late")).isInstanceOf(BusinessException.class);
+        restarted.markSucceeded(second, "done");
+        assertThat(repository.find(key.storageKey())).get().extracting(IdempotencyRecord::responseDigest)
+                .isEqualTo("done");
+    }
+
+    @Test
+    void uncertainOutcomeWaitsForTakeoverButAdmissionRejectionCanRetryImmediately() {
+        for (var error : List.of(com.emall.common.api.ErrorCode.DOWNSTREAM_UNAVAILABLE,
+                com.emall.common.api.ErrorCode.SYSTEM_BUSY)) {
+            var key = IdempotencyKey.of("order", "7", error.name(), "create");
+            assertThatThrownBy(() -> IdempotencyExecutor.execute(service, key, "order", "7", "digest", () -> {
+                throw new BusinessException(error, "temporary");
+            }, ignored -> "", value -> value)).isInstanceOf(BusinessException.class);
+            var status = service.begin(key, "order", "7", "digest").status();
+            assertThat(status).isEqualTo(error == com.emall.common.api.ErrorCode.SYSTEM_BUSY
+                    ? IdempotencyStartStatus.STARTED
+                    : IdempotencyStartStatus.IN_PROGRESS);
+        }
     }
 
     @Test
