@@ -49,7 +49,14 @@ class DistributedLoadTestIT {
             assertThat(worker.metrics().success()).isGreaterThan(5L);
             assertThat(worker.metrics().failed()).isZero();
             assertThat(worker.metrics().peakInflight()).isLessThanOrEqualTo(8);
-            assertThat(capacity.status()).isEqualTo("BASELINE_ONLY");
+            assertThat(capacity.workerSetComplete()).isTrue();
+            if (worker.generator().bottleneck()) {
+                assertThat(worker.generator().reasons()).isNotEmpty();
+                assertThat(capacity.reasons()).contains("load generator was a bottleneck");
+                assertThat(capacity.status()).isEqualTo("INVALID");
+            } else {
+                assertThat(capacity.status()).isEqualTo("BASELINE_ONLY");
+            }
             assertThat(reportDirectory.resolve("test-run.capacity.json")).exists();
         } finally {
             server.stop(0);

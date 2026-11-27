@@ -13,28 +13,32 @@ class LoadExecutionEngineTest {
     void shouldBoundInflightRequestsAndRejectExcessWorkWithoutRetainingFutures() throws Exception {
         Map<String, String> environment = LoadTestOptionsTest.environment();
         environment.put("EMALL_LOAD_RATE", "1000");
-        environment.put("EMALL_LOAD_DURATION_MS", "150");
+        environment.put("EMALL_LOAD_DURATION_MS", "2000");
         environment.put("EMALL_LOAD_MAX_INFLIGHT", "2");
         environment.put("EMALL_LOAD_BACKPRESSURE_TIMEOUT_MS", "1");
         environment.put("EMALL_LOAD_MAX_SCHEDULER_LAG_MS", "10000");
         LoadTestOptions options = LoadTestOptions.from(new String[0], environment);
         AtomicInteger inflight = new AtomicInteger();
         AtomicInteger peakInflight = new AtomicInteger();
-        RequestDispatcher dispatcher = (sequence, stage) -> CompletableFuture.supplyAsync(() -> {
+        var gate = new CompletableFuture<RequestResult>();
+        RequestDispatcher dispatcher = (sequence, stage) -> {
             int current = inflight.incrementAndGet();
             peakInflight.accumulateAndGet(current, Math::max);
-            try {
-                TimeUnit.MILLISECONDS.sleep(25L);
-                return new RequestResult(true, 25_000L, 200, "");
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                return RequestResult.failed(25_000L, "interrupted");
-            } finally {
-                inflight.decrementAndGet();
-            }
-        });
-
-        WorkerReport report = new LoadExecutionEngine(options, dispatcher).execute();
+            return gate.whenComplete((result, error) -> inflight.decrementAndGet());
+        };
+        var metrics = new StreamingLoadMetrics();
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        WorkerReport report;
+        try {
+            var run = executor.submit(new LoadExecutionEngine(options, dispatcher, metrics)::execute);
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> metrics.snapshot().backpressureRejected() > 0);
+            gate.complete(new RequestResult(true, 25_000L, 200, ""));
+            report = run.get(10, TimeUnit.SECONDS);
+        } finally {
+            gate.completeExceptionally(new IllegalStateException("test finished"));
+            executor.shutdownNow();
+        }
 
         assertThat(peakInflight).hasValueLessThanOrEqualTo(2);
         assertThat(report.metrics().peakInflight()).isLessThanOrEqualTo(2);
