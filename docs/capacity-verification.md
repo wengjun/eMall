@@ -98,8 +98,8 @@ read-heavy:65,checkout:15,hot-sku:12,payment-callbacks:5,mq-backlog:3
 - `fault-recovery`：基线、故障窗口、恢复窗口；外部混沌平台必须按同一 run ID 注入故障。
 - `breakpoint`：20% 到 100% 分段升压，达到错误率或 P95 阈值后停止继续放量。
 
-`fault-recovery` 只负责标记故障窗口，不在压测进程内执行任意系统命令。使用 Chaos Mesh、云故障演练平台或工程的
-`chaos` 模块注入故障，并通过 `EMALL_LOAD_FAULT_EXPERIMENT` 记录实验 ID。恢复阶段必须重新满足错误率和 P95 阈值。
+`fault-recovery` 只标记故障窗口。实际故障由 Chaos Mesh 或云故障演练平台注入，
+通过 `EMALL_LOAD_FAULT_EXPERIMENT` 记录实验 ID。恢复阶段必须重新满足错误率和 P95 阈值。
 
 ## 分布式执行
 

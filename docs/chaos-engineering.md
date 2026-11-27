@@ -12,7 +12,8 @@
 - 下游延迟。
 - 部分区域隔离。
 
-Chaos Mesh 示例位于 `ops/k8s/chaos`。
+[Chaos Mesh 清单](../ops/k8s/chaos)供隔离测试环境执行。`chaos` Maven 模块只校验演练清单、安全条件和部署契约，不注入故障。
+在仓库根目录运行 `mvn -Pall-modules -pl chaos verify` 即可执行这些检查。
 
 ## 安全门禁
 

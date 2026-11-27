@@ -124,11 +124,6 @@
             </dependency>
             <dependency>
                 <groupId>com.emall</groupId>
-                <artifactId>chaos</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.emall</groupId>
                 <artifactId>identity</artifactId>
                 <version>${project.version}</version>
             </dependency>

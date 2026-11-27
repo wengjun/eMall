@@ -9,7 +9,7 @@
 | 默认 | `smoke`、`loadtest` | 验证交易结果与重复请求，测吞吐、延迟与积压 |
 | 按需 | `identity`、`user`、`risk` | 鉴权、用户档案的事件同步和风控失败策略 |
 | 按需 | `routing`、`migration-runner` | 分片路由目录和分批数据库迁移 |
-| 按需 | `chaos` | 故障演练、部署和安全契约测试 |
+| 仅测试 | `chaos` | 校验故障演练、部署和安全清单；不发布 JAR，不运行服务 |
 
 `mvn test` 构建 9 个模块并运行单元测试。验证全部 15 个模块用
 `mvn -Pall-modules "-DskipITs=false" verify`，只测路由用 `mvn -Pall-modules -pl routing -am test`。
