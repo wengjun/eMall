@@ -66,6 +66,22 @@ class ProductServiceTest {
         assertThat(cache.getIfPresent(10001L)).get().extracting(ProductCacheEntry::present).isEqualTo(true);
     }
 
+    @Test
+    void checkoutUsesStoredPriceAndRejectsUnavailableProducts() {
+        Product product = productService.create(1001L, "keyboard", "office", new BigDecimal("39.99"));
+        long skuId = product.skuId();
+        assertThatThrownBy(() -> productService.quote(skuId, 3)).hasMessageContaining("not on sale");
+        productService.changeStatus(skuId, ProductStatus.ON_SALE);
+        var first = productService.quote(skuId, 3);
+        assertThat(first.subtotal()).isEqualByComparingTo("119.97");
+        productService.changePrice(skuId, new BigDecimal("29.90"));
+        assertThat(productService.quote(skuId, 3).subtotal()).isEqualByComparingTo("89.70");
+        assertThat(first.unitPrice()).isEqualByComparingTo("39.99");
+        assertThatThrownBy(() -> productService.quote(skuId, 0)).hasMessageContaining("quantity");
+        productService.changeStatus(skuId, ProductStatus.OFF_SALE);
+        assertThatThrownBy(() -> productService.quote(skuId, 3)).hasMessageContaining("not on sale");
+    }
+
     private List<OutboxEvent> drainOutbox() {
         List<OutboxEvent> drained = new ArrayList<>();
         Instant now = Instant.now().plusSeconds(1);

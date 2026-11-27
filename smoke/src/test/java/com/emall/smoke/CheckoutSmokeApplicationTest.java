@@ -59,6 +59,30 @@ class CheckoutSmokeApplicationTest {
     }
 
     @Test
+    void coreCheckoutRequiresOnlyFourRoutedServices() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String data = switch (exchange.getRequestURI().getPath()) {
+                case "/api/products" -> "{\"skuId\":31}";
+                case "/api/products/31/status", "/api/inventory/31/stock" -> "{}";
+                case "/api/orders" -> "{\"orderId\":41,\"status\":\"CREATED\",\"payableAmount\":24.68}";
+                case "/api/payments" -> "{\"paymentId\":51}";
+                case "/api/payments/51/callbacks" -> "{\"status\":\"SUCCEEDED\"}";
+                case "/api/orders/41" -> "{\"status\":\"PAID\"}";
+                case "/api/inventory/31" -> "{\"reserved\":0,\"sold\":2}";
+                default -> null;
+            };
+            byte[] body = ("{\"success\":true,\"data\":" + data + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(data == null ? 404 : 200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        CheckoutSmokeApplication.main(new String[]{"http://127.0.0.1:" + server.getAddress().getPort(), "trade-core"});
+    }
+
+    @Test
     void shouldCreateStablePaymentCallbackSignature() {
         Instant timestamp = Instant.parse("2026-07-12T00:00:00Z");
 

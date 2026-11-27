@@ -1,0 +1,7 @@
+emall:
+  order:
+    promotions-enabled: false
+  downstream:
+    pricing-url: ${EMALL_PRODUCT_URL:http://localhost:8082}
+  rpc:
+    protocol: http

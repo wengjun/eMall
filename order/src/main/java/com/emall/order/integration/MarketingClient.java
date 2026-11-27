@@ -21,14 +21,21 @@ import org.springframework.web.client.RestClient;
 public class MarketingClient {
     private final RestClient marketingRestClient;
     private final String rpcProtocol;
+    private final boolean promotionsEnabled;
 
     @DubboReference(check = false, retries = 0, timeout = 2000)
     private MarketingRpcService marketingRpcService;
 
     @Autowired
-    public MarketingClient(RestClient marketingRestClient, @Value("${emall.rpc.protocol:http}") String rpcProtocol) {
+    public MarketingClient(RestClient marketingRestClient, @Value("${emall.rpc.protocol:http}") String rpcProtocol,
+            @Value("${emall.order.promotions-enabled:true}") boolean promotionsEnabled) {
         this.marketingRestClient = marketingRestClient;
         this.rpcProtocol = rpcProtocol;
+        this.promotionsEnabled = promotionsEnabled;
+    }
+
+    public MarketingClient(RestClient marketingRestClient, String rpcProtocol) {
+        this(marketingRestClient, rpcProtocol, true);
     }
 
     public MarketingClient(RestClient marketingRestClient) {
@@ -37,6 +44,9 @@ public class MarketingClient {
 
     @SentinelResource(value = "order.marketing.quote", blockHandler = "blockQuote", fallback = "fallbackQuote")
     public PromotionQuote quote(long userId, BigDecimal orderAmount) {
+        if (!promotionsEnabled) {
+            return PromotionQuote.none(userId, orderAmount);
+        }
         PromotionQuote result;
         if (dubboEnabled()) {
             result = toLocal(marketingRpcService.quote(new PromotionQuoteCommand(userId, orderAmount)));

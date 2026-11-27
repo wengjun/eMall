@@ -306,10 +306,24 @@
 
     <profiles>
         <profile>
-            <id>all-modules</id>
+            <id>trade-core</id>
             <activation>
                 <activeByDefault>true</activeByDefault>
             </activation>
+            <modules>
+                <module>common</module>
+                <module>governance</module>
+                <module>gateway</module>
+                <module>product</module>
+                <module>inventory</module>
+                <module>order</module>
+                <module>payment</module>
+                <module>smoke</module>
+                <module>loadtest</module>
+            </modules>
+        </profile>
+        <profile>
+            <id>all-modules</id>
             <modules>
                 <module>common</module>
                 <module>governance</module>

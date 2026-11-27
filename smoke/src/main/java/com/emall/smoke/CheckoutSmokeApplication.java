@@ -30,7 +30,47 @@ public final class CheckoutSmokeApplication {
         String baseUrl =
                 args.length > 0 ? args[0] : System.getenv().getOrDefault("EMALL_BASE_URL", "http://localhost:8080");
         String setupAccessToken = System.getenv().getOrDefault("EMALL_SMOKE_SETUP_ACCESS_TOKEN", "");
-        new CheckoutSmokeApplication(baseUrl, setupAccessToken).run();
+        CheckoutSmokeApplication smoke = new CheckoutSmokeApplication(baseUrl, setupAccessToken);
+        if (args.length > 1 && "trade-core".equals(args[1])) {
+            smoke.runCore();
+        } else {
+            smoke.run();
+        }
+    }
+
+    void runCore() throws IOException, InterruptedException {
+        String suffix = java.util.UUID.randomUUID().toString();
+        long skuId = post("/api/products",
+                Map.of("spuId", 1, "title", "Smoke keyboard", "category", "office", "price", new BigDecimal("12.34")),
+                null).required("data").required("skuId").longValue();
+        write("PATCH", "/api/products/" + skuId + "/status", Map.of("status", "ON_SALE"), null, Map.of());
+        post("/api/inventory/" + skuId + "/stock", Map.of("requestId", "stock-" + suffix, "quantity", 10), null);
+        var request = Map.of("requestId", "order-" + suffix, "userId", 101L, "skuId", skuId, "quantity", 2,
+                "clientType", "WEB", "deviceId", "smoke", "channel", "web");
+        JsonNode order = post("/api/orders", request, null).required("data");
+        long orderId = order.required("orderId").longValue();
+        if (!"CREATED".equals(order.required("status").asText())
+                || order.required("payableAmount").decimalValue().compareTo(new BigDecimal("24.68")) != 0
+                || post("/api/orders", request, null).required("data").required("orderId").longValue() != orderId) {
+            throw new IllegalStateException("Unexpected checkout price, state or duplicate order");
+        }
+        BigDecimal amount = order.required("payableAmount").decimalValue();
+        long paymentId = post("/api/payments", Map.of("requestId", "pay-" + suffix, "orderId", orderId, "userId", 101L,
+                "amount", amount, "channel", "mock"), null).required("data").required("paymentId").longValue();
+        confirmMockPayment(paymentId, amount, suffix);
+        for (int attempt = 0; attempt < 40; attempt++) {
+            if ("PAID".equals(get("/api/orders/" + orderId, null).required("data").required("status").asText())) {
+                JsonNode stock = get("/api/inventory/" + skuId, null).required("data");
+                if (stock.required("reserved").longValue() != 0 || stock.required("sold").longValue() != 2) {
+                    throw new IllegalStateException("Paid order did not consume exactly two stock units");
+                }
+                System.out.printf("Core checkout succeeded. skuId=%d, orderId=%d, paymentId=%d%n", skuId, orderId,
+                        paymentId);
+                return;
+            }
+            Thread.sleep(250);
+        }
+        throw new IllegalStateException("Payment succeeded but order did not become PAID: " + orderId);
     }
 
     void run() throws IOException, InterruptedException {
@@ -73,20 +113,7 @@ public final class CheckoutSmokeApplication {
                 shopperAccessToken);
 
         long paymentId = payment.path("data").path("paymentId").asLong();
-        String channelTradeNo = "trade-" + suffix;
-        Instant callbackTimestamp = Instant.now();
-        String callbackNonce = "smoke-nonce-" + suffix;
-        String signature = PaymentCallbackSignature.sign("mock", channelTradeNo, paymentId, payableAmount,
-                callbackTimestamp, callbackNonce);
-        JsonNode callback = post("/api/payments/" + paymentId + "/callbacks",
-                Map.of("channel", "mock", "channelTradeNo", channelTradeNo, "paidAmount", payableAmount, "timestamp",
-                        callbackTimestamp, "nonce", callbackNonce, "signature", signature),
-                null);
-
-        String status = callback.path("data").path("status").asText();
-        if (!"SUCCEEDED".equals(status)) {
-            throw new IllegalStateException("Payment callback failed with status " + status);
-        }
+        confirmMockPayment(paymentId, payableAmount, suffix);
 
         JsonNode fulfillment = awaitFulfillment(order.path("data").path("orderId").asLong());
 
@@ -95,27 +122,51 @@ public final class CheckoutSmokeApplication {
                 fulfillment.path("data").path("fulfillmentId").asLong());
     }
 
+    private void confirmMockPayment(long paymentId, BigDecimal payableAmount, String suffix)
+            throws IOException, InterruptedException {
+        String channelTradeNo = "test-pay-" + paymentId;
+        Instant callbackTimestamp = Instant.now();
+        String callbackNonce = "smoke-nonce-" + suffix;
+        String signature = PaymentCallbackSignature.sign("mock", channelTradeNo, paymentId, payableAmount,
+                callbackTimestamp, callbackNonce);
+        JsonNode callback = post("/api/payments/" + paymentId + "/callbacks",
+                Map.of("channel", "mock", "channelTradeNo", channelTradeNo, "paidAmount", payableAmount, "timestamp",
+                        callbackTimestamp.toString(), "nonce", callbackNonce, "signature", signature),
+                null);
+
+        String status = callback.path("data").path("status").asText();
+        if (!"SUCCEEDED".equals(status)) {
+            throw new IllegalStateException("Payment callback failed with status " + status);
+        }
+
+    }
+
     private JsonNode post(String path, Object body, String accessToken) throws IOException, InterruptedException {
         return post(path, body, accessToken, Map.of());
     }
 
     private JsonNode post(String path, Object body, String accessToken, Map<String, String> headers)
             throws IOException, InterruptedException {
+        return write("POST", path, body, accessToken, headers);
+    }
+
+    private JsonNode write(String method, String path, Object body, String accessToken, Map<String, String> headers)
+            throws IOException, InterruptedException {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json").header("X-Device-Id", "java-smoke")
                 .header("X-Client-Channel", "web-smoke");
         headers.forEach(builder::header);
         authorize(builder, accessToken);
-        HttpRequest request =
-                builder.POST(HttpRequest.BodyPublishers.ofString(OBJECT_MAPPER.writeValueAsString(body))).build();
+        HttpRequest request = builder
+                .method(method, HttpRequest.BodyPublishers.ofString(OBJECT_MAPPER.writeValueAsString(body))).build();
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IllegalStateException(
-                    "POST " + path + " failed with HTTP " + response.statusCode() + ": " + response.body());
+                    method + " " + path + " failed with HTTP " + response.statusCode() + ": " + response.body());
         }
         JsonNode json = OBJECT_MAPPER.readTree(response.body());
         if (!json.path("success").asBoolean(false)) {
-            throw new IllegalStateException("POST " + path + " failed: " + response.body());
+            throw new IllegalStateException(method + " " + path + " failed: " + response.body());
         }
         return json;
     }

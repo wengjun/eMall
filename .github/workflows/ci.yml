@@ -20,9 +20,19 @@ jobs:
           java-version: "17"
           cache: maven
       - name: Validate formatting and static checks
-        run: mvn -B validate formatter:validate
-      - name: Compile and run unit tests
-        run: mvn -B -DskipITs=true test
+        run: mvn -B -Pall-modules validate formatter:validate
+      - name: Package the core services and run unit tests
+        run: mvn -B -DskipITs=true package
+      - name: Verify checkout with only the core services
+        run: |
+          docker compose -f compose.yml up -d --build --wait --wait-timeout 360
+          mvn -B -pl smoke exec:java "-Dexec.args=http://127.0.0.1:8080 trade-core"
+      - name: Show core service diagnostics
+        if: failure()
+        run: docker compose -f compose.yml logs --tail=100
+      - name: Stop the core services
+        if: always()
+        run: docker compose -f compose.yml down
 
   integration-tests:
     runs-on: ubuntu-latest
@@ -40,7 +50,7 @@ jobs:
       - name: Run all unit and integration tests with coverage gates
         env:
           EMALL_INTEGRATION_REQUIRE_HELM: "true"
-        run: mvn -B -DskipITs=false -Demall.integration.require-docker=true verify
+        run: mvn -B -Pall-modules -DskipITs=false -Demall.integration.require-docker=true verify
       - name: Verify immutable migration assets
         run: |
           if jar tf migration-runner/target/migration-runner-0.1.0-SNAPSHOT.jar | grep -q '^BOOT-INF/classes/migrations/'; then

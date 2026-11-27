@@ -15,6 +15,7 @@ import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -31,6 +32,7 @@ public class RateLimitConfig {
     }
 
     @Bean
+    @Primary
     KeyResolver userOrIpKeyResolver() {
         return exchange -> Mono.just(rateLimitKey(exchange));
     }
@@ -51,6 +53,7 @@ public class RateLimitConfig {
     }
 
     @Bean
+    @Primary
     RedisRateLimiter subjectRedisRateLimiter() {
         return new RedisRateLimiter(properties.getSubjectReplenishRate(), properties.getSubjectBurstCapacity());
     }

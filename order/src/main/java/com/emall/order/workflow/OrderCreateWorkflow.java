@@ -72,18 +72,22 @@ public class OrderCreateWorkflow {
             riskGuard.check(new RiskEvaluationRequest(RiskScene.ORDER_CREATE, trustContext.subjectId(userId),
                     trustContext.deviceId(), trustContext.sourceIp(), quotedPromotion.payableAmount(), quantity));
             saga = sagaCoordinator.advance(saga, OrderSagaStage.VALIDATED, null, requestId);
-            saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_PLANNED, quotedPromotion.couponId(), requestId);
-            saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESERVING, quotedPromotion.couponId(),
-                    requestId);
-            CouponReservation couponReservation = marketingClient.reserveCoupon(requestId, userId,
-                    quotedPromotion.couponId(), quotedPromotion.orderAmount(), orderId);
-            PromotionQuote promotionQuote =
-                    couponReservation.reserved() ? quotedPromotion : PromotionQuote.none(userId, priceQuote.subtotal());
-            if (couponReservation.reserved()) {
-                saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESERVED, couponReservation.couponId(),
+            boolean couponReserved = false;
+            PromotionQuote promotionQuote = PromotionQuote.none(userId, priceQuote.subtotal());
+            if (quotedPromotion.couponId() != null && !quotedPromotion.couponId().isBlank()) {
+                saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_PLANNED, quotedPromotion.couponId(),
                         requestId);
-            } else {
-                saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESOLVED, "", requestId);
+                saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESERVING, quotedPromotion.couponId(),
+                        requestId);
+                CouponReservation coupon = marketingClient.reserveCoupon(requestId, userId, quotedPromotion.couponId(),
+                        quotedPromotion.orderAmount(), orderId);
+                couponReserved = coupon.reserved();
+                if (couponReserved) {
+                    promotionQuote = quotedPromotion;
+                    saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESERVED, coupon.couponId(), requestId);
+                } else {
+                    saga = sagaCoordinator.advance(saga, OrderSagaStage.COUPON_RESOLVED, "", requestId);
+                }
             }
             saga = sagaCoordinator.advance(saga, OrderSagaStage.INVENTORY_RESERVING, null, requestId);
             InventoryReservation reservation =
@@ -91,8 +95,8 @@ public class OrderCreateWorkflow {
             if (reservation.reserved()) {
                 saga = sagaCoordinator.advance(saga, OrderSagaStage.INVENTORY_RESERVED, promotionQuote.couponId(),
                         reservation.requestId());
-            } else if (couponReservation.reserved()) {
-                boolean released = marketingClient.releaseCoupon(requestId, couponReservation.couponId(), orderId);
+            } else if (couponReserved) {
+                boolean released = marketingClient.releaseCoupon(requestId, promotionQuote.couponId(), orderId);
                 if (!released) {
                     throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE,
                             "coupon compensation could not be confirmed");

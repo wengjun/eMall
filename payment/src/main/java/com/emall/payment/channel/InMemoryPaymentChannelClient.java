@@ -16,11 +16,10 @@ public class InMemoryPaymentChannelClient implements PaymentChannelClient {
     @Override
     public ChannelPaymentResult createPayment(String requestId, long paymentId, long orderId, BigDecimal amount,
             String currency, String channel) {
-        String tradeNo = "test-pay-" + UUID.randomUUID();
+        String tradeNo = "test-pay-" + paymentId;
         ChannelPaymentResult result = new ChannelPaymentResult(tradeNo, ChannelOperationStatus.PROCESSING, amount,
                 currency, "accepted by in-memory test channel");
-        payments.put(channel + ':' + tradeNo, result);
-        return result;
+        return payments.computeIfAbsent(channel + ':' + tradeNo, ignored -> result);
     }
 
     @Override

@@ -10,6 +10,7 @@ import com.emall.common.exception.BusinessException;
 import com.emall.common.id.SnowflakeIdGenerator;
 import com.emall.common.outbox.OutboxRepository;
 import com.emall.common.region.OwnershipGuard;
+import com.emall.common.rpc.PriceQuoteView;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.product.domain.Product;
 import com.emall.product.domain.ProductStatus;
@@ -70,6 +71,23 @@ public class ProductService {
         cacheProduct(saved);
         appendProductChanged(saved);
         return saved;
+    }
+
+    public PriceQuoteView quote(long skuId, int quantity) {
+        if (quantity <= 0) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "quantity must be positive");
+        }
+        // Checkout must not use a stale display price or a cached on-sale status.
+        return shardRoutingOperations.execute("product", skuId, () -> {
+            Product product = productRepository.findBySkuId(skuId)
+                    .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "product not found"));
+            if (product.status() != ProductStatus.ON_SALE) {
+                throw new BusinessException(ErrorCode.CONFLICT, "product is not on sale");
+            }
+            BigDecimal price = product.price();
+            return new PriceQuoteView(skuId, price, quantity, price.multiply(BigDecimal.valueOf(quantity)), "CNY",
+                    product.updatedAt().toEpochMilli(), Instant.now());
+        });
     }
 
     public Product get(long skuId) {

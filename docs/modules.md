@@ -4,26 +4,20 @@
 
 ## 概览
 
-- 业务和工具模块：42 个。
-- 根聚合工程：1 个。
-- 平台基础模块：3 个。
-- 运行时业务和数据模块：29 个。
-- 信任和治理模块：6 个。
-- 生产控制面模块：4 个。
-- 验证工具模块：2 个。
-- 单元测试基线：每个 Maven 模块至少有一个 `*Test.java`。
-- 集成测试基线：每个 Maven 模块至少有一个 `*IntegrationTest.java`。
+- 默认学习版：5 个在线服务（`gateway`、`product`、`inventory`、`order`、`payment`），2 个库，2 个验证工具。
+- 完整平台：44 个子模块，包括可选的 `routing` 和 `migration-runner`。
+- 下表是完整平台清单，不含根聚合工程。单元测试、容器集成测试和端到端验证的范围见[测试说明](integration-testing.md)。
 
 ## 目录定位
 
 所有 Maven 模块继续平铺在根目录，模块的业务分组不通过物理目录表达，而通过本文档和 Maven profile 表达。这样做的目的是：
 
-- 保持 `mvn -pl 模块名 -am verify` 命令简单。
+- 核心模块用 `mvn -pl 模块名 -am verify`，可选模块在命令中加 `-Pall-modules`。
 - 保持 Dockerfile、Docker Compose、CI 和 IDE 导入路径稳定。
 - 避免为了目录美观引入大量路径迁移和文档链接修改。
 - 让学习者可以先按本文分组理解模块，再回到根目录定位代码。
 
-## 构建顺序
+## 完整平台模块
 
 | 顺序 | 模块 | 类型 | 职责 |
 | --- | --- | --- | --- |
@@ -69,6 +63,8 @@
 | 40 | `platform-ops` | 生产控制面 | 备份、数据库操作、FinOps、安全操作 |
 | 41 | `smoke` | 验证工具 | Java smoke 测试客户端，验证核心下单和支付链路 |
 | 42 | `loadtest` | 验证工具 | Java 压测客户端，验证下单和流量尖峰场景 |
+| 43 | `routing` | 路由服务 | 分片路由目录与映射管理 |
+| 44 | `migration-runner` | 部署工具 | 部署阶段执行数据库迁移 |
 
 ## 职责分组
 
@@ -140,12 +136,13 @@
 
 ## Maven Profile
 
-根 `pom.xml` 保持模块目录扁平，但通过 profile 提供逻辑构建组。默认 `all-modules` profile 会在没有选择
-其他 profile 时启用，所以 `mvn verify` 会构建整个仓库。
+根 `pom.xml` 保持模块目录扁平。未选择其他 profile 时，`mvn verify` 只构建交易核心版；
+完整平台需要显式运行 `mvn -Pall-modules verify`。
 
 | Profile | 模块范围 | 典型用途 |
 | --- | --- | --- |
 | `all-modules` | 所有模块 | 全仓库验证 |
+| `trade-core`（默认） | 交易五服务、两个库、两个验证工具 | 本地开发和核心链路验证 |
 | `common-libraries` | `common`、`governance` | 共享库验证 |
 | `core-services` | 网关和核心交易服务 | 核心运行时验证 |
 | `business-platforms` | 商家、增长、供应、财务、客服 | 业务平台验证 |
