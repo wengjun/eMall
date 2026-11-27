@@ -55,7 +55,7 @@ class CheckoutSmokeApplicationTest {
         assertThat(authorizationByPath.get("/api/orders")).isEqualTo("Bearer shopper-token");
         assertThat(authorizationByPath.get("/api/payments")).isEqualTo("Bearer shopper-token");
         assertThat(authorizationByPath.get("/api/payments/90001/callbacks")).isEmpty();
-        assertThat(authorizationByPath.get("/api/fulfillment/orders/by-order/80001")).isEqualTo("Bearer setup-token");
+        assertThat(authorizationByPath.get("/api/orders/80001")).isEqualTo("Bearer shopper-token");
     }
 
     @Test
@@ -108,7 +108,7 @@ class CheckoutSmokeApplicationTest {
             case "/api/orders" -> "{\"success\":true,\"data\":{\"orderId\":80001,\"payableAmount\":3799}}";
             case "/api/payments" -> "{\"success\":true,\"data\":{\"paymentId\":90001}}";
             case "/api/payments/90001/callbacks" -> "{\"success\":true,\"data\":{\"status\":\"SUCCEEDED\"}}";
-            case "/api/fulfillment/orders/by-order/80001" -> "{\"success\":true,\"data\":{\"fulfillmentId\":60001}}";
+            case "/api/orders/80001" -> "{\"success\":true,\"data\":{\"status\":\"PAID\"}}";
             default -> path.startsWith("/api/identity/registrations/")
                     ? "{\"success\":true,\"data\":{\"accountId\":70001,\"accountStatus\":\"ACTIVE\"}}"
                     : "{\"success\":true,\"data\":{}}";

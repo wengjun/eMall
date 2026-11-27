@@ -32,7 +32,7 @@ class MigrationAssetsTest {
 
     @Test
     void supportedServiceInventoryMatchesDatabaseModules() {
-        assertThat(MigrationRunnerProperties.SUPPORTED_SERVICES).hasSize(37).doesNotHaveDuplicates().contains("order",
-                "payment", "inventory", "identity", "event-platform", "platform-ops", "routing");
+        assertThat(MigrationRunnerProperties.SUPPORTED_SERVICES).containsExactlyInAnyOrder("routing", "user", "product",
+                "inventory", "order", "payment", "pricing", "marketing", "identity", "risk");
     }
 }

@@ -22,7 +22,7 @@ traffic:
   userCardinality: "1000000"
   skuCardinality: "100000"
   hotSkuPercent: 20
-  mix: read-heavy:65,checkout:15,hot-sku:10,payment-callbacks:5,mq-backlog:3,flash-sale-hotspot:2
+  mix: read-heavy:65,checkout:15,hot-sku:12,payment-callbacks:5,mq-backlog:3
 
 thresholds:
   maxErrorRate: 0.01

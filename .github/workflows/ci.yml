@@ -58,10 +58,7 @@ jobs:
             exit 1
           fi
           grep -q 'COPY ${MODULE}/src/main/resources/db/migration/' Dockerfile.migration
-          for module in advertising after-sales analytics cart catalog cost customer-service data-warehouse \
-            event-platform experiment finance flash-sale forecasting fulfillment identity intelligence inventory \
-            marketing merchant openapi operations order payment platform-ops pricing product promotion recommendation \
-            release reliability review risk routing search supply-chain traffic user; do
+          for module in routing user product inventory order payment pricing marketing identity risk; do
             test -n "$(find "$module/src/main/resources/db/migration" -maxdepth 1 -name '*.sql' -print -quit)"
           done
 

@@ -1,7 +1,7 @@
 apiVersion: chaos-mesh.org/v1alpha1
 kind: PodChaos
 metadata:
-  name: fulfillment-consumer-pause
+  name: order-consumer-pause
 spec:
   action: pod-failure
   mode: fixed-percent
@@ -9,9 +9,9 @@ spec:
   duration: 15m
   selector:
     namespaces:
-      - default
+      - emall
     labelSelectors:
-      app: fulfillment
+      app.kubernetes.io/component: order
 ---
 apiVersion: chaos-mesh.org/v1alpha1
 kind: NetworkChaos

@@ -10,7 +10,7 @@
 - [设计深度说明](design-deep-dive.md)：设计思路、数据流图、关键技术细节、竞品对比和面试讲法。
 - [项目代码导读](learning/README.md)：真实源码中的下单恢复、持久化消息和运行验证，不重复基础教学。
 - [按分类学习 Java 技术栈](interview/README.md)：Java、JVM、Spring 和中间件接入原理，独立于项目代码导读。
-- [国内互联网技术栈适配](domestic-stack.md)：Sentinel、MyBatis-Plus、Nacos、Dubbo、Elasticsearch、ClickHouse 和 ELK 的接入说明。
+- [国内互联网技术栈适配](domestic-stack.md)：Sentinel、MyBatis-Plus、Nacos、Dubbo 和 ELK 的接入说明。
 - [持久层规范](persistence-conventions.md)：MyBatis-Plus、强类型 Mapper、审计字段、乐观锁和 SQL 约定。
 - [Web/App 下单 API 契约](api/web-app-checkout.openapi.yml)：浏览器和手机 App 统一下单接口、请求头、请求体和响应结构。
 - [容量验证说明](capacity-verification.md)：分布式 Java 压测、背压、流式直方图、证据门禁和单 Cell 容量模型。
@@ -28,11 +28,9 @@
 - [可观测性](observability.md)：指标、日志、链路追踪和 trace 验证。
 - [安全加固](security-hardening.md)：边缘安全、服务间安全、数据保护、风控和密钥轮换。
 - [混沌工程](chaos-engineering.md)：混沌演练目录、执行流程和生产边界。
-- [成本治理](cost-governance.md)：成本风险信号、预算和 FinOps 操作。
 
 ## 数据和规模
 
-- [数据平台](data-platform.md)：分库分表、归档、冷热分层、Outbox 和异步同步。
 - [多区域策略](multi-region-strategy.md)：区域归属、路由规则和故障切换边界。
 
 ## 架构决策
@@ -43,10 +41,10 @@
 
 ## 部署资产
 
-- [生产部署 Chart](../ops/helm/emall/README.md)：38 个在线服务的唯一 Kubernetes 部署事实源。
+- [生产部署 Chart](../ops/helm/emall/README.md)：11 个扩展拓扑在线服务的唯一 Kubernetes 部署事实源。
 - [Kubernetes 辅助资产](../ops/k8s/README.md)：ExternalSecret、迁移过渡入口和混沌演练边界。
 - [运维配置索引](../ops/README.md)：本地运行和部署配置地图。
-- `../docker-compose.yml`：本地运行拓扑。
+- `../compose.yml`：本地运行拓扑。
 - `../ops/**`：Kubernetes、可观测、发布、混沌、MySQL 和压测基线。
 
 ## 历史记录

@@ -29,6 +29,8 @@ globalSequence = (localSequence - 1) * workerCount + workerIndex + 1
 
 ## 构建与本地基线
 
+先按[核心版启动步骤](../README.md)上架商品、备足库存并设置 `EMALL_LOAD_SKU_ID`。压测默认不造数。
+
 打包后的 JAR 已包含 Jackson 和 HdrHistogram，可直接运行：
 
 ```powershell
@@ -52,18 +54,17 @@ $env:EMALL_LOAD_HOT_SKU_PERCENT='20'
 
 业务场景包括：
 
-- `checkout`：普通下单。
-- `read-heavy`：商品、搜索、库存和价格读取。
+- `checkout`：普通下单。与 `hot-sku` 一样，只有 HTTP 成功、业务响应成功且返回有效订单号和 `CREATED` 才计为成功；`PENDING_RETRY` 单独归类，不能算入创建吞吐。
+- `read-heavy`：读取已上架的商品与库存。
 - `hot-sku`：热点 SKU 下单。
 - `payment-callbacks`：支付创建及回调。
 - `mq-backlog`：商品变更及异步消费积压。
-- `flash-sale-hotspot`：秒杀热点排队。
 - `production-mix`：按权重混合以上场景。
 
 默认混合比例为：
 
 ```text
-read-heavy:65,checkout:15,hot-sku:10,payment-callbacks:5,mq-backlog:3,flash-sale-hotspot:2
+read-heavy:65,checkout:15,hot-sku:12,payment-callbacks:5,mq-backlog:3
 ```
 
 使用 `EMALL_LOAD_TRAFFIC_MIX` 修改比例。`EMALL_LOAD_USER_CARDINALITY`、`EMALL_LOAD_SKU_CARDINALITY` 和
@@ -75,7 +76,7 @@ read-heavy:65,checkout:15,hot-sku:10,payment-callbacks:5,mq-backlog:3,flash-sale
 生成确定性标识。压测端通过 Secret 中的 `EMALL_LOAD_PAYMENT_CALLBACK_SECRET` 生成时间戳、nonce 和 HMAC-SHA256
 签名；密钥不足 32 字节时工具拒绝启动支付回调场景。
 
-多用户下单和秒杀不能共用一个 JWT。每个 worker 使用独立的 `userId,token` CSV，路径通过
+多用户下单不能共用一个 JWT。每个 worker 使用独立的 `userId,token` CSV，路径通过
 `EMALL_LOAD_IDENTITY_FIXTURE_FILE=/fixtures/worker-{worker}.csv` 配置；文件逐行读取，不会把百万令牌驻留内存或写入
 报告。预生产多用户写场景未使用逐用户凭据时，coordinator 会拒绝把该轮标记为有效证据。
 

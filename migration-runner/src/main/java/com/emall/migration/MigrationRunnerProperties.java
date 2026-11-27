@@ -12,12 +12,8 @@ import org.springframework.util.StringUtils;
 @Setter
 @ConfigurationProperties("emall.migration")
 public class MigrationRunnerProperties {
-    public static final List<String> SUPPORTED_SERVICES = List.of("advertising", "after-sales", "analytics", "cart",
-            "catalog", "cost", "customer-service", "data-warehouse", "event-platform", "experiment", "finance",
-            "flash-sale", "forecasting", "fulfillment", "identity", "intelligence", "inventory", "marketing",
-            "merchant", "openapi", "operations", "order", "payment", "platform-ops", "pricing", "product", "promotion",
-            "recommendation", "release", "reliability", "review", "risk", "routing", "search", "supply-chain",
-            "traffic", "user");
+    public static final List<String> SUPPORTED_SERVICES = List.of("identity", "inventory", "marketing", "order",
+            "payment", "pricing", "product", "risk", "routing", "user");
 
     private String service = "";
     private String region = "default";
@@ -146,12 +142,8 @@ public class MigrationRunnerProperties {
                 List.of(rule("inventory_item"), rule("inventory_bucket"), rule("inventory_reservation"));
             case "product" -> List.of(rule("product"), rule("outbox_event"));
             case "pricing" -> List.of(rule("price_book"));
-            case "search" -> List.of(rule("search_document"), rule("processed_message"));
             case "user" -> List.of(rule("user_account"));
-            case "cart" -> List.of(rule("cart_item"));
             case "marketing" -> List.of(rule("coupon"));
-            case "flash-sale" -> List.of(rule("flash_sale_campaign"), rule("flash_sale_stock"),
-                    rule("flash_sale_token"), rule("flash_sale_order_request"));
             default -> List.of();
         };
     }

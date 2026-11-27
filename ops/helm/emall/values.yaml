@@ -19,8 +19,6 @@ global:
     EMALL_NACOS_CONFIG_ENABLED: "false"
     EMALL_NACOS_NAMESPACE: public
     EMALL_NACOS_GROUP: DEFAULT_GROUP
-    EMALL_CONTROL_PLANE_NACOS_URL: http://nacos:8848
-    EMALL_INFRASTRUCTURE_OPERATOR_URL: http://infrastructure-operator.platform-system.svc:8120
     EMALL_RPC_PROTOCOL: dubbo
     EMALL_DUBBO_REGISTRY_ADDRESS: nacos://nacos:8848
     EMALL_DUBBO_PORT: "20880"
@@ -62,8 +60,6 @@ global:
     EMALL_IDENTITY_EVENTS_TOPIC: emall.identity.events
     EMALL_USER_PROFILE_EVENTS_TOPIC: emall.user-profile.events
     EMALL_IDENTITY_RECONCILIATION_PARTITIONS: "256"
-    EMALL_ELASTICSEARCH_URL: http://elasticsearch:9200
-    EMALL_CLICKHOUSE_URL: jdbc:clickhouse://clickhouse:8123/emall
     EMALL_PRODUCT_EVENTS_TOPIC: emall.product.events
     EMALL_PRODUCT_EVENTS_DLT_TOPIC: emall.product.events.dlt
     EMALL_PRODUCT_EVENTS_CONSUMER_MAX_ATTEMPTS: "4"
@@ -311,10 +307,6 @@ services:
     tier: transaction
     sharding: true
     rpcProvider: true
-  - name: cart
-    port: 8085
-    tier: core
-    sharding: true
   - name: payment
     port: 8086
     tier: transaction
@@ -329,117 +321,9 @@ services:
     tier: core
     sharding: true
     rpcProvider: true
-  - name: search
-    port: 8089
-    tier: core
-    sharding: true
-  - name: fulfillment
-    port: 8090
-    tier: high
-  - name: review
-    port: 8091
-    tier: high
-  - name: after-sales
-    port: 8092
-    tier: high
-  - name: merchant
-    port: 8093
-    tier: high
-  - name: flash-sale
-    port: 8094
-    tier: burst
-    sharding: true
-  - name: recommendation
-    port: 8095
-    tier: burst
-  - name: cost
-    port: 8096
-    tier: standard
   - name: identity
     port: 8097
     tier: transaction
   - name: risk
     port: 8098
     tier: transaction
-  - name: operations
-    port: 8099
-    tier: control
-  - name: openapi
-    port: 8100
-    tier: edge
-  - name: catalog
-    port: 8101
-    tier: core
-  - name: promotion
-    port: 8102
-    tier: burst
-  - name: experiment
-    port: 8103
-    tier: standard
-  - name: advertising
-    port: 8104
-    tier: high
-  - name: supply-chain
-    port: 8105
-    tier: high
-  - name: finance
-    port: 8106
-    tier: high
-  - name: customer-service
-    port: 8107
-    tier: high
-  - name: forecasting
-    port: 8108
-    tier: standard
-  - name: event-platform
-    port: 8109
-    tier: burst
-  - name: data-warehouse
-    port: 8110
-    tier: standard
-  - name: intelligence
-    port: 8111
-    tier: high
-  - name: analytics
-    port: 8112
-    tier: high
-  - name: traffic
-    port: 8113
-    tier: burst
-  - name: reliability
-    port: 8114
-    tier: control
-    kubernetesApiAccess: true
-    rbacRules:
-      - apiGroups:
-          - monitoring.coreos.com
-        resources:
-          - prometheusrules
-        verbs:
-          - get
-          - list
-          - watch
-          - create
-          - patch
-          - update
-          - delete
-  - name: release
-    port: 8115
-    tier: control
-    kubernetesApiAccess: true
-    rbacRules:
-      - apiGroups:
-          - argoproj.io
-        resources:
-          - rollouts
-        verbs:
-          - get
-          - list
-          - watch
-          - create
-          - patch
-          - update
-          - delete
-  - name: platform-ops
-    port: 8116
-    tier: control

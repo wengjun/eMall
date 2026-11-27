@@ -60,9 +60,9 @@
   关键词过滤、可售过滤、排序和截断。读取第一页时没有稳定排序，也没有真正构造 Elasticsearch 查询。
 - 影响：相关商品不在任意第一页时永远无法被搜索到；商品规模增长后结果既不完整也不稳定，同时浪费应用内存和
   网络带宽，无法提供分词、相关度、聚合、纠错和深分页能力。
-- 证据：[application.yml](../search/src/main/resources/application.yml#L64)、
-  [ElasticsearchSearchRepository.java](../search/src/main/java/com/emall/search/repository/ElasticsearchSearchRepository.java#L35)、
-  [ElasticsearchSearchRepositoryTest.java](../search/src/test/java/com/emall/search/repository/ElasticsearchSearchRepositoryTest.java#L33)。
+- 证据：[application.yml](https://github.com/wengjun/eMall/blob/540bdcc/search/src/main/resources/application.yml#L64)、
+  [ElasticsearchSearchRepository.java](https://github.com/wengjun/eMall/blob/540bdcc/search/src/main/java/com/emall/search/repository/ElasticsearchSearchRepository.java#L35)、
+  [ElasticsearchSearchRepositoryTest.java](https://github.com/wengjun/eMall/blob/540bdcc/search/src/test/java/com/emall/search/repository/ElasticsearchSearchRepositoryTest.java#L33)。
 - 修复方向：使用 Elasticsearch 原生 Query DSL 或 Spring Data 查询构造器，在 ES 内执行分词、布尔过滤、相关度
   排序、字段权重和聚合；使用 `search_after` 和 PIT 实现稳定深分页；明确索引 mapping、中文分析器、别名切换、
   重建和回滚方案。
@@ -212,7 +212,7 @@
 - 证据：[DomainEvent.java](../common/src/main/java/com/emall/common/event/DomainEvent.java#L6)、
   [OutboxEvent.java](../common/src/main/java/com/emall/common/event/OutboxEvent.java#L6)、
   [OutboxPublisherSupport.java](../common/src/main/java/com/emall/common/outbox/OutboxPublisherSupport.java#L68)、
-  [ProductEventConsumer.java](../search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java#L50)。
+  [ProductEventConsumer.java](https://github.com/wengjun/eMall/blob/540bdcc/search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java#L50)。
 - 修复方向：定义稳定的事件信封和强类型事件 DTO，至少包含 `eventType`、`schemaVersion`、`aggregateId`、
   `aggregateVersion`、`occurredAt`、生产者和追踪信息；使用 Schema Registry、Avro/Protobuf/JSON Schema 之一执行兼容性
   门禁；按聚合键分区并在消费者端使用版本 CAS，提供 upcaster 或多版本处理器。
@@ -241,10 +241,10 @@
   多区域路由 ConfigMap 也未找到实际挂载和消费方。
 - 影响：API 返回成功或数据库状态变为已执行时，真实运行环境可能没有发生任何变化；运营人员会获得错误反馈，无法依靠
   这些模块完成隔离、回滚、备份、重放、扩容和故障切换。
-- 证据：[TrafficService.java](../traffic/src/main/java/com/emall/traffic/TrafficService.java#L27)、
-  [ReleaseService.java](../release/src/main/java/com/emall/release/ReleaseService.java#L35)、
-  [ReliabilityService.java](../reliability/src/main/java/com/emall/reliability/ReliabilityService.java#L25)、
-  [PlatformOpsService.java](../platform-ops/src/main/java/com/emall/platformops/PlatformOpsService.java#L23)。
+- 证据：[TrafficService.java](https://github.com/wengjun/eMall/blob/540bdcc/traffic/src/main/java/com/emall/traffic/TrafficService.java#L27)、
+  [ReleaseService.java](https://github.com/wengjun/eMall/blob/540bdcc/release/src/main/java/com/emall/release/ReleaseService.java#L35)、
+  [ReliabilityService.java](https://github.com/wengjun/eMall/blob/540bdcc/reliability/src/main/java/com/emall/reliability/ReliabilityService.java#L25)、
+  [PlatformOpsService.java](https://github.com/wengjun/eMall/blob/540bdcc/platform-ops/src/main/java/com/emall/platformops/PlatformOpsService.java#L23)。
 - 修复方向：如果只作为治理台账，应修改模块名称和文档，避免宣称为控制面；如果作为真实控制面，应采用期望状态与
   观测状态模型，增加幂等执行器、协调器、租约、审批、审计、超时、回滚和外部系统适配器，并持续回读实际状态。
 - 验收标准：每个操作都能在测试环境改变真实基础设施并回读验证；重复请求不会重复产生副作用；执行失败、控制器重启、
@@ -459,8 +459,8 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
   直接信任路径参数或请求头中的用户标识。订单和支付服务默认关闭身份与风控校验。
 - 影响：调用者可以读取或修改其他用户的数据，触发其他用户订单支付、取消、售后审批或退款。
 - 证据：[OrderController.java](../order/src/main/java/com/emall/order/api/OrderController.java#L56)、
-  [CartController.java](../cart/src/main/java/com/emall/cart/api/CartController.java#L28)、
-  [AfterSalesController.java](../after-sales/src/main/java/com/emall/aftersales/api/AfterSalesController.java#L43)、
+  [CartController.java](https://github.com/wengjun/eMall/blob/540bdcc/cart/src/main/java/com/emall/cart/api/CartController.java#L28)、
+  [AfterSalesController.java](https://github.com/wengjun/eMall/blob/540bdcc/after-sales/src/main/java/com/emall/aftersales/api/AfterSalesController.java#L43)、
   [order/application.yml](../order/src/main/resources/application.yml#L77)。
 - 修复方向：在网关校验访问令牌，在服务端再次验证签名身份；禁止直接信任客户端提供的 `X-Account-Id`；
   对用户资源执行 owner 校验，对运营接口执行角色、权限和审批校验。
@@ -572,7 +572,7 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
   `@Transactional`，因此失败次数和死信状态会随监听事务一起回滚，模板配置的最大重试次数无法可靠生效。
 - 影响：毒消息可能被反复消费，也可能由 Kafka 默认错误处理器提交后丢失，但数据库中没有可追踪的死信记录。
 - 证据：[MessageConsumerTemplate.java](../common/src/main/java/com/emall/common/messaging/MessageConsumerTemplate.java#L43)、
-  [OrderEventConsumer.java](../fulfillment/src/main/java/com/emall/fulfillment/messaging/OrderEventConsumer.java#L33)、
+  [OrderEventConsumer.java](https://github.com/wengjun/eMall/blob/540bdcc/fulfillment/src/main/java/com/emall/fulfillment/messaging/OrderEventConsumer.java#L33)、
   [PaymentEventConsumer.java](../order/src/main/java/com/emall/order/messaging/PaymentEventConsumer.java#L30)。
 - 修复方向：明确由 Kafka DLT 还是数据库状态负责重试；失败记录使用独立事务，或交给配置明确的
   `DefaultErrorHandler` 和 DLT 发布器；业务更新与幂等记录必须保持原子性。
@@ -601,9 +601,9 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
 - 问题：事件、分析、数据仓库、客服、流量、智能、可靠性等仓储大量使用 `selectList(null)`。事件平台汇总接口还会
   两次加载全部事件对象后在 JVM 中计数。
 - 影响：数据增长后会造成慢查询、数据库带宽放大、长时间 GC 和 OOM，无法支撑亿级数据。
-- 证据：[MybatisPlusEventPlatformRepository.java](../event-platform/src/main/java/com/emall/eventplatform/MybatisPlusEventPlatformRepository.java#L88)、
-  [EventPlatformService.java](../event-platform/src/main/java/com/emall/eventplatform/EventPlatformService.java#L82)、
-  [MybatisPlusAnalyticsRepository.java](../analytics/src/main/java/com/emall/analytics/MybatisPlusAnalyticsRepository.java#L42)。
+- 证据：[MybatisPlusEventPlatformRepository.java](https://github.com/wengjun/eMall/blob/540bdcc/event-platform/src/main/java/com/emall/eventplatform/MybatisPlusEventPlatformRepository.java#L88)、
+  [EventPlatformService.java](https://github.com/wengjun/eMall/blob/540bdcc/event-platform/src/main/java/com/emall/eventplatform/EventPlatformService.java#L82)、
+  [MybatisPlusAnalyticsRepository.java](https://github.com/wengjun/eMall/blob/540bdcc/analytics/src/main/java/com/emall/analytics/MybatisPlusAnalyticsRepository.java#L42)。
 - 修复方向：列表接口统一使用游标或主键翻页并限制最大页大小；汇总使用 SQL 聚合、预聚合表或 OLAP；增加归档和冷热分层。
 - 验收标准：业务 API 不允许无界返回集合；千万级基准数据下查询计划、响应时间和内存占用满足预算。
 

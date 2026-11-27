@@ -6,7 +6,6 @@ enum LoadScenario {
     HOT_SKU("hot-sku"),
     PAYMENT_CALLBACKS("payment-callbacks"),
     MQ_BACKLOG("mq-backlog"),
-    FLASH_SALE_HOTSPOT("flash-sale-hotspot"),
     PRODUCTION_MIX("production-mix");
 
     private final String cliName;

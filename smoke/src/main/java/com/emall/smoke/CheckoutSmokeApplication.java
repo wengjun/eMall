@@ -31,10 +31,12 @@ public final class CheckoutSmokeApplication {
                 args.length > 0 ? args[0] : System.getenv().getOrDefault("EMALL_BASE_URL", "http://localhost:8080");
         String setupAccessToken = System.getenv().getOrDefault("EMALL_SMOKE_SETUP_ACCESS_TOKEN", "");
         CheckoutSmokeApplication smoke = new CheckoutSmokeApplication(baseUrl, setupAccessToken);
-        if (args.length > 1 && "trade-core".equals(args[1])) {
+        if (args.length < 2 || "trade-core".equals(args[1])) {
             smoke.runCore();
-        } else {
+        } else if ("authenticated".equals(args[1])) {
             smoke.run();
+        } else {
+            throw new IllegalArgumentException("Expected trade-core or authenticated");
         }
     }
 
@@ -115,11 +117,16 @@ public final class CheckoutSmokeApplication {
         long paymentId = payment.path("data").path("paymentId").asLong();
         confirmMockPayment(paymentId, payableAmount, suffix);
 
-        JsonNode fulfillment = awaitFulfillment(order.path("data").path("orderId").asLong());
-
-        System.out.printf("Smoke checkout succeeded. orderId=%d, paymentId=%d, fulfillmentId=%d%n",
-                order.path("data").path("orderId").asLong(), paymentId,
-                fulfillment.path("data").path("fulfillmentId").asLong());
+        long orderId = order.required("data").required("orderId").longValue();
+        for (int attempt = 0; attempt < 40; attempt++) {
+            if ("PAID".equals(
+                    get("/api/orders/" + orderId, shopperAccessToken).required("data").required("status").asText())) {
+                System.out.printf("Checkout succeeded. orderId=%d, paymentId=%d%n", orderId, paymentId);
+                return;
+            }
+            Thread.sleep(250);
+        }
+        throw new IllegalStateException("Order did not become PAID: " + orderId);
     }
 
     private void confirmMockPayment(long paymentId, BigDecimal payableAmount, String suffix)
@@ -201,25 +208,6 @@ public final class CheckoutSmokeApplication {
             Thread.sleep(250);
         }
         throw new IllegalStateException("identity registration did not become active: " + registrationId);
-    }
-
-    private JsonNode awaitFulfillment(long orderId) throws IOException, InterruptedException {
-        String path = "/api/fulfillment/orders/by-order/" + orderId;
-        for (int attempt = 0; attempt < 20; attempt++) {
-            HttpRequest.Builder builder =
-                    HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(Duration.ofSeconds(10));
-            authorize(builder, setupAccessToken);
-            HttpRequest request = builder.GET().build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 200) {
-                JsonNode json = OBJECT_MAPPER.readTree(response.body());
-                if (json.path("success").asBoolean(false)) {
-                    return json;
-                }
-            }
-            Thread.sleep(500);
-        }
-        throw new IllegalStateException("fulfillment order was not created for order " + orderId);
     }
 
     private static void authorize(HttpRequest.Builder builder, String accessToken) {

@@ -19,13 +19,11 @@ class ObservabilityConfigIT {
 
         assertThat(prometheus).contains("scrape_interval: 15s").contains("metrics_path: /actuator/prometheus")
                 .contains("/etc/prometheus/rules/*.yml");
-        for (int port = 8080; port <= 8116; port++) {
-            assertThat(prometheus).contains("host.docker.internal:" + port);
-        }
+        assertThat(prometheus).contains("gateway:8080", "product:8082", "inventory:8083", "order:8084", "payment:8086");
 
         assertThat(alerts).contains("EmallServiceDown").contains("EmallHighHttp5xxRate")
                 .contains("EmallHighHttpP95Latency").contains("EmallKafkaConsumerLagHigh")
-                .contains("EmallHpaNearMaxReplicas").contains("EmallPlatformOpsCriticalSecuritySignalsHigh");
+                .contains("EmallHpaNearMaxReplicas");
         assertThat(otel).contains("endpoint: 0.0.0.0:4317").contains("endpoint: 0.0.0.0:4318").contains("processors:")
                 .contains("exporters:");
         assertThat(logstash).contains("tcp").contains("json_lines").contains("http://elasticsearch:9200")

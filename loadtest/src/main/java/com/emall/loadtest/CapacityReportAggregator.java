@@ -200,10 +200,9 @@ final class CapacityReportAggregator {
 
     private boolean requiresPerUserCredentials(WorkerReport report) {
         return switch (report.scenario()) {
-            case "checkout", "hot-sku", "flash-sale-hotspot" -> true;
+            case "checkout", "hot-sku" -> true;
             case "production-mix" -> report.dataModel().trafficMix().contains("checkout:")
-                    || report.dataModel().trafficMix().contains("hot-sku:")
-                    || report.dataModel().trafficMix().contains("flash-sale-hotspot:");
+                    || report.dataModel().trafficMix().contains("hot-sku:");
             default -> false;
         };
     }

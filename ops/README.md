@@ -6,9 +6,8 @@
 
 ## 本地运行
 
-- `../docker-compose.yml`：本地 MySQL、Redis、Kafka、Nacos、Elasticsearch、ClickHouse、ELK、Prometheus、Grafana 和应用服务拓扑。
+- [compose.yml](../compose.yml)：本地仅启动五个 Java 服务和 MySQL、Redis、Kafka。
 - `../.env.example`：本机直接运行 Spring Boot 时的 `localhost` 环境变量示例。
-- `env/local.env`：Docker Compose 容器网络下的本地覆盖值，使用 `mysql`、`redis`、`nacos` 等容器服务名。
 - `mysql/init`：本地 MySQL 初始化脚本，为各服务创建独立 schema。
 
 ## 可观测
@@ -20,7 +19,7 @@
 
 ## Kubernetes
 
-- `helm/emall`：38 个在线服务的唯一生产部署事实源，统一生成 Rollout、Service、PDB、HPA、探针、资源、RBAC、
+- `helm/emall`：11 个在线服务的唯一生产部署事实源，统一生成 Rollout、Service、PDB、HPA、探针、资源、RBAC、
   NetworkPolicy 和 Gateway API。
 - `k8s`：只保存 ExternalSecret、迁移过渡入口和非生产混沌演练，不再保存第二套在线服务清单。
 - 真实集群使用前需要修改镜像仓库、域名、证书、Secret 和资源规格。
@@ -45,7 +44,7 @@
 mvn validate
 mvn test
 mvn verify -DskipITs=false
-mvn -Pstable-runtime verify
+mvn -Pall-modules verify
 ```
 
 如果要执行 Testcontainers 集成测试，需要先启动 Docker Desktop，并确认：

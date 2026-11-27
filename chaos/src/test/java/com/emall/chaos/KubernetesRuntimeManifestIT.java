@@ -26,11 +26,7 @@ class KubernetesRuntimeManifestIT {
     private static final Path MANIFEST_DIR = REPOSITORY_ROOT.resolve("ops/k8s");
     private static final Path CHART_DIR = REPOSITORY_ROOT.resolve("ops/helm/emall");
     private static final List<String> ONLINE_SERVICES = List.of("gateway", "routing", "user", "product", "inventory",
-            "order", "cart", "payment", "pricing", "marketing", "search", "fulfillment", "review", "after-sales",
-            "merchant", "flash-sale", "recommendation", "cost", "identity", "risk", "operations", "openapi", "catalog",
-            "promotion", "experiment", "advertising", "supply-chain", "finance", "customer-service", "forecasting",
-            "event-platform", "data-warehouse", "intelligence", "analytics", "traffic", "reliability", "release",
-            "platform-ops");
+            "order", "payment", "pricing", "marketing", "identity", "risk");
     private static final List<String> MIGRATION_RUNNER_SERVICES =
             ONLINE_SERVICES.stream().filter(service -> !service.equals("gateway")).sorted().toList();
 
@@ -68,7 +64,7 @@ class KubernetesRuntimeManifestIT {
         String network = Files.readString(CHART_DIR.resolve("templates/network-policy.yaml"));
 
         assertThat(chart).contains("emall.io/deployment-source: authoritative").contains("kubeVersion:");
-        assertThat(schema).contains("\"minItems\": 38").contains("\"maxItems\": 38")
+        assertThat(schema).contains("\"minItems\": 11").contains("\"maxItems\": 11")
                 .contains("\"not\": {\"enum\": [\"latest\"]}");
         assertThat(rollout).contains("kind: Rollout").contains("topologySpreadConstraints:")
                 .contains("podAntiAffinity:").contains("runAsNonRoot: true").contains("readOnlyRootFilesystem: true")
@@ -79,7 +75,7 @@ class KubernetesRuntimeManifestIT {
                 .contains("kind: Rollout");
         assertThat(pdb).contains("kind: PodDisruptionBudget").contains("unhealthyPodEvictionPolicy: AlwaysAllow");
         assertThat(network).contains("emall-default-deny-ingress").contains("allow-order-to-rpc-providers")
-                .contains("allow-argo-rollouts-to-release").contains("allow-prometheus-scraping");
+                .doesNotContain("allow-argo-rollouts-to-release").contains("allow-prometheus-scraping");
     }
 
     @Test
@@ -160,20 +156,9 @@ class KubernetesRuntimeManifestIT {
     }
 
     @Test
-    void shouldWireLeastPrivilegeProductionControlPlanesThroughHelm() throws IOException {
+    void tradingWorkloadsDoNotReceiveControlPlanePermissions() throws IOException {
         String values = Files.readString(CHART_DIR.resolve("values.yaml"));
-        String serviceAccounts = Files.readString(CHART_DIR.resolve("templates/serviceaccount.yaml"));
-        String rbac = Files.readString(CHART_DIR.resolve("templates/control-plane-rbac.yaml"));
-        String runtimeSecret = Files.readString(MANIFEST_DIR.resolve("external-secrets/runtime-secret.yml"));
-
-        assertThat(values).contains("name: release").contains("name: reliability").contains("kubernetesApiAccess: true")
-                .contains("- argoproj.io").contains("- rollouts").contains("- monitoring.coreos.com")
-                .contains("- prometheusrules").contains("EMALL_CONTROL_PLANE_NACOS_URL")
-                .contains("EMALL_INFRASTRUCTURE_OPERATOR_URL");
-        assertThat(serviceAccounts).contains("automountServiceAccountToken:").contains(".kubernetesApiAccess");
-        assertThat(rbac).contains("kind: Role").contains("kind: RoleBinding").contains(".rbacRules");
-        assertThat(runtimeSecret).contains("EMALL_CONTROL_PLANE_NACOS_ACCESS_TOKEN")
-                .contains("EMALL_INFRASTRUCTURE_OPERATOR_TOKEN");
+        assertThat(values).doesNotContain("kubernetesApiAccess: true", "rbacRules:");
     }
 
     @Test
@@ -250,9 +235,9 @@ class KubernetesRuntimeManifestIT {
                 .containsEntry("ServiceAccount", ONLINE_SERVICES.size() + MIGRATION_RUNNER_SERVICES.size())
                 .containsEntry("Job", MIGRATION_RUNNER_SERVICES.size())
                 .containsEntry("ExternalSecret", MIGRATION_RUNNER_SERVICES.size())
-                .containsEntry("Role", 2 + MIGRATION_RUNNER_SERVICES.size())
-                .containsEntry("RoleBinding", 2 + MIGRATION_RUNNER_SERVICES.size()).containsEntry("Gateway", 1)
-                .containsEntry("HTTPRoute", 2).containsEntry("AnalysisTemplate", 5);
+                .containsEntry("Role", MIGRATION_RUNNER_SERVICES.size())
+                .containsEntry("RoleBinding", MIGRATION_RUNNER_SERVICES.size()).containsEntry("Gateway", 1)
+                .containsEntry("HTTPRoute", 2).containsEntry("AnalysisTemplate", 2);
     }
 
     private Path helmExecutable() {

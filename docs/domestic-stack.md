@@ -6,15 +6,14 @@
 
 1. Sentinel：替换 Resilience4j/自研限流降级的运行时流量治理能力。
 2. MyBatis-Plus：替换简单 CRUD 场景的手写 JDBC。
-3. Elasticsearch + ClickHouse：替换搜索和分析场景中仅依赖通用数据库或泛化搜索组件表达的方案。
-4. ELK：作为日志采集、检索和排障平台。
+3. ELK：作为日志采集、检索和排障平台。
 5. Nacos + Dubbo：Nacos 承载服务注册发现和配置中心入口，Dubbo 承载核心交易链内部 RPC。
 6. 分库分表、多级缓存、Redis Cluster 和 Helm：补齐国内生产部署和大规模容量表达。
 
 ## 保留的基础栈
 
 - `Java 17 + Spring Boot 3` 继续作为服务运行基础。
-- `Kafka` 继续作为事件流、Outbox 发布、搜索索引同步和异步解耦中间件。
+- `Kafka` 继续作为事件流、Outbox 发布、支付事件和异步解耦中间件。
 - `MySQL + Redis` 继续承载交易数据和缓存。
 - `Prometheus + Grafana + OpenTelemetry` 继续承载指标和 Trace 基线。
 
@@ -128,44 +127,6 @@ public MybatisPlusInterceptor mybatisPlusInterceptor() {
 
 这些场景保留手写 SQL 不是“没替换完”，而是为了让交易链路的锁、事务和故障恢复边界保持可审计、可解释。
 
-## Elasticsearch + ClickHouse
-
-搜索链路使用 Elasticsearch 作为商品搜索读模型：
-
-```yaml
-emall:
-  search:
-    engine: elasticsearch
-    url: ${EMALL_ELASTICSEARCH_URL:http://localhost:9200}
-```
-
-`search` 模块已经增加 Elasticsearch Repository 适配：
-
-- `ElasticsearchSearchDocument`：Elasticsearch 索引文档模型。
-- `ElasticsearchDocumentRepository`：Spring Data Elasticsearch Repository。
-- `ElasticsearchSearchRepository`：实现业务侧 `SearchRepository` 接口。
-
-分析链路使用 ClickHouse 作为 OLAP 候选存储：
-
-```yaml
-emall:
-  olap:
-    engine: clickhouse
-    clickhouse-url: ${EMALL_CLICKHOUSE_URL:jdbc:clickhouse://localhost:8123/emall}
-```
-
-公共模块已经提供 `ClickHouseAutoConfiguration`：
-
-- `clickHouseDataSource`：独立 ClickHouse 数据源。
-- `clickHouseJdbcTemplate`：独立 ClickHouse 查询入口，不污染主 MySQL 数据源。
-
-职责边界：
-
-- Elasticsearch 负责商品搜索、倒排索引、相关性排序、筛选聚合和搜索降级。
-- ClickHouse 负责埋点、报表、漏斗、经营分析和大宽表聚合。
-- MySQL 不承载全文搜索和高维分析压力，避免核心交易库被查询拖垮。
-- Kafka 继续作为商品变更、交易事件和分析事件进入搜索/分析系统的异步通道。
-
 ## ELK
 
 日志平台采用 ELK：
@@ -206,19 +167,7 @@ Web / App -> HTTPS -> Gateway API + ALB -> HTTP -> gateway -> HTTP/Dubbo -> orde
 
 ## 本地运行中间件
 
-`docker-compose.yml` 已包含以下基础设施：
-
-- MySQL
-- Redis
-- Kafka
-- Nacos
-- Elasticsearch
-- ClickHouse
-- Logstash
-- Kibana
-- Prometheus
-- Grafana
-- OpenTelemetry Collector
+本地 `compose.yml` 仅启动 MySQL、Redis 和 Kafka；Nacos、Redis Cluster 和可观测组件属于扩展验证环境。
 
 ## 生产扩展基线
 
@@ -250,7 +199,7 @@ L2 缓存的读路径：
 
 ### Helm 部署
 
-`ops/helm/emall` 是 38 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
+`ops/helm/emall` 是 11 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
 拓扑分散、安全上下文、NetworkPolicy、Gateway API 和统一运行环境变量。`ops/k8s` 只保留不与在线工作负载竞争的
 ExternalSecret、迁移过渡入口和混沌演练。
 
@@ -262,4 +211,4 @@ Secret 管理、ALB、证书、预生产集群和云上托管中间件。
 
 可以这样总结：
 
-> 这个项目没有为了贴近国内面试而盲目替换所有技术栈。Kafka 保留，因为它适合事件流、Outbox 和高吞吐日志型数据。国内化改造重点放在 Sentinel、MyBatis-Plus、Nacos、Dubbo、Elasticsearch、ClickHouse、ELK、分库分表、多级缓存、Redis Cluster 和 Helm：Sentinel 解决运行时流量治理，MyBatis-Plus 提升 CRUD 效率，Nacos 承载服务发现和配置中心入口，Dubbo 承载核心交易链内部 RPC，Elasticsearch 承载搜索读模型，ClickHouse 承载分析型查询，ELK 承载结构化日志检索，分库分表和多级缓存表达大规模读写扩展，Helm 表达生产部署能力。核心交易链路仍然保留显式 SQL、幂等、补偿、对账和可观测性，避免为了换技术而降低稳定性。
+> 下单链路重点验证幂等、库存并发控制、Outbox 和失败恢复。扩展拓扑再引入 Nacos、Dubbo、独立报价与鉴权；是否达到容量目标以实测为准。

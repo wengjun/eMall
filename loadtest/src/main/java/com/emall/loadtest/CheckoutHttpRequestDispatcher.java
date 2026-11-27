@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -13,7 +12,6 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -42,13 +40,8 @@ final class CheckoutHttpRequestDispatcher implements RequestDispatcher, AutoClos
     }
 
     void bootstrapData() {
-        post("/api/prices", Map.of("skuId", options.skuId(), "listPrice", options.listPrice(), "salePrice",
-                options.salePrice(), "currency", options.currency(), "active", true));
         post("/api/inventory/" + options.skuId() + "/stock",
                 Map.of("requestId", "loadtest-stock-" + options.runId(), "quantity", options.bootstrapStock()));
-        post("/api/search/documents",
-                Map.of("skuId", options.skuId(), "title", "loadtest flagship phone", "category", "digital", "price",
-                        options.salePrice(), "tags", List.of("phone", "loadtest", "hot"), "saleable", true));
     }
 
     @Override
@@ -59,7 +52,6 @@ final class CheckoutHttpRequestDispatcher implements RequestDispatcher, AutoClos
             case READ_HEAVY -> sendReadHeavy(globalSequence);
             case PAYMENT_CALLBACKS -> sendPaymentCallback(globalSequence);
             case MQ_BACKLOG -> sendProductChange(globalSequence);
-            case FLASH_SALE_HOTSPOT -> sendFlashSaleHotspot(globalSequence);
             case PRODUCTION_MIX ->
                 throw new IllegalStateException("production mix must resolve to a concrete scenario");
         };
@@ -71,21 +63,38 @@ final class CheckoutHttpRequestDispatcher implements RequestDispatcher, AutoClos
         long skuId = trafficModel.skuId(sequence, hotSku);
         String requestId = requestId("order", sequence);
         String path = hotSku ? "/api/orders?skuId=" + skuId : "/api/orders";
-        return sendAsync(started, request(path, sequence, credential.token()).POST(jsonBody(Map.of("requestId",
-                requestId, "userId", credential.userId(), "skuId", skuId, "quantity", options.quantity()))));
+        HttpRequest submission = request(path, sequence, credential.token()).POST(jsonBody(Map.of("requestId",
+                requestId, "userId", credential.userId(), "skuId", skuId, "quantity", options.quantity()))).build();
+        return httpClient.sendAsync(submission, HttpResponse.BodyHandlers.ofString()).handle((response, error) -> {
+            RequestResult transport = toResult(started, response, error);
+            return transport.success() ? checkoutOutcome(transport, response.body()) : transport;
+        });
+    }
+
+    static RequestResult checkoutOutcome(RequestResult transport, String body) {
+        String reason = "invalid-order-response";
+        try {
+            var reply = OBJECT_MAPPER.readTree(body);
+            if (reply != null && reply.path("success").asBoolean(false)) {
+                var data = reply.path("data");
+                String status = data.path("status").asText();
+                if ("CREATED".equals(status) && data.path("orderId").asLong() > 0) {
+                    return transport;
+                }
+                if ("PENDING_RETRY".equals(status)) {
+                    reason = "order-pending-retry";
+                }
+            }
+        } catch (JsonProcessingException ignored) {
+            // A malformed success response is not evidence of a created order.
+        }
+        return new RequestResult(false, transport.latencyMicros(), transport.statusCode(), reason);
     }
 
     private CompletionStage<RequestResult> sendReadHeavy(long sequence) {
         long started = System.nanoTime();
         long skuId = trafficModel.skuId(sequence, false);
-        String keyword = encode(options.keyword());
-        String path = switch ((int) Math.floorMod(sequence, 5L)) {
-            case 0 -> "/api/products/" + skuId;
-            case 1 -> "/api/search?keyword=&limit=20&skuId=" + skuId;
-            case 2 -> "/api/search?keyword=" + keyword + "&limit=20&skuId=" + skuId;
-            case 3 -> "/api/inventory/" + skuId;
-            default -> "/api/prices/" + skuId;
-        };
+        String path = (sequence & 1L) == 0 ? "/api/products/" + skuId : "/api/inventory/" + skuId;
         return sendAsync(started, request(path, sequence).GET());
     }
 
@@ -108,15 +117,6 @@ final class CheckoutHttpRequestDispatcher implements RequestDispatcher, AutoClos
         long skuId = trafficModel.skuId(sequence, false);
         return sendAsync(started, request("/api/products/" + skuId + "/title", sequence).method("PATCH",
                 jsonBody(Map.of("title", "loadtest product title " + sequence))));
-    }
-
-    private CompletionStage<RequestResult> sendFlashSaleHotspot(long sequence) {
-        long started = System.nanoTime();
-        IdentityFixtureSource.Credential credential = identityFixtures.next(sequence);
-        return sendAsync(started,
-                request("/api/flash-sales/campaigns/" + options.flashSaleCampaignId() + "/tokens", sequence,
-                        credential.token()).header("X-Client-Channel", "flash-sale-hotspot")
-                        .POST(jsonBody(Map.of("userId", credential.userId(), "quantity", options.quantity()))));
     }
 
     private CompletionStage<RequestResult> sendAsync(long started, HttpRequest.Builder request) {
@@ -195,10 +195,6 @@ final class CheckoutHttpRequestDispatcher implements RequestDispatcher, AutoClos
 
     private boolean isSuccess(int statusCode) {
         return statusCode >= 200 && statusCode < 300;
-    }
-
-    private String encode(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     private String errorKind(Throwable error) {

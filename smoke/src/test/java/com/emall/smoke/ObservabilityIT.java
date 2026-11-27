@@ -7,9 +7,9 @@ import org.junit.jupiter.api.Test;
 
 class ObservabilityIT {
     private static final Map<String, String> CORE_SERVICE_URLS = Map.of("gateway",
-            "EMALL_GATEWAY_URL|http://localhost:8080", "user", "EMALL_USER_URL|http://localhost:8081", "inventory",
-            "EMALL_INVENTORY_URL|http://localhost:8083", "order", "EMALL_ORDER_URL|http://localhost:8084", "payment",
-            "EMALL_PAYMENT_URL|http://localhost:8086", "fulfillment", "EMALL_FULFILLMENT_URL|http://localhost:8090");
+            "EMALL_GATEWAY_URL|http://localhost:8080", "product", "EMALL_PRODUCT_URL|http://localhost:8082",
+            "inventory", "EMALL_INVENTORY_URL|http://localhost:8083", "order", "EMALL_ORDER_URL|http://localhost:8084",
+            "payment", "EMALL_PAYMENT_URL|http://localhost:8086");
 
     @Test
     void shouldExposeHealthAndPrometheusMetricsForCoreServices() throws Exception {

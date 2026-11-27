@@ -21,7 +21,7 @@
 | --- | --- |
 | 单个服务的默认值与属性绑定 | [order/application.yml](../../order/src/main/resources/application.yml)及对应 Properties 类 |
 | 本机 Spring Boot 调试 | [项目首页](../../README.md)和[环境变量示例](../../.env.example) |
-| Compose 容器内地址 | [docker-compose.yml](../../docker-compose.yml)和[本地覆盖值](../../ops/env/local.env) |
+| Compose 容器内地址 | [compose.yml](../../compose.yml) |
 | Nacos、Dubbo 等技术栈接入 | [国内技术栈说明](../domestic-stack.md) |
 | 生产部署值与入口资源 | [生产部署 Chart](../../ops/helm/emall/README.md) |
 

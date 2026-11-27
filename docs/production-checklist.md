@@ -81,11 +81,8 @@
 - [ ] 库存 MySQL 复验：执行
   [InventoryRepositoryIT](../inventory/src/test/java/com/emall/inventory/repository/InventoryRepositoryIT.java)，
   验证库存模式切换、补货幂等、并发预占及库存流水一致性，保留未跳过的测试报告。
-- [ ] 搜索真实组件与规模复验：执行
-  [ElasticsearchSearchRepositoryIT](../search/src/test/java/com/emall/search/repository/ElasticsearchSearchRepositoryIT.java)，
-  并在百万文档和目标中文分词配置下验证召回、稳定分页、索引切换及延迟，不能以默认小数据集替代。
 - [ ] 全组件和部署后链路验收：按[集成测试说明](integration-testing.md)启用 Docker 强制检查与所需 Smoke 开关，
-  保存 MySQL、Redis、Kafka、Elasticsearch 和下单支付、补偿等链路的执行结果，核对跳过项及原因。
+  保存 MySQL、Redis、Kafka 和下单支付、补偿等链路的执行结果，核对跳过项及原因。
 - [ ] 预生产容量与故障验收：按[容量验证说明](capacity-verification.md)记录流量模型、长时间稳定性、
   多可用区及多区域恢复结果；关联镜像版本、部署配置、数据规模和原始报告后才能确认目标达标。
 

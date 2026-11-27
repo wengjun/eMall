@@ -22,7 +22,7 @@ public final class ChaosDrillCatalog {
     public static ChaosDrill mqBacklog() {
         return new ChaosDrill("mq-backlog", DrillType.MQ_BACKLOG, "kafka", BlastRadius.SINGLE_SERVICE,
                 Duration.ofMinutes(15), standardPrerequisites(),
-                List.of("throttle fulfillment consumer group", "generate product and order event backlog"),
+                List.of("throttle order consumer group", "generate payment confirmation events"),
                 standardAbortConditions(), List.of("consumer lag drains below 1000", "dead-letter topic growth stops"));
     }
 

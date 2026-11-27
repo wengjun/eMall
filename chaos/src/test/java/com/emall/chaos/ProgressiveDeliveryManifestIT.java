@@ -21,8 +21,7 @@ class ProgressiveDeliveryManifestIT {
                 .doesNotContain("blueGreen:").doesNotContain("stableIngress").doesNotContain("nginx:")
                 .doesNotContain("kind: Deployment");
         assertThat(sloTemplates).contains("name: emall-http-slo").contains("name: emall-payment-slo")
-                .contains("name: emall-release-pretraffic-guard").contains("name: emall-release-canary-guard")
-                .contains("name: emall-release-rollback-recovery-guard").contains("provider:").contains("prometheus:")
-                .contains("successCondition:").contains("failureCondition:");
+                .contains("provider:").contains("prometheus:").contains("successCondition:")
+                .doesNotContain("http://release:");
     }
 }

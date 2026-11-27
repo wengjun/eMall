@@ -18,7 +18,7 @@
 订单保存成交价，后续改价不追溯已有订单。Kafka 承载异步事件，不代替下单时的库存预占。
 
 默认 Maven profile 是 `trade-core`：五个服务，加 [common](common)、[governance](governance)
-两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。其他模块保留源码，不参加默认构建、启动或学习路径。
+两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。另有 8 个模块按需验证鉴权、分片、迁移、Dubbo 和部署契约。其余 27 个外围模块已移除。
 
 ## Windows 11 本地运行
 
@@ -49,7 +49,7 @@ docker compose -f compose.yml down
 若其中 2% 是下单，约为 667 单/秒。这个算例仅说明换算方法，不代表生产流量模型。
 
 1. 分开测浏览、下单和支付回调，记录成功业务吞吐、P99、在途数、拒绝率；不能把 `PENDING_RETRY` 当作成交。
-   当前压测客户端按 HTTP 状态码统计成功率，要和订单状态、库存与支付流水对账，不能直接作为业务成功率。
+   `checkout` 和 `hot-sku` 压测仅把返回有效订单号的 `CREATED` 计为创建成功；支付成交仍需对账。
 2. 用热点 SKU 和重复回调验证库存、订单和账务不变量，再注入下游超时，观察积压能否在恢复后清空。
 3. 用真实分片和多副本测扩容效率，检查最热分片、数据库连接总预算、Redis 热键和 Kafka 消费落后量。
    单机 Compose 不启用分片，不提供跨机容灾，也不能证明目标容量。
@@ -74,4 +74,4 @@ java -jar loadtest/target/loadtest-0.1.0-SNAPSHOT-all.jar http://127.0.0.1:8080 
 - 核心版单元测试：`mvn test`。含容器集成测试：`mvn "-DskipITs=false" "-Demall.integration.require-docker=true" verify`。
 - 核心版格式化：`mvn formatter:format`。全仓格式化或构建时显式加 `-Pall-modules`。
 - [代码导读](docs/learning/README.md) · [面试题](docs/interview/README.md) · [文档索引](docs/README.md)
-- [完整平台参考](README-full.md)：原有扩展模块、全平台 Compose 和 Kubernetes 部署说明，按需查阅。
+- [模块与验证场景](docs/modules.md) · [扩展拓扑 Helm Chart](ops/helm/emall/README.md)。`-Pall-modules` 仅构建当前 17 个模块。
