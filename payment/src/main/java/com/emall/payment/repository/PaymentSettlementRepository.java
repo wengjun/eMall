@@ -19,6 +19,12 @@ public interface PaymentSettlementRepository {
 
     List<PaymentRefundOrder> findRefundsByStatus(PaymentRefundStatus status, int limit);
 
+    List<PaymentRefundOrder> dueRefunds(PaymentRefundStatus status, java.time.Instant now, int limit);
+
+    boolean deferDueRefund(long refundId, PaymentRefundStatus status, java.time.Instant now, java.time.Instant retry);
+
+    Optional<java.time.Instant> oldestRefund(PaymentRefundStatus status);
+
     PaymentLedgerEntry saveLedgerIfAbsent(PaymentLedgerEntry entry);
 
     PaymentChannelStatement saveStatementIfAbsent(PaymentChannelStatement statement);

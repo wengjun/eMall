@@ -25,6 +25,13 @@ class PaymentIntentTransactionIT extends PaymentIntentDatabaseContract {
                 business_type VARCHAR(32), reference_id VARCHAR(128), created_at TIMESTAMP(6),
                 UNIQUE(reference_id, account_code, direction))
                 """);
+        sql.execute("""
+                CREATE TABLE payment_refund_order (refund_id BIGINT PRIMARY KEY, payment_id BIGINT,
+                request_id VARCHAR(128) UNIQUE, channel VARCHAR(32), channel_refund_no VARCHAR(128),
+                amount DECIMAL(18,2), status VARCHAR(32), reason VARCHAR(256), created_at TIMESTAMP(6),
+                updated_at TIMESTAMP(6))
+                """);
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V14__refund_retry_schedule.sql")).execute(db);
         return db;
     }
 }

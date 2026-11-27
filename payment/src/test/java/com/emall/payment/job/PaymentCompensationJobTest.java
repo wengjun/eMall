@@ -26,8 +26,6 @@ class PaymentCompensationJobTest {
                         .getArgument(4, PartitionedShardWorkCoordinator.ShardPartitionTask.class).run(lease));
         when(paymentService.findSucceededButUnconfirmed(13)).thenReturn(List.of());
         when(paymentService.findUnreconciledStatements(13)).thenReturn(List.of());
-        when(paymentService.findCreatedRefunds(13)).thenReturn(List.of());
-        when(paymentService.findProcessingRefunds(13)).thenReturn(List.of());
         PaymentCompensationJob job =
                 new PaymentCompensationJob(paymentService, workCoordinator, 8, Duration.ofSeconds(30));
 
@@ -40,5 +38,36 @@ class PaymentCompensationJobTest {
                 eq("payment_channel_statement"), eq(8), eq(Duration.ofSeconds(30)), any());
         verify(workCoordinator).execute(eq("payment.compensation.refresh-processing-refunds"),
                 eq("payment_refund_order"), eq(8), eq(Duration.ofSeconds(30)), any());
+        verify(workCoordinator).execute(eq("payment.compensation.submit-refunds"), eq("payment_refund_order"), eq(8),
+                eq(Duration.ofSeconds(30)), any());
+        verify(paymentService).dueRefunds(eq(com.emall.payment.domain.PaymentRefundStatus.CREATED), any(), eq(7));
+        verify(paymentService).dueRefunds(eq(com.emall.payment.domain.PaymentRefundStatus.PROCESSING), any(), eq(7));
+    }
+
+    @Test
+    void timeoutDoesNotStarveLaterSubmissionsOrPolling() {
+        var payments = mock(PaymentService.class);
+        var workers = mock(PartitionedShardWorkCoordinator.class);
+        when(workers.execute(any(), any(), anyInt(), any(), any()))
+                .thenAnswer(call -> call.getArgument(4, PartitionedShardWorkCoordinator.ShardPartitionTask.class)
+                        .run(mock(PartitionLease.class)));
+        var created = com.emall.payment.domain.PaymentRefundStatus.CREATED;
+        var processing = com.emall.payment.domain.PaymentRefundStatus.PROCESSING;
+        when(payments.dueRefunds(eq(created), any(), eq(2)))
+                .thenReturn(List.of(refund(1, created), refund(2, created)));
+        when(payments.dueRefunds(eq(processing), any(), eq(2))).thenReturn(List.of(refund(3, processing)));
+        when(payments.deferDueRefund(any(), any())).thenReturn(true);
+        when(payments.submitRefund(1)).thenThrow(new IllegalStateException("channel timeout"));
+        assertThat(new PaymentCompensationJob(payments, workers, 1, Duration.ofSeconds(30)).processRefunds(4))
+                .isEqualTo(3);
+        verify(payments).submitRefund(2);
+        verify(payments).refreshRefund(3);
+    }
+
+    private com.emall.payment.domain.PaymentRefundOrder refund(long id,
+            com.emall.payment.domain.PaymentRefundStatus state) {
+        var now = java.time.Instant.now();
+        return new com.emall.payment.domain.PaymentRefundOrder(id, 10, "refund-" + id, "test", null,
+                java.math.BigDecimal.ONE, state, "test", now, now);
     }
 }

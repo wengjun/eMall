@@ -3,7 +3,9 @@ package com.emall.payment.job;
 import com.emall.common.task.PartitionedShardWorkCoordinator;
 import com.emall.common.task.PartitionedShardWorkCoordinator.PartitionLease;
 import com.emall.payment.service.PaymentService;
+import com.emall.payment.domain.PaymentRefundStatus;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -16,6 +18,9 @@ public class PaymentCompensationJob {
     private final PartitionedShardWorkCoordinator workCoordinator;
     private final int maxPartitionsPerRun;
     private final Duration leaseTtl;
+    private final AtomicInteger refundRound = new AtomicInteger();
+    @Value("${emall.jobs.payment-compensation.callback-grace:2m}")
+    private Duration callbackGrace = Duration.ofMinutes(2);
 
     public PaymentCompensationJob(PaymentService paymentService, PartitionedShardWorkCoordinator workCoordinator,
             @Value("${emall.jobs.payment-compensation.max-partitions-per-run:8}") int maxPartitionsPerRun,
@@ -46,6 +51,24 @@ public class PaymentCompensationJob {
     @Scheduled(fixedDelay = 5000)
     public void retryOrderConfirmation() {
         retryOrderConfirmation(100);
+    }
+
+    @Scheduled(fixedDelayString = "${emall.jobs.payment-compensation.query-delay-ms:10000}")
+    public void queryMissingCallbacks() {
+        Instant cutoff = Instant.now().minus(callbackGrace);
+        executePartitioned("payment.compensation.query-created", "payment_order", 100, (limit, lease) -> {
+            int attempted = 0;
+            for (var payment : paymentService.findAwaitingChannel(cutoff, limit)) {
+                lease.requireValid();
+                try {
+                    paymentService.queryAwaitingChannel(payment, cutoff);
+                } catch (RuntimeException ex) {
+                    LOG.warn("Channel query pending for payment {}", payment.paymentId(), ex);
+                }
+                attempted++;
+            }
+            return attempted;
+        });
     }
 
     public int retryOrderConfirmation(int limit) {
@@ -93,28 +116,38 @@ public class PaymentCompensationJob {
     }
 
     public int processRefunds(int limit) {
-        return executePartitioned("payment.compensation.refresh-processing-refunds", "payment_refund_order", limit,
-                this::processRefundsInPartition);
+        int budget = Math.max(1, Math.min(1000, limit));
+        int polling = budget / 2 + (budget % 2 == 1 && (refundRound.getAndIncrement() & 1) == 0 ? 1 : 0);
+        int processed = polling == 0
+                ? 0
+                : executePartitioned("payment.compensation.refresh-processing-refunds", "payment_refund_order", polling,
+                        (size, lease) -> processRefundsInPartition(PaymentRefundStatus.PROCESSING, size, lease));
+        return budget == polling
+                ? processed
+                : processed + executePartitioned("payment.compensation.submit-refunds", "payment_refund_order",
+                        budget - polling,
+                        (size, lease) -> processRefundsInPartition(PaymentRefundStatus.CREATED, size, lease));
     }
 
-    private int processRefundsInPartition(int limit, PartitionLease lease) {
-        int submitted = 0;
-        for (var refund : paymentService.findCreatedRefunds(limit)) {
+    private int processRefundsInPartition(PaymentRefundStatus state, int limit, PartitionLease lease) {
+        int attempted = 0;
+        for (var refund : paymentService.dueRefunds(state, Instant.now(), limit)) {
             lease.requireValid();
-            paymentService.submitRefund(refund.refundId());
-            submitted++;
+            if (!paymentService.deferDueRefund(refund, Instant.now())) {
+                continue;
+            }
+            attempted++;
+            try {
+                if (state == PaymentRefundStatus.PROCESSING) {
+                    paymentService.refreshRefund(refund.refundId());
+                } else {
+                    paymentService.submitRefund(refund.refundId());
+                }
+            } catch (RuntimeException ex) {
+                LOG.warn("Refund {} awaiting {} recovery", refund.refundId(), state, ex);
+            }
         }
-        int remaining = Math.max(0, limit - submitted);
-        int refreshed = 0;
-        if (remaining == 0) {
-            return submitted;
-        }
-        for (var refund : paymentService.findProcessingRefunds(remaining)) {
-            lease.requireValid();
-            paymentService.refreshRefund(refund.refundId());
-            refreshed++;
-        }
-        return submitted + refreshed;
+        return attempted;
     }
 
     private int executePartitioned(String taskName, String logicalTable, int limit, PartitionWork work) {

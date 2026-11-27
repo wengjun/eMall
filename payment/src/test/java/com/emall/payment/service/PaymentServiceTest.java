@@ -261,6 +261,44 @@ class PaymentServiceTest {
     }
 
     @Test
+    void recoversMissingPaymentCallbackWithoutCreatingAnotherIntent() {
+        var channel = new ControlledPaymentChannelClient();
+        var service = newPaymentService(new InMemoryPaymentSettlementRepository(), channel);
+        var payment = service.create("missing-webhook", 1009L, 2009L, new BigDecimal("19.00"), "alipay");
+        var cutoff = Instant.now().plusSeconds(1);
+        assertThat(service.findAwaitingChannel(Instant.EPOCH, 10)).isEmpty();
+        assertThat(service.findAwaitingChannel(cutoff, 10)).containsExactly(payment);
+        service.queryAwaitingChannel(payment, cutoff);
+        service.queryAwaitingChannel(payment, cutoff);
+        assertThat(service.get(payment.paymentId()).status()).isEqualTo(PaymentStatus.SUCCEEDED);
+        assertThat(channel.paymentQueries).isOne();
+        assertThat(service.findAwaitingChannel(cutoff, 10)).isEmpty();
+    }
+
+    @Test
+    void refusesUnverifiedRefundAndIgnoresLostClaim() {
+        var settlements = org.mockito.Mockito.spy(new InMemoryPaymentSettlementRepository());
+        var channel = new ControlledPaymentChannelClient();
+        var service = newPaymentService(settlements, channel);
+        var payment = service.create("ambiguous-refund", 1009L, 2009L, new BigDecimal("19.00"), "alipay");
+        service.callback(payment.channelTradeNo(), payment.paymentId(), payment.amount());
+        service.refund(payment.paymentId());
+        var refund = service.findCreatedRefunds(1).get(0);
+        service.submitRefund(refund.refundId());
+        channel.refundQuery = new ChannelRefundResult("another-refund", ChannelOperationStatus.SUCCEEDED, "");
+        assertThatThrownBy(() -> service.refreshRefund(refund.refundId())).isInstanceOf(BusinessException.class);
+        channel.refundQuery = new ChannelRefundResult("controlled-refund-" + refund.refundId(), null, "");
+        assertThatThrownBy(() -> service.refreshRefund(refund.refundId())).isInstanceOf(BusinessException.class);
+        channel.refundQuery = null;
+        org.mockito.Mockito.doReturn(false).when(settlements).updateRefundStatus(
+                org.mockito.ArgumentMatchers.eq(refund.refundId()),
+                org.mockito.ArgumentMatchers.eq(PaymentRefundStatus.PROCESSING), org.mockito.ArgumentMatchers.any());
+        assertThat(service.refreshRefund(refund.refundId()).status()).isEqualTo(PaymentStatus.REFUNDING);
+        assertThat(settlements.findRefundById(refund.refundId()).orElseThrow().status())
+                .isEqualTo(PaymentRefundStatus.PROCESSING);
+    }
+
+    @Test
     void restoresPaymentAfterDefinitiveChannelRefundFailure() {
         InMemoryPaymentSettlementRepository settlements = new InMemoryPaymentSettlementRepository();
         ControlledPaymentChannelClient channel = new ControlledPaymentChannelClient();
@@ -430,6 +468,8 @@ class PaymentServiceTest {
         private ChannelOperationStatus refundRequestStatus = ChannelOperationStatus.PROCESSING;
         private int refundFailuresRemaining;
         private int refundRequests;
+        private int paymentQueries;
+        private ChannelRefundResult refundQuery;
         private int lostCreateResponses;
 
         @Override
@@ -451,6 +491,7 @@ class PaymentServiceTest {
 
         @Override
         public ChannelPaymentResult queryPayment(String channel, String channelTradeNo) {
+            paymentQueries++;
             ChannelPaymentResult result = payments.get(channel + ':' + channelTradeNo);
             return result == null
                     ? new ChannelPaymentResult(channelTradeNo, ChannelOperationStatus.FAILED, BigDecimal.ZERO, "CNY",
@@ -472,6 +513,9 @@ class PaymentServiceTest {
 
         @Override
         public ChannelRefundResult queryRefund(String channel, String channelRefundNo) {
+            if (refundQuery != null) {
+                return refundQuery;
+            }
             return new ChannelRefundResult(channelRefundNo, ChannelOperationStatus.SUCCEEDED, "confirmed");
         }
     }

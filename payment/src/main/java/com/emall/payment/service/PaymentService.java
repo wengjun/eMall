@@ -253,7 +253,8 @@ public class PaymentService {
         if (!channelTradeNo.equals(payment.channelTradeNo())) {
             throw new BusinessException(ErrorCode.CONFLICT, "payment channel trade no mismatch");
         }
-        if (payment.status() == PaymentStatus.SUCCEEDED) {
+        if (payment.status() == PaymentStatus.SUCCEEDED || payment.status() == PaymentStatus.REFUNDING
+                || payment.status() == PaymentStatus.REFUNDED) {
             return payment;
         }
         PaymentOrder succeeded = payment.succeed(channelTradeNo);
@@ -314,16 +315,12 @@ public class PaymentService {
         if (refundOrder.status() == PaymentRefundStatus.SUCCEEDED) {
             return completeRefund(refunding, refundOrder);
         }
-        if (refundOrder.status() == PaymentRefundStatus.PROCESSING) {
-            return refreshRefund(refundOrder.refundId());
-        }
         if (refundOrder.status() == PaymentRefundStatus.FAILED) {
             return restorePaymentAfterRefundFailure(refunding);
         }
         return refunding;
     }
 
-    @Transactional
     public PaymentOrder submitRefund(long refundId) {
         return shardRoutingOperations.execute("payment_order", refundRouteKey(refundId),
                 () -> submitRefundInShard(refundId));
@@ -344,21 +341,7 @@ public class PaymentService {
             throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE,
                     "payment channel returned an invalid refund response");
         }
-        PaymentRefundOrder processing = refundOrder.processing(channelResult.channelRefundNo());
-        if (!settlementRepository.updateRefundStatus(refundOrder.refundId(), PaymentRefundStatus.CREATED, processing)) {
-            return get(payment.paymentId());
-        }
-        if (channelResult.status() == ChannelOperationStatus.SUCCEEDED) {
-            PaymentRefundOrder succeeded = processing.succeeded(channelResult.channelRefundNo());
-            settlementRepository.updateRefundStatus(processing.refundId(), PaymentRefundStatus.PROCESSING, succeeded);
-            return completeRefund(payment, succeeded);
-        }
-        if (channelResult.status() == ChannelOperationStatus.FAILED) {
-            PaymentRefundOrder failed = processing.failed(channelResult.message());
-            settlementRepository.updateRefundStatus(processing.refundId(), PaymentRefundStatus.PROCESSING, failed);
-            return restorePaymentAfterRefundFailure(payment);
-        }
-        return payment;
+        return applyRefundResult(refundOrder, channelResult);
     }
 
     @Transactional
@@ -419,12 +402,27 @@ public class PaymentService {
                 Math.max(1, Math.min(limit, 1000)));
     }
 
+    public List<PaymentRefundOrder> dueRefunds(PaymentRefundStatus state, Instant now, int limit) {
+        String partition = com.emall.common.sharding.ShardContext.current()
+                .map(shard -> shard.databaseName() + ":" + shard.resolveTableName("payment_refund_order"))
+                .orElse("local");
+        long age = settlementRepository.oldestRefund(state)
+                .map(created -> Math.max(0L, java.time.Duration.between(created, now).getSeconds())).orElse(0L);
+        businessMetrics.recordGauge("emall_payment_refund_oldest_seconds", age, "status", state.name(), "partition",
+                partition);
+        return settlementRepository.dueRefunds(state, now, limit);
+    }
+
+    public boolean deferDueRefund(PaymentRefundOrder refund, Instant now) {
+        return settlementRepository.deferDueRefund(refund.refundId(), refund.status(), now,
+                now.plusSeconds(30 + Math.floorMod(refund.refundId(), 15)));
+    }
+
     public List<PaymentRefundOrder> findCreatedRefunds(int limit) {
         return settlementRepository.findRefundsByStatus(PaymentRefundStatus.CREATED,
                 Math.max(1, Math.min(limit, 1000)));
     }
 
-    @Transactional
     public PaymentOrder refreshRefund(long refundId) {
         return shardRoutingOperations.execute("payment_order", refundRouteKey(refundId),
                 () -> refreshRefundInShard(refundId));
@@ -435,24 +433,73 @@ public class PaymentService {
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "refund order not found"));
         PaymentOrder payment = get(refund.paymentId());
         if (refund.status() == PaymentRefundStatus.SUCCEEDED) {
-            return completeRefund(payment, refund);
+            return locally(() -> completeRefund(currentPayment(payment.paymentId()), refund));
         }
         if (refund.status() != PaymentRefundStatus.PROCESSING || refund.channelRefundNo() == null) {
             return payment;
         }
         ChannelRefundResult channelResult =
                 paymentChannelClient.queryRefund(refund.channel(), refund.channelRefundNo());
-        if (channelResult.status() == ChannelOperationStatus.PROCESSING) {
-            return payment;
+        if (channelResult == null || channelResult.status() == null
+                || !refund.channelRefundNo().equals(channelResult.channelRefundNo())) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "unverified channel refund result");
         }
-        if (channelResult.status() == ChannelOperationStatus.FAILED) {
-            PaymentRefundOrder failed = refund.failed(channelResult.message());
-            settlementRepository.updateRefundStatus(refund.refundId(), PaymentRefundStatus.PROCESSING, failed);
-            return restorePaymentAfterRefundFailure(payment);
-        }
-        PaymentRefundOrder succeeded = refund.succeeded(channelResult.channelRefundNo());
-        settlementRepository.updateRefundStatus(refund.refundId(), PaymentRefundStatus.PROCESSING, succeeded);
-        return completeRefund(payment, succeeded);
+        return channelResult.status() == ChannelOperationStatus.PROCESSING
+                ? payment
+                : applyRefundResult(refund, channelResult);
+    }
+
+    private PaymentOrder applyRefundResult(PaymentRefundOrder refund, ChannelRefundResult result) {
+        PaymentRefundOrder next = switch (result.status()) {
+            case SUCCEEDED -> refund.succeeded(result.channelRefundNo());
+            case PROCESSING -> refund.processing(result.channelRefundNo());
+            case FAILED -> refund.processing(result.channelRefundNo()).failed(result.message());
+        };
+        return locally(() -> {
+            boolean won = settlementRepository.updateRefundStatus(refund.refundId(), refund.status(), next);
+            PaymentOrder payment = currentPayment(refund.paymentId());
+            if (!won) {
+                return payment;
+            }
+            return switch (next.status()) {
+                case SUCCEEDED -> completeRefund(payment, next);
+                case FAILED -> restorePaymentAfterRefundFailure(payment);
+                default -> payment;
+            };
+        });
+    }
+
+    public List<PaymentOrder> findAwaitingChannel(Instant cutoff, int limit) {
+        return paymentRepository.findUnconfirmedByStatus(PaymentStatus.CREATED, Math.max(1, Math.min(limit, 1000)))
+                .stream().filter(payment -> !payment.updatedAt().isAfter(cutoff)).toList();
+    }
+
+    public void queryAwaitingChannel(PaymentOrder candidate, Instant cutoff) {
+        shardRoutingOperations.execute("payment_order", candidate.orderId(), () -> {
+            ownershipGuard.checkWrite("payment", candidate.orderId());
+            PaymentOrder payment = currentPayment(candidate.paymentId());
+            if (payment.status() != PaymentStatus.CREATED || payment.updatedAt().isAfter(cutoff)) {
+                return null;
+            }
+            paymentRepository.recordRecoveryAttempt(payment.paymentId(), PaymentStatus.CREATED);
+            ChannelPaymentResult result =
+                    paymentChannelClient.queryPayment(payment.channel(), payment.channelTradeNo());
+            if (result == null || result.status() == null || !payment.channelTradeNo().equals(result.channelTradeNo())
+                    || result.amount() == null || payment.amount().compareTo(result.amount()) != 0
+                    || !"CNY".equals(result.currency())) {
+                throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "unverified channel payment result");
+            }
+            if (result.status() == ChannelOperationStatus.SUCCEEDED) {
+                locally(() -> callbackInShard(payment.channel(), payment.channelTradeNo(), payment.paymentId(),
+                        payment.amount()));
+            } else if (result.status() == ChannelOperationStatus.FAILED) {
+                PaymentOrder closed = new PaymentOrder(payment.paymentId(), payment.requestId(), payment.orderId(),
+                        payment.userId(), payment.amount(), payment.channel(), payment.channelTradeNo(),
+                        PaymentStatus.CLOSED, false, payment.createdAt(), Instant.now());
+                paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.CREATED, closed);
+            }
+            return null;
+        });
     }
 
     public PaymentOrder retryOrderConfirmation(long paymentId) {

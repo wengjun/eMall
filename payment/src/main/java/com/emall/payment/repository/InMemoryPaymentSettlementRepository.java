@@ -18,6 +18,7 @@ import org.springframework.stereotype.Repository;
 public class InMemoryPaymentSettlementRepository implements PaymentSettlementRepository {
     private final ConcurrentMap<String, PaymentRefundOrder> refundsByRequest = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, PaymentRefundOrder> refundsById = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, java.time.Instant> refundRetry = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PaymentLedgerEntry> ledgerByReference = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, String> ledgerReferencesById = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PaymentChannelStatement> statementsByKey = new ConcurrentHashMap<>();
@@ -34,7 +35,7 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     }
 
     @Override
-    public boolean updateRefundStatus(long refundId, PaymentRefundStatus expectedStatus,
+    public synchronized boolean updateRefundStatus(long refundId, PaymentRefundStatus expectedStatus,
             PaymentRefundOrder refundOrder) {
         AtomicFlag updated = new AtomicFlag();
         refundsById.computeIfPresent(refundId, (id, existing) -> {
@@ -42,6 +43,7 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
                 return existing;
             }
             updated.mark();
+            refundRetry.remove(refundId);
             refundsByRequest.put(refundOrder.requestId(), refundOrder);
             return refundOrder;
         });
@@ -62,6 +64,35 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     public List<PaymentRefundOrder> findRefundsByStatus(PaymentRefundStatus status, int limit) {
         return refundsById.values().stream().filter(refund -> refund.status() == status)
                 .sorted(Comparator.comparing(PaymentRefundOrder::updatedAt)).limit(limit).toList();
+    }
+
+    @Override
+    public synchronized List<PaymentRefundOrder> dueRefunds(PaymentRefundStatus status, java.time.Instant now,
+            int limit) {
+        return refundsById.values().stream().filter(row -> row.status() == status && !retryAt(row).isAfter(now))
+                .sorted(Comparator.comparing(this::retryAt).thenComparingLong(PaymentRefundOrder::refundId))
+                .limit(limit).toList();
+    }
+
+    private java.time.Instant retryAt(PaymentRefundOrder row) {
+        return refundRetry.getOrDefault(row.refundId(), row.updatedAt());
+    }
+
+    @Override
+    public synchronized boolean deferDueRefund(long id, PaymentRefundStatus status, java.time.Instant now,
+            java.time.Instant retry) {
+        var row = refundsById.get(id);
+        if (row == null || row.status() != status || retryAt(row).isAfter(now)) {
+            return false;
+        }
+        refundRetry.put(id, retry);
+        return true;
+    }
+
+    @Override
+    public Optional<java.time.Instant> oldestRefund(PaymentRefundStatus status) {
+        return refundsById.values().stream().filter(row -> row.status() == status).map(PaymentRefundOrder::createdAt)
+                .min(Comparator.naturalOrder());
     }
 
     @Override

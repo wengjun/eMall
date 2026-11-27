@@ -20,6 +20,8 @@ import com.emall.payment.channel.PaymentChannelClient;
 import com.emall.payment.domain.PaymentStatus;
 import com.emall.payment.domain.PaymentLedgerEntry;
 import com.emall.payment.domain.LedgerDirection;
+import com.emall.payment.domain.PaymentRefundOrder;
+import com.emall.payment.domain.PaymentRefundStatus;
 import com.emall.payment.repository.MybatisPlusPaymentSettlementRepository;
 import com.emall.payment.repository.PaymentLedgerEntryMapper;
 import com.emall.payment.repository.PaymentRefundOrderMapper;
@@ -62,6 +64,26 @@ abstract class PaymentIntentDatabaseContract {
         assertThat(new JdbcTemplate(db).queryForObject(
                 "SELECT COUNT(*) FROM payment_ledger_entry WHERE reference_id = 'rolled-back'", Integer.class))
                 .isZero();
+    }
+
+    @Test
+    void refundClaimSurvivesRestartAndLeavesOtherDueWorkVisible() throws Exception {
+        var db = database();
+        var repo = settlement(db);
+        var now = java.time.Instant.now();
+        for (long id : new long[]{51, 52}) {
+            repo.saveRefundIfAbsent(new PaymentRefundOrder(id, 17, "claim-" + id, "test", null, BigDecimal.ONE,
+                    PaymentRefundStatus.CREATED, "test", now, now));
+        }
+        var cutoff = now.plusSeconds(2);
+        var retry = cutoff.plusSeconds(60);
+        assertThat(repo.deferDueRefund(51, PaymentRefundStatus.CREATED, cutoff, retry)).isTrue();
+        var restarted = settlement(db);
+        assertThat(restarted.deferDueRefund(51, PaymentRefundStatus.CREATED, cutoff, retry)).isFalse();
+        assertThat(restarted.dueRefunds(PaymentRefundStatus.CREATED, cutoff, 1))
+                .extracting(PaymentRefundOrder::refundId).containsExactly(52L);
+        assertThat(restarted.dueRefunds(PaymentRefundStatus.CREATED, retry.plusSeconds(1), 2))
+                .extracting(PaymentRefundOrder::refundId).containsExactly(52L, 51L);
     }
 
     private PaymentLedgerEntry leg(long id, String reference, String amount) {
@@ -119,6 +141,16 @@ abstract class PaymentIntentDatabaseContract {
         when(channel.findByMerchantPaymentId("alipay", candidate.paymentId())).thenReturn(Optional
                 .of(new ChannelPaymentResult("trade-1", ChannelOperationStatus.PROCESSING, amount, "CNY", "accepted")));
         assertThat(restarted.recoverIntent(candidate).status()).isEqualTo(PaymentStatus.CREATED);
+        var cutoff = java.time.Instant.now().plusSeconds(2);
+        when(channel.queryPayment("alipay", "trade-1")).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new ChannelPaymentResult("trade-1", ChannelOperationStatus.SUCCEEDED, amount, "CNY", "settled");
+        });
+        var missingCallback = restarted.findAwaitingChannel(cutoff, 1).get(0);
+        restarted.queryAwaitingChannel(missingCallback, cutoff);
+        restarted.queryAwaitingChannel(missingCallback, cutoff);
+        assertThat(sql.queryForObject("SELECT status FROM payment_order", String.class)).isEqualTo("SUCCEEDED");
+        verify(channel).queryPayment("alipay", "trade-1");
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_order", Long.class)).isOne();
         verify(channel, times(1)).createPayment(anyString(), anyLong(), anyLong(), any(), anyString(), anyString());
     }

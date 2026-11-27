@@ -53,8 +53,8 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
         return refundOrderMapper.update(null,
                 new UpdateWrapper<PaymentRefundOrderEntity>().set("channel_refund_no", entity.getChannelRefundNo())
                         .set("status", entity.getStatus()).set("reason", entity.getReason())
-                        .set("updated_at", entity.getUpdatedAt()).eq("refund_id", refundId)
-                        .eq("status", expectedStatus.name())) == 1;
+                        .set("next_attempt_at", entity.getUpdatedAt()).set("updated_at", entity.getUpdatedAt())
+                        .eq("refund_id", refundId).eq("status", expectedStatus.name())) == 1;
     }
 
     @Override
@@ -77,6 +77,28 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
                 .selectList(new QueryWrapper<PaymentRefundOrderEntity>().eq("status", status.name())
                         .orderByAsc("updated_at").last("LIMIT " + boundedLimit))
                 .stream().map(this::toRefundDomain).toList();
+    }
+
+    @Override
+    public List<PaymentRefundOrder> dueRefunds(PaymentRefundStatus status, Instant now, int limit) {
+        return refundOrderMapper.selectList(new QueryWrapper<PaymentRefundOrderEntity>().eq("status", status.name())
+                .le("next_attempt_at", databaseTime(now)).orderByAsc("next_attempt_at", "refund_id")
+                .last("LIMIT " + BoundedQuery.limit(limit))).stream().map(this::toRefundDomain).toList();
+    }
+
+    @Override
+    public boolean deferDueRefund(long refundId, PaymentRefundStatus status, Instant now, Instant retry) {
+        return refundOrderMapper.update(null,
+                new UpdateWrapper<PaymentRefundOrderEntity>().eq("refund_id", refundId).eq("status", status.name())
+                        .le("next_attempt_at", databaseTime(now)).set("next_attempt_at", databaseTime(retry))) == 1;
+    }
+
+    @Override
+    public Optional<Instant> oldestRefund(PaymentRefundStatus status) {
+        return Optional
+                .ofNullable(refundOrderMapper.selectOne(new QueryWrapper<PaymentRefundOrderEntity>()
+                        .select("created_at").eq("status", status.name()).orderByAsc("created_at").last("LIMIT 1")))
+                .map(row -> domainTime(row.getCreatedAt()));
     }
 
     @Override
@@ -165,6 +187,7 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
         entity.setAmount(refundOrder.amount());
         entity.setStatus(refundOrder.status().name());
         entity.setReason(refundOrder.reason());
+        entity.setNextAttemptAt(databaseTime(refundOrder.updatedAt()));
         entity.setCreatedAt(databaseTime(refundOrder.createdAt()));
         entity.setUpdatedAt(databaseTime(refundOrder.updatedAt()));
         return entity;

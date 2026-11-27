@@ -38,6 +38,9 @@ public class PaymentRefundOrderEntity {
     @TableField("reason")
     private String reason;
 
+    @TableField("next_attempt_at")
+    private LocalDateTime nextAttemptAt;
+
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 
