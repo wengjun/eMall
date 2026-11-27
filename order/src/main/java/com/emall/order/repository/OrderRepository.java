@@ -21,4 +21,8 @@ public interface OrderRepository {
     boolean updateStatus(Order expected, Order order);
 
     List<Order> findByStatus(OrderStatus status, int limit);
+
+    List<CompensationCandidate> dueCompensations(java.time.Instant now, int limit);
+
+    boolean claimCompensation(CompensationCandidate candidate, java.time.Instant now);
 }

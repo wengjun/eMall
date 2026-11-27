@@ -99,6 +99,9 @@ public class MybatisPlusOrderRepository implements OrderRepository {
         } else {
             update.eq("failure_reason", expected.failureReason());
         }
+        if (expected.status() != order.status()) {
+            update.set("retry_attempts", 0).set("next_retry_at", LocalDateTime.now(ZoneOffset.UTC));
+        }
         return orderMapper.update(null, update) == 1;
     }
 
@@ -107,6 +110,26 @@ public class MybatisPlusOrderRepository implements OrderRepository {
         return orderMapper.selectList(new QueryWrapper<OrderEntity>().eq("status", status.name())
                 .orderByAsc("updated_at").last("LIMIT " + BoundedQuery.limit(limit))).stream().map(this::toDomain)
                 .toList();
+    }
+
+    @Override
+    public List<CompensationCandidate> dueCompensations(java.time.Instant now, int limit) {
+        return orderMapper
+                .selectList(new QueryWrapper<OrderEntity>().select("order_id", "retry_attempts")
+                        .eq("status", OrderStatus.PENDING_RETRY.name())
+                        .le("next_retry_at", LocalDateTime.ofInstant(now, ZoneOffset.UTC))
+                        .orderByAsc("next_retry_at", "order_id").last("LIMIT " + BoundedQuery.limit(limit)))
+                .stream().map(row -> new CompensationCandidate(row.getOrderId(), row.getRetryAttempts())).toList();
+    }
+
+    @Override
+    public boolean claimCompensation(CompensationCandidate candidate, java.time.Instant now) {
+        return orderMapper.update(null,
+                new UpdateWrapper<OrderEntity>().eq("order_id", candidate.orderId())
+                        .eq("status", OrderStatus.PENDING_RETRY.name()).eq("retry_attempts", candidate.attempts())
+                        .le("next_retry_at", LocalDateTime.ofInstant(now, ZoneOffset.UTC))
+                        .set("retry_attempts", candidate.attempts() + 1).set("next_retry_at",
+                                LocalDateTime.ofInstant(now.plus(candidate.delay()), ZoneOffset.UTC))) == 1;
     }
 
     private OrderEntity toEntity(Order order) {

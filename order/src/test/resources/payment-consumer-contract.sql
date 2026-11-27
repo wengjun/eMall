@@ -18,6 +18,8 @@ CREATE TABLE order_record (
     inventory_reservation_id VARCHAR(128),
     status VARCHAR(32) NOT NULL,
     failure_reason VARCHAR(512),
+    retry_attempts INT NOT NULL DEFAULT 0,
+    next_retry_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     created_at TIMESTAMP(6) NOT NULL,
     updated_at TIMESTAMP(6) NOT NULL
 );

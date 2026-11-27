@@ -15,6 +15,10 @@ import org.springframework.stereotype.Repository;
 @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
 public class InMemoryOrderRepository implements OrderRepository {
     private final ConcurrentMap<Long, Order> byId = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, RetrySlot> retries = new ConcurrentHashMap<>();
+
+    private record RetrySlot(int attempts, java.time.Instant due) {
+    }
     private final ConcurrentMap<String, Long> idByRequest = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, Long> userIdByOrderId = new ConcurrentHashMap<>();
 
@@ -55,7 +59,7 @@ public class InMemoryOrderRepository implements OrderRepository {
     }
 
     @Override
-    public boolean updateStatus(Order expected, Order order) {
+    public synchronized boolean updateStatus(Order expected, Order order) {
         AtomicFlag updated = new AtomicFlag();
         byId.computeIfPresent(expected.orderId(), (id, existing) -> {
             if (existing.status() != expected.status()
@@ -63,6 +67,9 @@ public class InMemoryOrderRepository implements OrderRepository {
                 return existing;
             }
             updated.mark();
+            if (existing.status() != order.status()) {
+                retries.remove(order.orderId());
+            }
             return order;
         });
         return updated.value();
@@ -72,6 +79,29 @@ public class InMemoryOrderRepository implements OrderRepository {
     public List<Order> findByStatus(OrderStatus status, int limit) {
         return byId.values().stream().filter(order -> order.status() == status)
                 .sorted(Comparator.comparing(Order::updatedAt)).limit(limit).toList();
+    }
+
+    private RetrySlot slot(Order order) {
+        return retries.getOrDefault(order.orderId(), new RetrySlot(0, order.updatedAt()));
+    }
+
+    @Override
+    public synchronized List<CompensationCandidate> dueCompensations(java.time.Instant now, int limit) {
+        return byId.values().stream().filter(order -> order.status() == OrderStatus.PENDING_RETRY)
+                .filter(order -> !slot(order).due().isAfter(now))
+                .sorted(Comparator.comparing(order -> slot(order).due())).limit(limit)
+                .map(order -> new CompensationCandidate(order.orderId(), slot(order).attempts())).toList();
+    }
+
+    @Override
+    public synchronized boolean claimCompensation(CompensationCandidate candidate, java.time.Instant now) {
+        Order order = byId.get(candidate.orderId());
+        if (order == null || order.status() != OrderStatus.PENDING_RETRY
+                || slot(order).attempts() != candidate.attempts() || slot(order).due().isAfter(now)) {
+            return false;
+        }
+        retries.put(order.orderId(), new RetrySlot(candidate.attempts() + 1, now.plus(candidate.delay())));
+        return true;
     }
 
     private static final class AtomicFlag {

@@ -31,6 +31,7 @@ import com.emall.order.integration.InventoryClient.ReserveInventoryRequest;
 import com.emall.order.integration.MarketingClient;
 import com.emall.order.integration.PricingClient;
 import com.emall.order.repository.OrderRepository;
+import com.emall.order.repository.CompensationCandidate;
 import com.emall.order.saga.OrderSagaCoordinator;
 import com.emall.order.transaction.OrderLocalTransaction;
 import com.emall.order.workflow.OrderCreateWorkflow;
@@ -175,6 +176,14 @@ public class OrderService {
     public Order get(long orderId) {
         return shardRoutingOperations.executeRead("order_record", orderRouteKey(orderId), () -> orderRepository
                 .findById(orderId).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found")));
+    }
+
+    public List<CompensationCandidate> dueCompensations(int limit, Instant now) {
+        return orderRepository.dueCompensations(now, Math.max(1, Math.min(limit, 1000)));
+    }
+
+    public boolean claimCompensation(CompensationCandidate candidate, Instant now) {
+        return orderRepository.claimCompensation(candidate, now);
     }
 
     public List<Order> findByStatus(OrderStatus status, int limit) {

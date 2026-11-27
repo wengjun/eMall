@@ -68,6 +68,9 @@ public class OrderEntity {
     @TableField("failure_reason")
     private String failureReason;
 
+    private Integer retryAttempts;
+    private LocalDateTime nextRetryAt;
+
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 

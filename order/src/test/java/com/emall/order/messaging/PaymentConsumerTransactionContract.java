@@ -87,6 +87,7 @@ abstract class PaymentConsumerTransactionContract {
     private final MarketingClient marketing = mock(MarketingClient.class);
     private final ShardRoutingOperations routing = ShardRoutingOperations.noop();
     private final AtomicBoolean unavailable = new AtomicBoolean();
+    private final Clock recoveryClock = Clock.fixed(Instant.now().plusSeconds(60), java.time.ZoneOffset.UTC);
     private JdbcTemplate jdbc;
     private DataSourceTransactionManager transactionManager;
     private MybatisPlusOrderRepository orders;
@@ -202,6 +203,8 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(count("outbox_event")).isZero();
 
         unavailable.set(false);
+        assertThat(runRecovery(newService())).isZero();
+        makeRetryDue();
         runRecovery(newService());
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
     }
@@ -276,11 +279,13 @@ abstract class PaymentConsumerTransactionContract {
             return result;
         }).when(outbox).save(any(OutboxEvent.class));
 
-        assertThatThrownBy(() -> runRecovery(service)).hasMessageContaining("outbox write failed");
+        assertThat(runRecovery(service)).isEqualTo(1);
+        assertThat(runRecovery(service)).isZero();
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThat(count("outbox_event")).isZero();
         assertThat(count("outbox_aggregate_sequence")).isZero();
 
+        makeRetryDue();
         runRecovery(newService());
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("outbox_event")).isEqualTo(1);
@@ -334,10 +339,15 @@ abstract class PaymentConsumerTransactionContract {
                 routing, routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
     }
 
+    private void makeRetryDue() {
+        jdbc.update("UPDATE order_record SET next_retry_at = '2020-01-01' WHERE order_id = ?", ORDER_ID);
+    }
+
     private int runRecovery(OrderService target) {
         try (var coordinator = new PartitionedShardWorkCoordinator(routing,
                 new InMemoryDistributedTaskLock(Clock.systemUTC(), "payment-contract"))) {
-            return new OrderCompensationJob(target, coordinator, 1, Duration.ofSeconds(30)).retryPendingOrders(10);
+            return new OrderCompensationJob(target, coordinator, 1, Duration.ofSeconds(30), recoveryClock)
+                    .retryPendingOrders(10);
         }
     }
 
