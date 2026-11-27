@@ -11,6 +11,7 @@ final class ShardConnectionBudget {
             Map<String, ShardDataSourceProperties.DataSourceSpec> datasources) {
         validateGlobalProperties(properties);
         Map<String, PoolAllocation> allocations = new LinkedHashMap<>();
+        Map<String, Long> instanceMaximums = new LinkedHashMap<>();
         long podMaximum = 0;
         for (var entry : datasources.entrySet()) {
             var spec = entry.getValue();
@@ -21,9 +22,15 @@ final class ShardConnectionBudget {
             if (maximum <= 0 || minimum < 0 || minimum > maximum) {
                 throw new IllegalStateException("invalid shard pool size for " + entry.getKey());
             }
-            if ((long) maximum * properties.getPlannedMaxReplicas() > effectiveBudget(
-                    properties.getDatabaseInstanceConnectionBudget(), properties.getConnectionHeadroomPercent())) {
-                throw new IllegalStateException("database instance connection budget exceeded by " + entry.getKey());
+            String group = spec.getInstanceGroup();
+            if (group == null || group.isBlank()) {
+                throw new IllegalStateException("empty database instance group for " + entry.getKey());
+            }
+            long instanceMaximum =
+                    instanceMaximums.merge(group, (long) maximum * properties.getPlannedMaxReplicas(), Math::addExact);
+            if (instanceMaximum > effectiveBudget(properties.getDatabaseInstanceConnectionBudget(),
+                    properties.getConnectionHeadroomPercent())) {
+                throw new IllegalStateException("database instance connection budget exceeded for " + group);
             }
             allocations.put(entry.getKey(), new PoolAllocation(maximum, minimum));
             podMaximum += maximum;

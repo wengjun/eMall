@@ -57,8 +57,22 @@ class ShardConnectionBudgetTest {
     private Map<String, ShardDataSourceProperties.DataSourceSpec> shardSpecs(int count) {
         Map<String, ShardDataSourceProperties.DataSourceSpec> specs = new LinkedHashMap<>();
         for (int index = 0; index < count; index++) {
-            specs.put("db-" + index, new ShardDataSourceProperties.DataSourceSpec());
+            ShardDataSourceProperties.DataSourceSpec spec = new ShardDataSourceProperties.DataSourceSpec();
+            spec.setInstanceGroup("instance-" + index);
+            specs.put("db-" + index, spec);
         }
         return specs;
+    }
+
+    @Test
+    void schemasWithoutExplicitPhysicalSeparationShareOneInstanceBudget() {
+        var properties = new ShardDataSourceProperties();
+        var specs = Map.of("orders", new ShardDataSourceProperties.DataSourceSpec(), "orders_archive",
+                new ShardDataSourceProperties.DataSourceSpec());
+        properties.setDatabaseInstanceConnectionBudget(99);
+        assertThatThrownBy(() -> ShardConnectionBudget.plan(properties, specs))
+                .hasMessageContaining("database instance connection budget exceeded for shared");
+        properties.setDatabaseInstanceConnectionBudget(100);
+        assertThat(ShardConnectionBudget.plan(properties, specs)).hasSize(2);
     }
 }

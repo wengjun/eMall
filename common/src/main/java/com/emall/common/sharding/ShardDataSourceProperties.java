@@ -30,6 +30,8 @@ public class ShardDataSourceProperties {
     @Getter
     @Setter
     public static class DataSourceSpec {
+        // Unspecified pools share one budget, even when their JDBC schema names differ.
+        private String instanceGroup = "shared";
         private String jdbcUrl;
         private String username;
         private String password;

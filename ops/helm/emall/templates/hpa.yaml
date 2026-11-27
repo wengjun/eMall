@@ -1,7 +1,5 @@
 {{- range .Values.services }}
-{{- $tierName := default $.Values.serviceDefaults.tier .tier }}
-{{- $tier := index $.Values.capacityTiers $tierName }}
-{{- $autoscaling := mustMergeOverwrite (deepCopy $.Values.serviceDefaults.autoscaling) (default dict $tier.autoscaling) (default dict .autoscaling) }}
+{{- $autoscaling := (include "emall.replicaPlan" (dict "root" $ "service" .) | fromJson).autoscaling }}
 {{- if $autoscaling.enabled }}
 ---
 apiVersion: autoscaling/v2

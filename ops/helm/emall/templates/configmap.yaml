@@ -1,3 +1,13 @@
+{{- $total := 0 }}
+{{- range .Values.services }}
+{{- $plan := include "emall.replicaPlan" (dict "root" $ "service" .) | fromJson }}
+{{- $total = add $total $plan.connections }}
+{{- end }}
+{{- $cfg := .Values.database.shardConnections }}
+{{- $usable := div (mul $cfg.sharedBudget (sub 100 $cfg.headroomPercent)) 100 }}
+{{- if gt $total $usable }}
+{{- fail (printf "combined shard pools exceed shared database connection budget: %d > %d" $total $usable) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

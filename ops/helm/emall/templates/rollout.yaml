@@ -2,6 +2,7 @@
 {{- range .Values.services }}
 {{- $tierName := default $.Values.serviceDefaults.tier .tier }}
 {{- $tier := index $.Values.capacityTiers $tierName }}
+{{- $plan := include "emall.replicaPlan" (dict "root" $ "service" .) | fromJson }}
 {{- $resources := mustMergeOverwrite (deepCopy $.Values.serviceDefaults.resources) (default dict $tier.resources) (default dict .resources) }}
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -12,7 +13,7 @@ metadata:
     {{- include "emall.labels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ .name }}
 spec:
-  replicas: {{ default (default $.Values.serviceDefaults.replicas $tier.replicas) .replicas }}
+  replicas: {{ $plan.desired }}
   revisionHistoryLimit: {{ $.Values.serviceDefaults.revisionHistoryLimit }}
   minReadySeconds: {{ $.Values.serviceDefaults.minReadySeconds }}
   progressDeadlineSeconds: {{ $.Values.serviceDefaults.progressDeadlineSeconds }}
@@ -23,7 +24,7 @@ spec:
       app.kubernetes.io/component: {{ .name }}
   strategy:
     canary:
-      maxSurge: {{ $.Values.progressiveDelivery.maxSurge | quote }}
+      maxSurge: {{ $.Values.progressiveDelivery.maxSurge | toJson }}
       maxUnavailable: {{ $.Values.progressiveDelivery.maxUnavailable }}
       steps:
         - setWeight: 5
@@ -153,6 +154,27 @@ spec:
             - name: JAVA_TOOL_OPTIONS
               value: -Djava.io.tmpdir=/tmp
             {{- if .sharding }}
+            {{- $cfg := $.Values.database.shardConnections }}
+            {{- $allocation := default $cfg.serviceBudget .shardConnectionBudget }}
+            {{- range $key, $_ := .env }}
+            {{- if or (hasPrefix "EMALL_SHARDING_DATASOURCE_" $key) (hasPrefix "EMALL_SHARDING_DATABASE" $key) (eq $key "EMALL_DB_SHARD_COUNT") }}
+            {{- fail (printf "%s: configure shard counts and pool budgets through chart values, not service.env" $key) }}
+            {{- end }}
+            {{- end }}
+            - name: EMALL_SHARDING_DATASOURCE_PLANNEDMAXREPLICAS
+              value: {{ $plan.peak | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_JDBCURLTEMPLATE
+              value: {{ printf "jdbc:mysql://%s:%v/{database}?%s" $.Values.database.host $.Values.database.port $.Values.database.jdbcParameters | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_DEFAULTMAXIMUMPOOLSIZE
+              value: {{ $cfg.poolSize | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_PODCONNECTIONBUDGET
+              value: {{ $cfg.podBudget | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_DATABASEINSTANCECONNECTIONBUDGET
+              value: {{ $allocation | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_GLOBALCONNECTIONBUDGET
+              value: {{ $allocation | quote }}
+            - name: EMALL_SHARDING_DATASOURCE_CONNECTIONHEADROOMPERCENT
+              value: {{ $cfg.headroomPercent | quote }}
             - name: EMALL_SHARDING_ENABLED
               value: "true"
             - name: EMALL_SHARDING_DATASOURCE_ENABLED

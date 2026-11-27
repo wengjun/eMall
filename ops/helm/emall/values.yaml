@@ -35,15 +35,6 @@ global:
     EMALL_TRUST_RISK_FAIL_CLOSED: "true"
     EMALL_TRUSTED_PROXY_CIDRS: 10.0.0.0/16
     EMALL_ID_LEASE_ENABLED: "true"
-    EMALL_SHARDING_DATASOURCE_JDBC_URL_TEMPLATE: jdbc:mysql://mysql:3306/{database}?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
-    EMALL_SHARDING_DATASOURCE_DEFAULT_MAXIMUM_POOL_SIZE: "4"
-    EMALL_SHARDING_DATASOURCE_DEFAULT_MINIMUM_IDLE: "0"
-    EMALL_SHARDING_DATASOURCE_POD_CONNECTION_BUDGET: "64"
-    EMALL_SHARDING_DATASOURCE_PLANNED_MAX_REPLICAS: "10"
-    EMALL_SHARDING_DATASOURCE_DATABASE_INSTANCE_CONNECTION_BUDGET: "50"
-    EMALL_SHARDING_DATASOURCE_GLOBAL_CONNECTION_BUDGET: "800"
-    EMALL_SHARDING_DATASOURCE_CONNECTION_HEADROOM_PERCENT: "20"
-    EMALL_SHARDING_DATASOURCE_LAZY_INITIALIZATION: "true"
     EMALL_SHARDING_ROUTE_DIRECTORY_ENDPOINT: http://routing:8117
     EMALL_SHARDING_ROUTE_DIRECTORY_CACHE_TTL: 6h
     EMALL_DB_SHARD_COUNT: "8"
@@ -90,6 +81,13 @@ database:
   host: mysql
   port: 3306
   jdbcParameters: useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+  # Reserved only for this release's sharded clients on the shared database endpoint.
+  shardConnections:
+    sharedBudget: 800
+    serviceBudget: 80
+    podBudget: 64
+    poolSize: 1
+    headroomPercent: 20
 
 migration:
   enabled: true
