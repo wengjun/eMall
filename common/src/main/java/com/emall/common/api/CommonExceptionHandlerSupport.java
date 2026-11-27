@@ -27,7 +27,7 @@ public abstract class CommonExceptionHandlerSupport {
         return ApiResponse.fail(ErrorCode.BAD_REQUEST.name(), "invalid request");
     }
 
-    private HttpStatus statusFor(ErrorCode errorCode) {
+    protected HttpStatus statusFor(ErrorCode errorCode) {
         return switch (errorCode) {
             case UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case FORBIDDEN -> HttpStatus.FORBIDDEN;

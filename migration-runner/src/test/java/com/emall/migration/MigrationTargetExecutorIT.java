@@ -51,6 +51,43 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void upgradesPopulatedOrderAndPaymentTablesWithoutSilentlyAcceptingDrift() throws SQLException {
+        try (Connection connection = connection(); Statement sql = connection.createStatement()) {
+            try {
+                sql.execute("CREATE TABLE payment_order (order_id BIGINT NOT NULL, status VARCHAR(24) NOT NULL)");
+                sql.execute("CREATE TABLE payment_order_00 LIKE payment_order");
+                sql.execute("INSERT INTO payment_order_00 VALUES (1,'CREATED'), (1,'CLOSED')");
+                sql.execute("CREATE UNIQUE INDEX uk_payment_order_intent ON payment_order "
+                        + "((CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END))");
+                var payment = PhysicalTableSchema.inspect(connection, "payment_order");
+                payment.ensure(connection, "payment_order", "payment_order_00");
+                payment.ensure(connection, "payment_order", "payment_order_00");
+                assertThatThrownBy(() -> sql.execute("INSERT INTO payment_order_00 VALUES (1,'CREATED')"))
+                        .isInstanceOf(java.sql.SQLIntegrityConstraintViolationException.class);
+                sql.execute("CREATE TABLE order_record (order_id BIGINT PRIMARY KEY, status VARCHAR(24) NOT NULL)");
+                sql.execute("CREATE TABLE order_record_00 LIKE order_record");
+                sql.execute("INSERT INTO order_record_00 VALUES (1,'CREATED')");
+                sql.execute("ALTER TABLE order_record ADD COLUMN retry_attempts INT NOT NULL DEFAULT 0, "
+                        + "ADD COLUMN next_retry_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), "
+                        + "ADD INDEX idx_order_due (status, next_retry_at, order_id)");
+                var orders = PhysicalTableSchema.inspect(connection, "order_record");
+                orders.ensure(connection, "order_record", "order_record_00");
+                try (var rows = sql
+                        .executeQuery("SELECT retry_attempts, next_retry_at FROM order_record_00 WHERE order_id=1")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isZero();
+                    assertThat(rows.getTimestamp(2)).isNotNull();
+                }
+                sql.execute("ALTER TABLE order_record_00 ALTER COLUMN retry_attempts SET DEFAULT 7");
+                assertThatThrownBy(() -> orders.ensure(connection, "order_record", "order_record_00"))
+                        .isInstanceOf(SQLException.class).hasMessageContaining("drift");
+            } finally {
+                sql.execute("DROP TABLE IF EXISTS order_record_00, order_record, payment_order_00, payment_order");
+            }
+        }
+    }
+
+    @Test
     void failsWhenMigrationAssetsAreMissing() {
         MigrationTarget target = target(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword(),
                 List.of("classpath:migrations/missing"), "missing_history", false);

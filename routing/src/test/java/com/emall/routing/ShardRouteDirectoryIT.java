@@ -53,6 +53,19 @@ class ShardRouteDirectoryIT {
     }
 
     @Test
+    void onlyTheCurrentReservationCanPromoteOrChangeItsRetention() {
+        String hash = "d".repeat(64);
+        var reserved = service.reserveIfAbsent("payment-id", hash, 1001, Instant.now().plusSeconds(60));
+        assertThatThrownBy(() -> service.reserveIfAbsent("payment-id", hash, 1001, reserved.expiresAt()))
+                .isInstanceOf(BusinessException.class);
+        var promoted = service.changeExpiryIfCurrent(reserved, null).orElseThrow();
+        assertThat(service.changeExpiryIfCurrent(reserved, reserved.updatedAt())).isEmpty();
+        var expired = service.changeExpiryIfCurrent(promoted, promoted.updatedAt()).orElseThrow();
+        assertThat(service.changeExpiryIfCurrent(expired, null)).isEmpty();
+        assertThat(service.resolve("payment-id", hash)).isEmpty();
+    }
+
+    @Test
     void rejectsUniqueRouteReassignmentAcrossEntities() {
         service.bind("order-id", CONFLICT_HASH, 1001L, null, true);
 

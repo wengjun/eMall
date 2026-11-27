@@ -35,12 +35,11 @@ public class MigrationTargetExecutor {
         if (flyway.info().all().length == 0) {
             throw new IllegalStateException("no migrations found for service " + target.service());
         }
-        flyway.validate();
         var result = flyway.migrate();
+        createPhysicalTables(target);
         log.info("Migration completed service={} region={} shard={} database={} batchId={} executed={} targetSchema={}",
                 target.service(), target.region(), target.shard(), target.database(), target.batchId(),
                 result.migrationsExecuted, result.schemaName);
-        createPhysicalTables(target);
     }
 
     private void createPhysicalTables(MigrationTarget target) {
@@ -50,11 +49,20 @@ public class MigrationTargetExecutor {
         try (Connection connection =
                 DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password());
                 Statement statement = connection.createStatement()) {
+            statement.execute("SET SESSION lock_wait_timeout = 10");
             for (PhysicalTableRule rule : target.physicalTables()) {
+                var schema = PhysicalTableSchema.inspect(connection, rule.sourceTable());
                 for (int index = 0; index < rule.tableShardCount(); index++) {
-                    String tableName = "%s_%02d".formatted(rule.tablePrefix(), index);
-                    String createSql = "CREATE TABLE IF NOT EXISTS " + tableName + " LIKE " + rule.sourceTable();
-                    statement.execute(createSql);
+                    String tableName = rule.tableShardCount() == 1
+                            ? rule.tablePrefix()
+                            : "%s_%02d".formatted(rule.tablePrefix(), index);
+                    if (rule.sourceTable().equals(tableName)) {
+                        if (schema.columns().isEmpty()) {
+                            throw new SQLException("missing logical table " + tableName);
+                        }
+                        continue;
+                    }
+                    schema.ensure(connection, rule.sourceTable(), tableName);
                     log.info("Ensured physical table service={} region={} shard={} table={} source={}",
                             target.service(), target.region(), target.shard(), tableName, rule.sourceTable());
                 }

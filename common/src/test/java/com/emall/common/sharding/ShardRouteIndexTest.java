@@ -28,6 +28,21 @@ class ShardRouteIndexTest {
     }
 
     @Test
+    void repeatedBindingsInOneTransactionShareOneRevision() {
+        TransactionSynchronizationManager.initSynchronization();
+        routeIndex.bindUniqueTransactional("order-id", "1001", 2001);
+        routeIndex.bindUniqueTransactional("order-id", "1001", 2001);
+        org.assertj.core.api.Assertions
+                .assertThatThrownBy(() -> routeIndex.bindUniqueTransactional("order-id", "1001", 3001))
+                .isInstanceOf(com.emall.common.exception.BusinessException.class);
+        var hooks = TransactionSynchronizationManager.getSynchronizations();
+        assertThat(hooks).hasSize(1);
+        hooks.get(0).beforeCommit(false);
+        hooks.get(0).afterCompletion(TransactionSynchronization.STATUS_COMMITTED);
+        assertThat(routeIndex.resolve("order-id", "1001")).hasValue(2001);
+    }
+
+    @Test
     void removesPendingUniqueRouteWhenTransactionRollsBack() {
         TransactionSynchronizationManager.initSynchronization();
         routeIndex.bindUniqueTransactional("order-id", "1001", 2001L);
@@ -40,7 +55,41 @@ class ShardRouteIndexTest {
     }
 
     @Test
-    void removesReleasedRouteBeforeCommitAndRestoresItOnRollback() {
+    void failedRenewalDoesNotShortenAnExistingBindingOrUndoAConcurrentRebind() {
+        var directory = new InMemoryShardRouteDirectory();
+        var index = new ShardRouteIndex(null, true, directory, new ShardRouteDirectoryProperties(),
+                java.time.Clock.systemUTC());
+        index.bindUnique("order-id", "1001", 2001);
+        TransactionSynchronizationManager.initSynchronization();
+        index.bindUniqueTransactional("order-id", "1001", 2001);
+        assertThat(directory.scan(null, 1).routes().get(0).expiresAt()).isNull();
+        var sync = TransactionSynchronizationManager.getSynchronizations().get(0);
+        sync.beforeCommit(false);
+        index.bind("order-id", "1001", 3001);
+        sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(index.resolve("order-id", "1001")).hasValue(3001);
+    }
+
+    @Test
+    void rollbackRestoresAnExistingExpiryWithoutRecreatingTheRecord() {
+        var directory = new InMemoryShardRouteDirectory();
+        var index = new ShardRouteIndex(null, true, directory, new ShardRouteDirectoryProperties(),
+                java.time.Clock.systemUTC());
+        index.bind("order-id", "1001", 2001, Duration.ofDays(2));
+        var original = directory.scan(null, 1).routes().get(0);
+        TransactionSynchronizationManager.initSynchronization();
+        index.bindUniqueTransactional("order-id", "1001", 2001);
+        var sync = TransactionSynchronizationManager.getSynchronizations().get(0);
+        sync.beforeCommit(false);
+        sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+        var restored = directory.scan(null, 1).routes().get(0);
+        assertThat(restored.expiresAt()).isEqualTo(original.expiresAt());
+        assertThat(restored.createdAt()).isEqualTo(original.createdAt());
+        assertThat(restored.version()).isEqualTo(original.version() + 2);
+    }
+
+    @Test
+    void releaseNeverExposesAnUncommittedDeletion() {
         routeIndex.bindUnique("coupon", "coupon-1", 3001L);
         TransactionSynchronizationManager.initSynchronization();
         routeIndex.removeIfOwnedTransactional("coupon", "coupon-1", 3001L);
@@ -48,11 +97,24 @@ class ShardRouteIndexTest {
 
         assertThat(routeIndex.resolve("coupon", "coupon-1")).hasValue(3001L);
         synchronizations.forEach(synchronization -> synchronization.beforeCommit(false));
-        assertThat(routeIndex.resolve("coupon", "coupon-1")).isEmpty();
+        assertThat(routeIndex.resolve("coupon", "coupon-1")).hasValue(3001L);
         synchronizations.forEach(
                 synchronization -> synchronization.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
 
         assertThat(routeIndex.resolve("coupon", "coupon-1")).hasValue(3001L);
+    }
+
+    @Test
+    void committedReleaseOnlyRemovesTheVersionOriginallyObserved() {
+        routeIndex.bindUnique("coupon", "coupon-1", 3001L);
+        routeIndex.bindUnique("coupon", "coupon-2", 3001L);
+        TransactionSynchronizationManager.initSynchronization();
+        routeIndex.removeIfOwnedTransactional("coupon", "coupon-1", 3001L);
+        routeIndex.removeIfOwnedTransactional("coupon", "coupon-2", 3001L);
+        routeIndex.bindUnique("coupon", "coupon-2", 3001L);
+        TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
+        assertThat(routeIndex.resolve("coupon", "coupon-1")).isEmpty();
+        assertThat(routeIndex.resolve("coupon", "coupon-2")).hasValue(3001L);
     }
 
     @Test

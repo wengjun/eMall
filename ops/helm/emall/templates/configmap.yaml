@@ -1,4 +1,12 @@
 {{- $total := 0 }}
+{{- $hash := .Values.global.env.EMALL_SHARDING_KEYHASH }}
+{{- if not (has $hash (list "MODULO_V1" "MIX64_V2")) }}
+{{- fail "unsupported shard key hash" }}
+{{- end }}
+{{- $previous := lookup "v1" "ConfigMap" .Release.Namespace .Values.global.runtimeConfigName }}
+{{- if and $previous (ne (default "MODULO_V1" (get $previous.data "EMALL_SHARDING_KEYHASH")) $hash) }}
+{{- fail "shard key hash differs from the installed topology; use a separate migrated deployment" }}
+{{- end }}
 {{- range .Values.services }}
 {{- $plan := include "emall.replicaPlan" (dict "root" $ "service" .) | fromJson }}
 {{- $total = add $total $plan.connections }}

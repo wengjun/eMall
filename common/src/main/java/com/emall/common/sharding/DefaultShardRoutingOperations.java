@@ -71,12 +71,39 @@ public class DefaultShardRoutingOperations implements ShardRoutingOperations {
     }
 
     @Override
+    public List<String> writablePhysicalKeys(String logicalTable) {
+        if (!properties.isEnabled()) {
+            return List.of("0");
+        }
+        return placementProvider
+                .activePhysicalPlacements(properties.mappingNamespace(), logicalTable, ShardAccessMode.WRITE).stream()
+                .map(p -> p.identity(logicalTable)).toList();
+    }
+
+    @Override
+    public <T> T withWritablePhysicalKey(String logicalTable, String key, Supplier<T> action, T unavailable) {
+        if (!properties.isEnabled()) {
+            return action.get();
+        }
+        for (PhysicalShardPlacement placement : placementProvider
+                .activePhysicalPlacements(properties.mappingNamespace(), logicalTable, ShardAccessMode.WRITE)) {
+            if (key.equals(placement.identity(logicalTable))) {
+                try (ShardScope ignored = ShardContext
+                        .use(decision(logicalTable, -1, -1, placement, 1L, 1L, ShardMigrationState.STABLE))) {
+                    return action.get();
+                }
+            }
+        }
+        return unavailable;
+    }
+
+    @Override
     public int physicalShardCount(String logicalTable) {
         if (!properties.isEnabled()) {
             return 1;
         }
         return placementProvider
-                .activePhysicalPlacements(properties.mappingNamespace(), logicalTable, ShardAccessMode.WRITE).size();
+                .activePhysicalPlacements(properties.mappingNamespace(), logicalTable, ShardAccessMode.READ).size();
     }
 
     public ShardRoutingDecision decide(String logicalTable, long shardKey) {

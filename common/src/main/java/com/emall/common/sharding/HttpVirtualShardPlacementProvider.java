@@ -73,9 +73,10 @@ public final class HttpVirtualShardPlacementProvider implements VirtualShardPlac
             PlacementResponse response =
                     client.get().uri("/internal/virtual-shards/{namespace}/{virtualShard}", namespace, virtualShard)
                             .retrieve().body(PlacementResponse.class);
-            VirtualShardPlacement placement = response == null || response.data() == null
-                    ? fallback.resolve(namespace, virtualShard, accessMode)
-                    : response.data();
+            if (response == null || !response.success() || response.data() == null) {
+                throw new IllegalStateException("invalid virtual shard mapping response");
+            }
+            VirtualShardPlacement placement = response.data();
             validate(key, placement);
             cache.put(key, new CachedPlacement(placement, now, now.plus(cacheTtl)));
             return authorize(placement, accessMode);
@@ -99,24 +100,28 @@ public final class HttpVirtualShardPlacementProvider implements VirtualShardPlac
         Instant now = clock.instant();
         CachedSnapshot cached = snapshots.get(namespace);
         if (cached != null && cached.freshAt(now)) {
-            return merge(namespace, logicalTable, accessMode, cached.placements());
+            return merged(namespace, logicalTable, accessMode, cached);
         }
         try {
             PlacementListResponse response = client.get()
                     .uri(builder -> builder.path("/internal/virtual-shards").queryParam("namespace", namespace).build())
                     .retrieve().body(PlacementListResponse.class);
-            List<VirtualShardPlacement> placements =
-                    response == null || response.data() == null ? List.of() : List.copyOf(response.data());
-            CachedSnapshot refreshed = new CachedSnapshot(placements, now, now.plus(cacheTtl));
+            if (response == null || !response.success() || response.data() == null) {
+                throw new IllegalStateException("invalid virtual shard snapshot response");
+            }
+            List<VirtualShardPlacement> placements = List.copyOf(response.data());
+            CachedSnapshot refreshed =
+                    new CachedSnapshot(placements, now, now.plus(cacheTtl), new ConcurrentHashMap<>());
+            List<PhysicalShardPlacement> merged = merged(namespace, logicalTable, accessMode, refreshed);
             snapshots.put(namespace, refreshed);
             placements.forEach(placement -> cache.put(new PlacementKey(namespace, placement.virtualShard()),
                     new CachedPlacement(placement, now, now.plus(cacheTtl))));
-            return merge(namespace, logicalTable, accessMode, placements);
+            return merged;
         } catch (BusinessException ex) {
             throw ex;
         } catch (RuntimeException ex) {
             if (accessMode == ShardAccessMode.READ && cached != null && cached.readableAt(now, staleReadTtl)) {
-                return merge(namespace, logicalTable, accessMode, cached.placements());
+                return merged(namespace, logicalTable, accessMode, cached);
             }
             throw unavailable(ex);
         }
@@ -128,23 +133,37 @@ public final class HttpVirtualShardPlacementProvider implements VirtualShardPlac
         snapshots.remove(namespace);
     }
 
+    private List<PhysicalShardPlacement> merged(String namespace, String table, ShardAccessMode mode,
+            CachedSnapshot snapshot) {
+        return snapshot.compiled().computeIfAbsent(new ScanKey(table, mode),
+                ignored -> merge(namespace, table, mode, snapshot.placements()));
+    }
+
     private List<PhysicalShardPlacement> merge(String namespace, String logicalTable, ShardAccessMode accessMode,
             List<VirtualShardPlacement> overrides) {
         Map<Integer, VirtualShardPlacement> overridesByShard = new LinkedHashMap<>();
         for (VirtualShardPlacement override : overrides) {
             validate(new PlacementKey(namespace, override.virtualShard()), override);
-            overridesByShard.put(override.virtualShard(), override);
+            if (override.virtualShard() >= virtualShardCount
+                    || overridesByShard.put(override.virtualShard(), override) != null) {
+                throw new IllegalStateException("invalid or duplicate virtual shard in snapshot");
+            }
         }
         Map<String, PhysicalShardPlacement> active = new LinkedHashMap<>();
+        var fenced = new java.util.HashSet<String>();
         for (int virtualShard = 0; virtualShard < virtualShardCount; virtualShard++) {
             VirtualShardPlacement override = overridesByShard.get(virtualShard);
             VirtualShardPlacement placement =
                     override == null ? fallback.resolve(namespace, virtualShard, accessMode) : override;
-            if (accessMode == ShardAccessMode.WRITE) {
-                placement.requireWriteAllowed();
+            if (accessMode == ShardAccessMode.WRITE && !placement.state().writeAllowed()) {
+                fenced.add(placement.primary().identity(logicalTable));
+                if (placement.migrationTarget() != null) {
+                    fenced.add(placement.migrationTarget().identity(logicalTable));
+                }
             }
             active.put(placement.primary().identity(logicalTable), placement.primary());
         }
+        active.keySet().removeAll(fenced);
         return List.copyOf(active.values());
     }
 
@@ -181,7 +200,11 @@ public final class HttpVirtualShardPlacementProvider implements VirtualShardPlac
         }
     }
 
-    private record CachedSnapshot(List<VirtualShardPlacement> placements, Instant refreshedAt, Instant expiresAt) {
+    private record ScanKey(String table, ShardAccessMode mode) {
+    }
+
+    private record CachedSnapshot(List<VirtualShardPlacement> placements, Instant refreshedAt, Instant expiresAt,
+            ConcurrentMap<ScanKey, List<PhysicalShardPlacement>> compiled) {
         private boolean freshAt(Instant now) {
             return now.isBefore(expiresAt);
         }

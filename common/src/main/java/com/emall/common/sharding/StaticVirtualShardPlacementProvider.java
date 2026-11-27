@@ -8,6 +8,8 @@ import java.util.Map;
 public final class StaticVirtualShardPlacementProvider implements VirtualShardPlacementProvider {
     private final ShardRoutingProperties properties;
     private final Clock clock;
+    private final Map<String, List<PhysicalShardPlacement>> scanPlacements =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     public StaticVirtualShardPlacementProvider(ShardRoutingProperties properties) {
         this(properties, Clock.systemUTC());
@@ -32,6 +34,10 @@ public final class StaticVirtualShardPlacementProvider implements VirtualShardPl
     @Override
     public List<PhysicalShardPlacement> activePhysicalPlacements(String namespace, String logicalTable,
             ShardAccessMode accessMode) {
+        return scanPlacements.computeIfAbsent(logicalTable, this::compilePlacements);
+    }
+
+    private List<PhysicalShardPlacement> compilePlacements(String logicalTable) {
         Map<String, PhysicalShardPlacement> placements = new LinkedHashMap<>();
         for (int virtualShard = 0; virtualShard < properties.getVirtualShardCount(); virtualShard++) {
             PhysicalShardPlacement placement = physicalPlacement(virtualShard);

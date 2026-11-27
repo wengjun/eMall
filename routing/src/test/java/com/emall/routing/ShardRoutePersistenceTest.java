@@ -37,6 +37,28 @@ class ShardRoutePersistenceTest {
     }
 
     @Test
+    void retentionChangeRequiresTheLiveRevisionAndCannotResurrectAnExpiredRoute() {
+        String hash = "d".repeat(64);
+        var reserved = service.reserveIfAbsent("order-id", hash, 1001, java.time.Instant.now().plusSeconds(120));
+        try {
+            assertThatThrownBy(() -> service.reserveIfAbsent("order-id", hash, 1001, reserved.expiresAt()))
+                    .isInstanceOf(BusinessException.class);
+            var confirmed = service.changeExpiryIfCurrent(reserved, null).orElseThrow();
+            assertThat(service.resolve("order-id", hash)).contains(confirmed);
+            assertThat(service.changeExpiryIfCurrent(reserved, reserved.expiresAt())).isEmpty();
+            var expired = service.changeExpiryIfCurrent(confirmed, confirmed.updatedAt()).orElseThrow();
+            assertThat(service.resolve("order-id", hash)).isEmpty();
+            assertThat(service.changeExpiryIfCurrent(expired, null)).isEmpty();
+            var replacement = service.reserveIfAbsent("order-id", hash, 2002, reserved.expiresAt());
+            assertThat(service.changeExpiryIfCurrent(confirmed, null)).isEmpty();
+            assertThat(service.resolve("order-id", hash)).contains(replacement);
+        } finally {
+            service.removeIfOwned("order-id", hash, 1001);
+            service.removeIfOwned("order-id", hash, 2002);
+        }
+    }
+
+    @Test
     void scansWithAStableKeysetCursorAndRejectsOwnershipChanges() {
         service.bind("order-id", SECOND_HASH, 1001L, null, true);
         service.bind("order-id", THIRD_HASH, 1002L, null, true);

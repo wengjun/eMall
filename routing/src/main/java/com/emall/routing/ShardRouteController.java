@@ -8,6 +8,7 @@ import com.emall.common.sharding.ShardRouteCacheRebuildResult;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutePage;
 import com.emall.common.sharding.ShardRouteRecord;
+import com.emall.common.sharding.HttpShardRouteDirectory.ChangeExpiryRequest;
 import java.time.Instant;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -57,6 +58,25 @@ public class ShardRouteController {
             @RequestParam(required = false) Long expectedVersion) {
         authorize(token);
         return ApiResponse.ok(service.removeIfOwned(namespace, lookupHash, shardKey, expectedVersion));
+    }
+
+    @PostMapping("/{namespace}/{lookupHash}/reservation")
+    public ApiResponse<ShardRouteRecord> reserve(@PathVariable String namespace, @PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token, @RequestBody BindRouteRequest request) {
+        authorize(token);
+        return ApiResponse.ok(service.reserveIfAbsent(namespace, lookupHash, request.shardKey(), request.expiresAt()));
+    }
+
+    @PutMapping("/{namespace}/{lookupHash}/expiry")
+    public ApiResponse<ShardRouteRecord> changeExpiry(@PathVariable String namespace, @PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token, @RequestBody ChangeExpiryRequest request) {
+        authorize(token);
+        var expected = request.expected();
+        if (expected == null || !namespace.equals(expected.namespace()) || !lookupHash.equals(expected.lookupHash())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "route coordinates do not match");
+        }
+        return ApiResponse.ok(service.changeExpiryIfCurrent(expected, request.expiresAt())
+                .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, "route revision no longer current")));
     }
 
     @GetMapping

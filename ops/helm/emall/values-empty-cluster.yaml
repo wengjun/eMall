@@ -1,0 +1,4 @@
+# Install only against empty databases, with the same overlay on every later upgrade.
+global:
+  env:
+    EMALL_SHARDING_KEYHASH: MIX64_V2

@@ -1,6 +1,8 @@
 package com.emall.common.sharding;
 
 import java.util.function.Supplier;
+import java.util.List;
+import java.util.stream.IntStream;
 
 public interface ShardRoutingOperations {
     <T> T execute(String logicalTable, long shardKey, Supplier<T> action);
@@ -21,6 +23,14 @@ public interface ShardRoutingOperations {
 
     default int physicalShardCount(String logicalTable) {
         return 1;
+    }
+
+    default List<String> writablePhysicalKeys(String logicalTable) {
+        return IntStream.range(0, physicalShardCount(logicalTable)).mapToObj(Integer::toString).toList();
+    }
+
+    default <T> T withWritablePhysicalKey(String logicalTable, String key, Supplier<T> action, T unavailable) {
+        return executePhysicalShard(logicalTable, Integer.parseInt(key), action);
     }
 
     static ShardRoutingOperations noop() {

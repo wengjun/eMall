@@ -49,6 +49,25 @@ class HttpVirtualShardPlacementProviderTest {
     }
 
     @Test
+    void frozenSourceAndDestinationDoNotBlockUnrelatedPhysicalScans() throws Exception {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        var frozen = placement("order", 42, ShardMigrationState.CUTOVER_PENDING);
+        var destination = new VirtualShardPlacement("order", 43, 1, 1, ShardMigrationState.STABLE,
+                frozen.migrationTarget(), null, null, frozen.updatedAt());
+        server.expect(requestTo("http://routing/internal/virtual-shards?namespace=order")).andRespond(
+                withSuccess(json(ApiResponse.ok(java.util.List.of(frozen, destination))), MediaType.APPLICATION_JSON));
+        var provider = provider(builder, Clock.systemUTC());
+        var writable = provider.activePhysicalPlacements("order", "orders", ShardAccessMode.WRITE);
+        assertThat(writable).isNotEmpty().extracting(p -> p.identity("orders"))
+                .doesNotContain(frozen.primary().identity("orders"), frozen.migrationTarget().identity("orders"));
+        assertThat(provider.activePhysicalPlacements("order", "orders", ShardAccessMode.READ))
+                .extracting(p -> p.identity("orders"))
+                .contains(frozen.primary().identity("orders"), frozen.migrationTarget().identity("orders"));
+        server.verify();
+    }
+
+    @Test
     void preservesCutoverWriteFencingError() throws Exception {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();

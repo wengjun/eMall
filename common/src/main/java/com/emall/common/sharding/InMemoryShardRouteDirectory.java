@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
     private final ConcurrentMap<RouteKey, ShardRouteRecord> routes = new ConcurrentHashMap<>();
@@ -39,16 +40,43 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
     @Override
     public ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
             boolean unique) {
+        return bind(namespace, lookupHash, shardKey, expiresAt, unique, false);
+    }
+
+    @Override
+    public ShardRouteRecord reserveIfAbsent(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        return bind(namespace, lookupHash, shardKey, expiresAt, true, true);
+    }
+
+    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
+            boolean requireAbsent) {
         RouteKey key = new RouteKey(namespace, lookupHash);
         return routes.compute(key, (ignored, existing) -> {
             Instant now = clock.instant();
-            if (existing != null && !existing.expired(now) && unique && existing.shardKey() != shardKey) {
+            if (existing != null && !existing.expired(now)
+                    && (requireAbsent || unique && existing.shardKey() != shardKey)) {
                 throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
             }
             long nextVersion = existing == null ? 1L : existing.version() + 1;
             Instant createdAt = existing == null ? now : existing.createdAt();
             return new ShardRouteRecord(namespace, lookupHash, shardKey, nextVersion, expiresAt, createdAt, now);
         });
+    }
+
+    @Override
+    public Optional<ShardRouteRecord> changeExpiryIfCurrent(ShardRouteRecord expected, Instant expiresAt) {
+        var result = new AtomicReference<ShardRouteRecord>();
+        routes.computeIfPresent(new RouteKey(expected.namespace(), expected.lookupHash()), (key, current) -> {
+            Instant now = clock.instant();
+            if (!current.equals(expected) || current.expired(now)) {
+                return current;
+            }
+            var next = new ShardRouteRecord(current.namespace(), current.lookupHash(), current.shardKey(),
+                    current.version() + 1, expiresAt, current.createdAt(), now);
+            result.set(next);
+            return next;
+        });
+        return Optional.ofNullable(result.get());
     }
 
     @Override

@@ -13,7 +13,6 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -65,28 +64,94 @@ public class ShardRouteIndex {
         write(namespace, lookupKey, shardKey, null, true);
     }
 
+    public void publishCommittedUnique(String namespace, String lookupKey, long shardKey, Instant createdAt) {
+        Duration retention = properties.retentionFor(namespace);
+        Instant expiry = retention == null ? null : createdAt.plus(retention);
+        if (expiry == null || expiry.isAfter(clock.instant())) {
+            RouteCoordinates coordinates = coordinates(namespace, lookupKey);
+            cache(coordinates.cacheKey(), directory.bind(namespace, coordinates.lookupHash(), shardKey, expiry, true));
+        }
+    }
+
+    public OptionalLong authoritativeOwner(String namespace, String lookupKey) {
+        var coordinates = coordinates(namespace, lookupKey);
+        return directory.resolve(namespace, coordinates.lookupHash()).filter(route -> !route.expired(clock.instant()))
+                .map(route -> OptionalLong.of(route.shardKey())).orElseGet(OptionalLong::empty);
+    }
+
+    public void reserveOwner(String namespace, String lookupKey, long shardKey) {
+        var coordinates = coordinates(namespace, lookupKey);
+        var current =
+                directory.resolve(namespace, coordinates.lookupHash()).filter(route -> !route.expired(clock.instant()));
+        requireOwner(current.orElseGet(() -> directory.reserveIfAbsent(namespace, coordinates.lookupHash(), shardKey,
+                clock.instant().plus(PENDING_ROUTE_TTL))), shardKey);
+    }
+
     public void bindUniqueTransactional(String namespace, String lookupKey, long shardKey) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             bindUnique(namespace, lookupKey, shardKey);
             return;
         }
         RouteCoordinates coordinates = coordinates(namespace, lookupKey);
-        Optional<ShardRouteRecord> previous = directory.resolve(namespace, coordinates.lookupHash());
-        AtomicReference<ShardRouteRecord> latest =
-                new AtomicReference<>(write(namespace, lookupKey, shardKey, PENDING_ROUTE_TTL, true));
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void beforeCommit(boolean readOnly) {
-                latest.set(write(namespace, lookupKey, shardKey, null, true));
+        for (var synchronization : TransactionSynchronizationManager.getSynchronizations()) {
+            if (synchronization instanceof Binding binding && binding.belongsTo(this, coordinates)) {
+                requireOwner(binding.initial, shardKey);
+                return;
             }
+        }
+        Optional<ShardRouteRecord> previous = directory.resolve(namespace, coordinates.lookupHash());
+        previous.ifPresent(route -> requireOwner(route, shardKey));
+        ShardRouteRecord initial = previous.orElseGet(() -> directory.reserveIfAbsent(namespace,
+                coordinates.lookupHash(), shardKey, clock.instant().plus(PENDING_ROUTE_TTL)));
+        TransactionSynchronizationManager
+                .registerSynchronization(new Binding(coordinates, initial, previous.isEmpty()));
+    }
 
-            @Override
-            public void afterCompletion(int status) {
-                if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
-                    rollbackBinding(coordinates, latest.get(), previous);
+    private static void requireOwner(ShardRouteRecord route, long shardKey) {
+        if (route.shardKey() != shardKey) {
+            throw new BusinessException(ErrorCode.CONFLICT, "global route already has another owner");
+        }
+    }
+
+    private final class Binding implements TransactionSynchronization {
+        private final RouteCoordinates coordinates;
+        private final ShardRouteRecord initial;
+        private final boolean newlyReserved;
+        private ShardRouteRecord confirmed;
+
+        private Binding(RouteCoordinates coordinates, ShardRouteRecord initial, boolean newlyReserved) {
+            this.coordinates = coordinates;
+            this.initial = initial;
+            this.newlyReserved = newlyReserved;
+        }
+
+        private boolean belongsTo(ShardRouteIndex index, RouteCoordinates key) {
+            return ShardRouteIndex.this == index && coordinates.equals(key);
+        }
+
+        @Override
+        public void beforeCommit(boolean readOnly) {
+            Duration retention = properties.retentionFor(initial.namespace());
+            Instant expiry = retention == null ? null : clock.instant().plus(retention);
+            confirmed = directory.changeExpiryIfCurrent(initial, expiry).orElseThrow(
+                    () -> new BusinessException(ErrorCode.CONFLICT, "route reservation changed or expired"));
+        }
+
+        @Override
+        public void afterCompletion(int status) {
+            if (status == STATUS_COMMITTED) {
+                evict(coordinates.cacheKey());
+            } else if (status == STATUS_ROLLED_BACK && (newlyReserved || confirmed != null)) {
+                try {
+                    // A new reservation expires in place; a preexisting owner regains its original
+                    // retention.
+                    directory.changeExpiryIfCurrent(confirmed == null ? initial : confirmed,
+                            newlyReserved ? initial.updatedAt() : initial.expiresAt());
+                } finally {
+                    evict(coordinates.cacheKey());
                 }
             }
-        });
+        }
     }
 
     public OptionalLong resolve(String namespace, String lookupKey) {
@@ -130,21 +195,17 @@ public class ShardRouteIndex {
         }
         RouteCoordinates coordinates = coordinates(namespace, lookupKey);
         Optional<ShardRouteRecord> previous = directory.resolve(namespace, coordinates.lookupHash());
-        AtomicReference<Boolean> removed = new AtomicReference<>(false);
+        if (previous.isEmpty() || previous.get().shardKey() != shardKey) {
+            return;
+        }
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
-            public void beforeCommit(boolean readOnly) {
-                Long expectedVersion = previous.map(ShardRouteRecord::version).orElse(null);
-                removed.set(directory.removeIfOwned(namespace, coordinates.lookupHash(), shardKey, expectedVersion));
-                if (removed.get()) {
+            public void afterCommit() {
+                try {
+                    ShardRouteRecord observed = previous.orElseThrow();
+                    directory.changeExpiryIfCurrent(observed, observed.updatedAt());
+                } finally {
                     evict(coordinates.cacheKey());
-                }
-            }
-
-            @Override
-            public void afterCompletion(int status) {
-                if (status == TransactionSynchronization.STATUS_ROLLED_BACK && removed.get() && previous.isPresent()) {
-                    restore(coordinates, previous.get());
                 }
             }
         });
@@ -230,23 +291,6 @@ public class ShardRouteIndex {
         } catch (RuntimeException ignored) {
             // Redis is a cache; the persistent route directory remains authoritative.
         }
-    }
-
-    private void rollbackBinding(RouteCoordinates coordinates, ShardRouteRecord pending,
-            Optional<ShardRouteRecord> previous) {
-        boolean removed = directory.removeIfOwned(coordinates.namespace(), coordinates.lookupHash(), pending.shardKey(),
-                pending.version());
-        if (removed && previous.isPresent()) {
-            restore(coordinates, previous.get());
-        } else if (removed) {
-            evict(coordinates.cacheKey());
-        }
-    }
-
-    private void restore(RouteCoordinates coordinates, ShardRouteRecord previous) {
-        ShardRouteRecord restored = directory.bind(previous.namespace(), previous.lookupHash(), previous.shardKey(),
-                previous.expiresAt(), false);
-        cache(coordinates.cacheKey(), restored);
     }
 
     private void evict(String key) {

@@ -8,6 +8,10 @@ public interface ShardRouteDirectory {
 
     ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique);
 
+    Optional<ShardRouteRecord> changeExpiryIfCurrent(ShardRouteRecord expected, Instant expiresAt);
+
+    ShardRouteRecord reserveIfAbsent(String namespace, String lookupHash, long shardKey, Instant expiresAt);
+
     default boolean removeIfOwned(String namespace, String lookupHash, long shardKey) {
         return removeIfOwned(namespace, lookupHash, shardKey, null);
     }

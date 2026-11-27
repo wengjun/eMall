@@ -50,6 +50,20 @@ public class ShardRouteService implements ShardRouteDirectory {
     @Override
     public ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
             boolean unique) {
+        return bind(namespace, lookupHash, shardKey, expiresAt, unique, false);
+    }
+
+    @Transactional
+    @Override
+    public ShardRouteRecord reserveIfAbsent(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        if (expiresAt == null || !expiresAt.isAfter(clock.instant())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "route reservation must have a future expiry");
+        }
+        return bind(namespace, lookupHash, shardKey, expiresAt, true, true);
+    }
+
+    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
+            boolean requireAbsent) {
         validate(namespace, lookupHash);
         Instant normalizedExpiration = databasePrecision(expiresAt);
         String routeId = routeId(namespace, lookupHash);
@@ -66,7 +80,7 @@ public class ShardRouteService implements ShardRouteDirectory {
                     continue;
                 }
             }
-            if (!expired(current) && unique && current.getShardKey() != shardKey) {
+            if (!expired(current) && (requireAbsent || unique && current.getShardKey() != shardKey)) {
                 throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
             }
             Instant now = databasePrecision(clock.instant());
@@ -81,6 +95,33 @@ public class ShardRouteService implements ShardRouteDirectory {
             }
         }
         throw new BusinessException(ErrorCode.CONFLICT, "global route changed too frequently; retry the operation");
+    }
+
+    @Transactional
+    @Override
+    public Optional<ShardRouteRecord> changeExpiryIfCurrent(ShardRouteRecord expected, Instant expiresAt) {
+        validate(expected.namespace(), expected.lookupHash());
+        if (expected.version() <= 0 || expected.createdAt() == null || expected.updatedAt() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "route revision is required");
+        }
+        Instant now = databasePrecision(clock.instant());
+        Instant expiration = databasePrecision(expiresAt);
+        long version = Math.incrementExact(expected.version());
+        var update = new UpdateWrapper<ShardRouteEntity>().set("expires_at", databaseTime(expiration))
+                .set("route_version", version).set("updated_at", databaseTime(now))
+                .eq("route_id", routeId(expected.namespace(), expected.lookupHash()))
+                .eq("shard_key", expected.shardKey()).eq("route_version", expected.version())
+                .eq("created_at", databaseTime(expected.createdAt()))
+                .eq("updated_at", databaseTime(expected.updatedAt()));
+        if (expected.expiresAt() == null) {
+            update.isNull("expires_at");
+        } else {
+            update.eq("expires_at", databaseTime(expected.expiresAt())).gt("expires_at", databaseTime(now));
+        }
+        return mapper.update(null, update) == 1
+                ? Optional.of(new ShardRouteRecord(expected.namespace(), expected.lookupHash(), expected.shardKey(),
+                        version, expiration, expected.createdAt(), now))
+                : Optional.empty();
     }
 
     @Transactional
