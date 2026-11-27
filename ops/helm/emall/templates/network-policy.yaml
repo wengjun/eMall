@@ -106,6 +106,43 @@ spec:
         - protocol: TCP
           port: 20880
 ---
+{{- range .Values.services }}
+{{- if or (eq .name "identity") (eq .name "risk") (eq .name "routing") }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-clients-to-{{ .name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: {{ .name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  {{- if eq .name "routing" }}
+                  {{- range $.Values.services }}
+                  {{- if .sharding }}
+                  - {{ .name }}
+                  {{- end }}
+                  {{- end }}
+                  {{- else }}
+                  - order
+                  - payment
+                  {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+---
+{{- end }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
