@@ -77,11 +77,13 @@ class UserLifecycleProjectionServiceTest {
     }
 
     private void assertAcknowledgement(String eventType, long identityVersion) {
-        OutboxEvent event = outboxRepository.findPublishable(Instant.now().plusSeconds(1), 1).get(0);
+        OutboxEvent event = outboxRepository
+                .claimPublishable("user-test", Instant.now().plusSeconds(1), java.time.Duration.ofSeconds(30), 1)
+                .get(0);
         UserProfileLifecycleEventPayload payload = UserProfileLifecycleEventPayload.from(event);
         assertThat(event.eventType()).isEqualTo(eventType);
         assertThat(payload.identityEventVersion()).isEqualTo(identityVersion);
-        outboxRepository.save(event.published());
+        assertThat(outboxRepository.finishClaim("user-test", event.published())).isTrue();
     }
 
     private OutboxEvent identityEvent(long version, String eventType, String status, String subject,

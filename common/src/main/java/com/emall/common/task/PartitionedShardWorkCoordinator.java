@@ -50,18 +50,21 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
     public int execute(String taskName, String logicalTable, int maxPartitions, Duration leaseTtl,
             ShardPartitionTask task) {
         validate(taskName, logicalTable, maxPartitions, leaseTtl, task);
-        int shardCount = shardRoutingOperations.physicalShardCount(logicalTable);
-        return executePartitions(taskName, logicalTable, shardCount, maxPartitions, leaseTtl, task);
+        var keys = shardRoutingOperations.writablePhysicalKeys(logicalTable);
+        return executePartitions(taskName, logicalTable, keys, keys.size(), maxPartitions, leaseTtl, task);
     }
 
     public int executeLogicalPartitions(String taskName, int partitionCount, int maxPartitions, Duration leaseTtl,
             ShardPartitionTask task) {
         validateLogical(taskName, partitionCount, maxPartitions, leaseTtl, task);
-        return executePartitions(taskName, null, partitionCount, maxPartitions, leaseTtl, task);
+        return executePartitions(taskName, null, null, partitionCount, maxPartitions, leaseTtl, task);
     }
 
-    private int executePartitions(String taskName, String logicalTable, int partitionCount, int maxPartitions,
-            Duration leaseTtl, ShardPartitionTask task) {
+    private int executePartitions(String taskName, String logicalTable, java.util.List<String> keys, int partitionCount,
+            int maxPartitions, Duration leaseTtl, ShardPartitionTask task) {
+        if (partitionCount == 0) {
+            return 0;
+        }
         int partitionsToVisit = Math.min(partitionCount, maxPartitions);
         int start = Math.floorMod(
                 taskCursors.computeIfAbsent(taskName, ignored -> new AtomicInteger()).getAndAdd(partitionsToVisit),
@@ -69,14 +72,15 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
         int processed = 0;
         for (int offset = 0; offset < partitionsToVisit; offset++) {
             int partition = Math.floorMod(start + offset, partitionCount);
-            processed += executePartition(taskName, logicalTable, partition, leaseTtl, task);
+            processed += executePartition(taskName, logicalTable,
+                    keys == null ? Integer.toString(partition) : keys.get(partition), partition, leaseTtl, task);
         }
         return processed;
     }
 
-    private int executePartition(String taskName, String logicalTable, int shardIndex, Duration leaseTtl,
+    private int executePartition(String taskName, String logicalTable, String key, int shardIndex, Duration leaseTtl,
             ShardPartitionTask task) {
-        String lockName = taskName + ".partition-" + shardIndex;
+        String lockName = taskName + ".partition-" + key;
         if (!taskLock.tryLock(lockName, leaseTtl)) {
             businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_BUSY, "task", taskName);
             return 0;
@@ -99,7 +103,7 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
             PartitionLease lease = new PartitionLease(lockName, shardIndex, valid);
             int result = logicalTable == null
                     ? task.run(lease)
-                    : shardRoutingOperations.executePhysicalShard(logicalTable, shardIndex, () -> task.run(lease));
+                    : shardRoutingOperations.withWritablePhysicalKey(logicalTable, key, () -> task.run(lease), 0);
             lease.requireValid();
             businessMetrics.recordGauge("emall_task_partition_batch_size", result, "task", taskName, "partition",
                     Integer.toString(shardIndex));

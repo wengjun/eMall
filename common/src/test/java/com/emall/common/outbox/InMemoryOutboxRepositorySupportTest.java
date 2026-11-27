@@ -68,11 +68,11 @@ class InMemoryOutboxRepositorySupportTest {
         OutboxEvent claimedFirst = repository.claimPublishable("owner-a", now, Duration.ofSeconds(30), 10).get(0);
         assertThat(claimedFirst.eventId()).isEqualTo("event-001");
 
-        repository.save(claimedFirst.failed(now));
+        assertThat(repository.finishClaim("owner-a", claimedFirst.failed(now))).isTrue();
         assertThat(repository.claimPublishable("owner-b", now.plusMillis(1), Duration.ofSeconds(30), 10))
                 .singleElement().extracting(OutboxEvent::eventId).isEqualTo("event-001");
-        repository.save(repository.claimPublishable("owner-b", now.plusSeconds(31), Duration.ofSeconds(30), 10).get(0)
-                .published());
+        var reclaimed = repository.claimPublishable("owner-b", now.plusSeconds(31), Duration.ofSeconds(30), 10).get(0);
+        assertThat(repository.finishClaim("owner-b", reclaimed.published())).isTrue();
 
         assertThat(repository.claimPublishable("owner-c", now.plusSeconds(32), Duration.ofSeconds(30), 10))
                 .singleElement().extracting(OutboxEvent::eventId).isEqualTo("event-002");

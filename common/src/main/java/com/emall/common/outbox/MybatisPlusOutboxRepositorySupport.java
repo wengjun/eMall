@@ -33,27 +33,21 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
     @Override
     @Transactional
     public OutboxEvent save(OutboxEvent event) {
-        if (event.status() == OutboxStatus.NEW && event.aggregateVersion() <= 0) {
+        if (event.status() != OutboxStatus.NEW) {
+            throw new IllegalArgumentException("only new events may be appended");
+        }
+        if (event.aggregateVersion() <= 0) {
             return insertAndAssignAggregateVersion(event);
         }
         OutboxEventRecord record = toRecord(event);
         try {
             outboxEventMapper.insert(record);
         } catch (DuplicateKeyException ex) {
-            if (event.status() == OutboxStatus.NEW) {
-                OutboxEventRecord existing = outboxEventMapper.selectById(record.getEventId());
-                if (existing != null) {
-                    return toDomain(existing);
-                }
-                throw ex;
+            OutboxEventRecord existing = outboxEventMapper.selectById(record.getEventId());
+            if (existing != null) {
+                return toDomain(existing);
             }
-            outboxEventMapper.update(null,
-                    new UpdateWrapper<OutboxEventRecord>().set("status", record.getStatus())
-                            .set("shard_id", record.getShardId()).set("retry_count", record.getRetryCount())
-                            .set("next_retry_at", record.getNextRetryAt()).set("claimed_by", record.getClaimedBy())
-                            .set("claimed_until", record.getClaimedUntil()).set("published_at", record.getPublishedAt())
-                            .set("error_code", record.getErrorCode()).set("last_error", record.getLastError())
-                            .set("updated_at", record.getUpdatedAt()).eq("event_id", record.getEventId()));
+            throw ex;
         }
         return event;
     }
@@ -74,10 +68,27 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
                                     .le("next_retry_at", currentTime).or().eq("status", OutboxStatus.PROCESSING.name())
                                     .le("claimed_until", currentTime)));
             if (updated == 1) {
-                claimed.add(toDomain(outboxEventMapper.selectById(candidate.getEventId())));
+                OutboxEventRecord current = outboxEventMapper.selectById(candidate.getEventId());
+                if (current != null && ownerId.equals(current.getClaimedBy())
+                        && OutboxStatus.PROCESSING.name().equals(current.getStatus())) {
+                    claimed.add(toDomain(current));
+                }
             }
         }
         return claimed;
+    }
+
+    @Override
+    public boolean finishClaim(String token, OutboxEvent outcome) {
+        OutboxRepository.requireOutcome(token, outcome);
+        return outboxEventMapper.update(null,
+                new UpdateWrapper<OutboxEventRecord>().set("status", outcome.status().name())
+                        .set("retry_count", outcome.retryCount())
+                        .set("next_retry_at", databaseTime(outcome.nextRetryAt())).set("claimed_by", null)
+                        .set("claimed_until", null).set("published_at", databaseTime(outcome.publishedAt()))
+                        .set("error_code", outcome.errorCode()).set("last_error", outcome.lastError())
+                        .set("updated_at", databaseTime(outcome.updatedAt())).eq("event_id", outcome.eventId())
+                        .eq("status", OutboxStatus.PROCESSING.name()).eq("claimed_by", token)) == 1;
     }
 
     @Override

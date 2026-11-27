@@ -16,8 +16,8 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.math.BigDecimal;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.time.Duration;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
@@ -70,6 +70,17 @@ class OutboxPublisherSupportTest {
         verifyNoInteractions(kafkaTemplate);
     }
 
+    @Test
+    void lateFailureCannotOverwriteNewOwnersAcknowledgment() {
+        var event = repository.save(orderEvent("expired", "70004", 70004L));
+        var now = Instant.now();
+        var first = repository.claimPublishable("first", now, Duration.ofSeconds(1), 1).get(0);
+        var second = repository.claimPublishable("second", now.plusSeconds(2), Duration.ofSeconds(1), 1).get(0);
+        assertThat(repository.finishClaim("second", second.published())).isTrue();
+        assertThat(repository.finishClaim("first", first.failed(now, "TIMEOUT", "late failure"))).isFalse();
+        assertThat(repository.saved(event.eventId()).status()).isEqualTo(OutboxStatus.PUBLISHED);
+    }
+
     private OutboxEvent orderEvent(String eventId, String aggregateId, long orderId) {
         OrderEventPayload payload =
                 new OrderEventPayload(orderId, 10001L, 30001L, 1, "WEB", "device-1", "direct", BigDecimal.TEN,
@@ -85,17 +96,8 @@ class OutboxPublisherSupportTest {
     }
 
     private static final class TestOutboxRepository extends InMemoryOutboxRepositorySupport {
-        private final ConcurrentMap<String, OutboxEvent> events = new ConcurrentHashMap<>();
-
-        @Override
-        public OutboxEvent save(OutboxEvent event) {
-            OutboxEvent persisted = super.save(event);
-            events.put(persisted.eventId(), persisted);
-            return persisted;
-        }
-
         private OutboxEvent saved(String eventId) {
-            return events.get(eventId);
+            return findEvent(eventId);
         }
     }
 }

@@ -93,7 +93,7 @@ class ProductServiceTest {
             }
             claimed.forEach(event -> {
                 drained.add(event);
-                outboxRepository.save(event.published());
+                assertThat(outboxRepository.finishClaim(event.claimedBy(), event.published())).isTrue();
             });
         }
     }

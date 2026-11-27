@@ -133,7 +133,8 @@ class InventoryRepositoryIT {
         OutboxEvent claimed = outboxRepository.claimPublishable("it-owner", now, Duration.ofSeconds(30), 10).stream()
                 .filter(event -> "it-ordering".equals(event.aggregateId())).findFirst().orElseThrow();
         assertThat(claimed.eventId()).isEqualTo("it-event-1");
-        outboxRepository.save(claimed.published());
+        assertThat(outboxRepository.finishClaim("stale-owner", claimed.published())).isFalse();
+        assertThat(outboxRepository.finishClaim("it-owner", claimed.published())).isTrue();
 
         assertThat(outboxRepository.claimPublishable("it-owner", now.plusSeconds(1), Duration.ofSeconds(30), 10))
                 .filteredOn(event -> "it-ordering".equals(event.aggregateId())).singleElement()

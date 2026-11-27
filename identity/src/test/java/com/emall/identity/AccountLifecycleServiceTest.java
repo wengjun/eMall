@@ -132,7 +132,11 @@ class AccountLifecycleServiceTest {
         AccountLifecycleEventPayload payload = AccountLifecycleEventPayload.from(registered);
         acknowledge(registration.accountId(), payload.bindingHash(), EventTypes.USER_PROFILE_READY, "NORMAL",
                 registered.aggregateVersion(), 1L);
-        outboxRepository.save(registered.published());
+        var claimed = outboxRepository
+                .claimPublishable("identity-test", Instant.now().plusSeconds(1), java.time.Duration.ofSeconds(30), 1)
+                .get(0);
+        assertThat(claimed.eventId()).isEqualTo(registered.eventId());
+        assertThat(outboxRepository.finishClaim("identity-test", claimed.published())).isTrue();
         return lifecycleService.registrationStatus(registrationId);
     }
 

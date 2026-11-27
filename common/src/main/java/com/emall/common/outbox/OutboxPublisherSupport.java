@@ -15,19 +15,15 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ArrayList;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.kafka.core.KafkaTemplate;
 
 public abstract class OutboxPublisherSupport {
-    private final Logger log;
     private final OutboxRepository outboxRepository;
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
     private final String serviceName;
     private final String topic;
-    private final String ownerId;
     private final BusinessMetrics businessMetrics;
     private final ShardRoutingOperations shardRoutingOperations;
     private final String scanLogicalTable;
@@ -50,13 +46,11 @@ public abstract class OutboxPublisherSupport {
     protected OutboxPublisherSupport(OutboxRepository outboxRepository, KafkaTemplate<String, String> kafkaTemplate,
             ObjectMapper objectMapper, String serviceName, String topic, DistributedTaskLock taskLock,
             BusinessMetrics businessMetrics, ShardRoutingOperations shardRoutingOperations, String scanLogicalTable) {
-        this.log = LoggerFactory.getLogger(getClass());
         this.outboxRepository = outboxRepository;
         this.kafkaTemplate = kafkaTemplate;
         this.objectMapper = objectMapper;
         this.serviceName = serviceName;
         this.topic = topic;
-        this.ownerId = serviceName + "-" + UUID.randomUUID();
         this.businessMetrics = businessMetrics;
         this.shardRoutingOperations = shardRoutingOperations;
         this.scanLogicalTable = scanLogicalTable;
@@ -82,30 +76,40 @@ public abstract class OutboxPublisherSupport {
     }
 
     private int rescheduleFailedAcrossBoundedShards(int limit) {
-        int shardCount = shardRoutingOperations.physicalShardCount(scanLogicalTable);
+        List<String> keys = shardRoutingOperations.writablePhysicalKeys(scanLogicalTable);
+        int shardCount = keys.size();
+        if (shardCount == 0) {
+            return 0;
+        }
         int shardsToScan = Math.min(shardCount, 8);
         int perShardLimit = Math.max(1, (int) Math.ceil((double) limit / shardsToScan));
         int rescheduled = 0;
         for (int offset = 0; offset < shardsToScan && rescheduled < limit; offset++) {
             int shardIndex = Math.floorMod(nextShard.getAndIncrement(), shardCount);
             int remaining = limit - rescheduled;
-            rescheduled += shardRoutingOperations.executePhysicalShard(scanLogicalTable, shardIndex,
-                    () -> outboxRepository.rescheduleFailed(Instant.now(), Math.min(perShardLimit, remaining)));
+            rescheduled += shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, keys.get(shardIndex),
+                    () -> outboxRepository.rescheduleFailed(Instant.now(), Math.min(perShardLimit, remaining)), 0);
         }
         return rescheduled;
     }
 
     private List<RoutedOutboxEvent> claimAcrossShards(int limit) {
-        int shardCount = shardRoutingOperations.physicalShardCount(scanLogicalTable);
+        List<String> keys = shardRoutingOperations.writablePhysicalKeys(scanLogicalTable);
+        int shardCount = keys.size();
+        if (shardCount == 0) {
+            return List.of();
+        }
         int shardsToScan = Math.min(shardCount, 8);
         int perShardLimit = Math.max(1, (int) Math.ceil((double) limit / shardsToScan));
         List<RoutedOutboxEvent> claimed = new ArrayList<>(limit);
         for (int offset = 0; offset < shardsToScan && claimed.size() < limit; offset++) {
             int shardIndex = Math.floorMod(nextShard.getAndIncrement(), shardCount);
-            List<OutboxEvent> events = shardRoutingOperations.executePhysicalShard(scanLogicalTable, shardIndex,
-                    () -> outboxRepository.claimPublishable(ownerId, Instant.now(), claimLeaseTtl, perShardLimit));
-            events.stream().limit(limit - claimed.size()).map(event -> new RoutedOutboxEvent(shardIndex, event))
-                    .forEach(claimed::add);
+            String key = keys.get(shardIndex);
+            String token = UUID.randomUUID().toString();
+            int remaining = Math.min(limit - claimed.size(), perShardLimit);
+            List<OutboxEvent> events = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, key,
+                    () -> outboxRepository.claimPublishable(token, Instant.now(), claimLeaseTtl, remaining), List.of());
+            events.stream().map(event -> new RoutedOutboxEvent(key, token, event)).forEach(claimed::add);
         }
         return List.copyOf(claimed);
     }
@@ -114,26 +118,19 @@ public abstract class OutboxPublisherSupport {
         OutboxEvent event = routedEvent.event();
         try {
             EventContractRegistry.validate(event);
+        } catch (IllegalArgumentException ex) {
+            finish(routedEvent, event.dead("CONTRACT_INVALID", ex.getMessage()));
+            return CompletableFuture.completedFuture(false);
+        }
+        try {
             CompletableFuture<SendResult<String, String>> send =
                     kafkaTemplate.send(topic, event.aggregateId(), serialize(event));
-            return send.thenApply(result -> {
-                log.info("publish {} outbox event type={} aggregateType={} aggregateId={}", serviceName,
-                        event.eventType(), event.aggregateType(), event.aggregateId());
-                saveInOriginShard(routedEvent.shardIndex(), event.published());
-                businessMetrics.increment(BusinessMetricNames.OUTBOX_PUBLISHED, "service", serviceName, "topic", topic);
-                return true;
-            }).exceptionally(error -> {
-                saveInOriginShard(routedEvent.shardIndex(), failedEvent(event, error));
-                businessMetrics.increment(BusinessMetricNames.OUTBOX_FAILED, "service", serviceName, "topic", topic);
-                return false;
+            return send.handle((result, error) -> {
+                boolean won = finish(routedEvent, error == null ? event.published() : failedEvent(event, error));
+                return won && error == null;
             });
-        } catch (IllegalArgumentException ex) {
-            saveInOriginShard(routedEvent.shardIndex(), event.dead("CONTRACT_INVALID", ex.getMessage()));
-            businessMetrics.increment(BusinessMetricNames.OUTBOX_FAILED, "service", serviceName, "topic", topic);
-            return CompletableFuture.completedFuture(false);
-        } catch (JsonProcessingException ex) {
-            saveInOriginShard(routedEvent.shardIndex(), failedEvent(event, ex));
-            businessMetrics.increment(BusinessMetricNames.OUTBOX_FAILED, "service", serviceName, "topic", topic);
+        } catch (JsonProcessingException | RuntimeException ex) {
+            finish(routedEvent, failedEvent(event, ex));
             return CompletableFuture.completedFuture(false);
         }
     }
@@ -160,13 +157,18 @@ public abstract class OutboxPublisherSupport {
         return objectMapper.writeValueAsString(event);
     }
 
-    private void saveInOriginShard(int shardIndex, OutboxEvent event) {
-        shardRoutingOperations.executePhysicalShard(scanLogicalTable, shardIndex, () -> {
-            outboxRepository.save(event);
-            return null;
-        });
+    private boolean finish(RoutedOutboxEvent routed, OutboxEvent outcome) {
+        boolean won = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, routed.key(),
+                () -> outboxRepository.finishClaim(routed.token(), outcome), false);
+        String metric = !won
+                ? "emall.outbox.claim.lost"
+                : outcome.status() == com.emall.common.event.OutboxStatus.PUBLISHED
+                        ? BusinessMetricNames.OUTBOX_PUBLISHED
+                        : BusinessMetricNames.OUTBOX_FAILED;
+        businessMetrics.increment(metric, "service", serviceName, "topic", topic);
+        return won;
     }
 
-    private record RoutedOutboxEvent(int shardIndex, OutboxEvent event) {
+    private record RoutedOutboxEvent(String key, String token, OutboxEvent event) {
     }
 }

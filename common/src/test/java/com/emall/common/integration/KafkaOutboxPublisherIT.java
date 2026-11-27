@@ -19,8 +19,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -123,17 +121,8 @@ class KafkaOutboxPublisherIT {
     }
 
     private static final class TestOutboxRepository extends InMemoryOutboxRepositorySupport {
-        private final ConcurrentMap<String, OutboxEvent> events = new ConcurrentHashMap<>();
-
-        @Override
-        public OutboxEvent save(OutboxEvent event) {
-            OutboxEvent persisted = super.save(event);
-            events.put(persisted.eventId(), persisted);
-            return persisted;
-        }
-
         private OutboxEvent event(String eventId) {
-            return events.get(eventId);
+            return findEvent(eventId);
         }
     }
 }

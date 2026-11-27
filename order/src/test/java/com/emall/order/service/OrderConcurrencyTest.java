@@ -69,7 +69,7 @@ class OrderConcurrencyTest {
             }
             claimed.forEach(event -> {
                 drained.add(event);
-                repository.save(event.published());
+                assertThat(repository.finishClaim(event.claimedBy(), event.published())).isTrue();
             });
         }
     }

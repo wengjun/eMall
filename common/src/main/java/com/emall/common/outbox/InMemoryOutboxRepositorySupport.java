@@ -16,14 +16,17 @@ public abstract class InMemoryOutboxRepositorySupport implements OutboxRepositor
 
     @Override
     public OutboxEvent save(OutboxEvent event) {
+        if (event.status() != OutboxStatus.NEW) {
+            throw new IllegalArgumentException("only new events may be appended");
+        }
         AtomicBox<OutboxEvent> saved = new AtomicBox<>();
         events.compute(event.eventId(), (eventId, existing) -> {
-            if (existing != null && event.status() == OutboxStatus.NEW) {
+            if (existing != null) {
                 saved.set(existing);
                 return existing;
             }
             OutboxEvent persisted = event;
-            if (event.aggregateVersion() <= 0 && event.status() == OutboxStatus.NEW) {
+            if (event.aggregateVersion() <= 0) {
                 String aggregateKey = event.aggregateType() + ':' + event.aggregateId();
                 long version =
                         aggregateVersions.computeIfAbsent(aggregateKey, ignored -> new AtomicLong()).incrementAndGet();
@@ -44,6 +47,24 @@ public abstract class InMemoryOutboxRepositorySupport implements OutboxRepositor
     }
 
     @Override
+    public boolean finishClaim(String token, OutboxEvent outcome) {
+        OutboxRepository.requireOutcome(token, outcome);
+        AtomicBox<Boolean> won = new AtomicBox<>();
+        events.computeIfPresent(outcome.eventId(), (id, existing) -> {
+            if (existing.status() == OutboxStatus.PROCESSING && token.equals(existing.claimedBy())) {
+                won.set(true);
+                return outcome;
+            }
+            return existing;
+        });
+        return Boolean.TRUE.equals(won.value());
+    }
+
+    protected OutboxEvent findEvent(String id) {
+        return events.get(id);
+    }
+
+    @Override
     public List<OutboxEvent> findPublishable(Instant now, int limit) {
         return events.values().stream().filter(event -> publishable(event, now)).filter(this::isAggregateHead)
                 .sorted(Comparator.comparing(OutboxEvent::createdAt)).limit(limit).toList();
@@ -53,8 +74,8 @@ public abstract class InMemoryOutboxRepositorySupport implements OutboxRepositor
     public int rescheduleFailed(Instant now, int limit) {
         List<OutboxEvent> failedEvents = events.values().stream().filter(event -> event.status() == OutboxStatus.FAILED)
                 .sorted(Comparator.comparing(OutboxEvent::createdAt)).limit(limit).toList();
-        failedEvents.forEach(event -> events.put(event.eventId(), event.readyForRetry(now)));
-        return failedEvents.size();
+        return (int) failedEvents.stream()
+                .filter(event -> events.replace(event.eventId(), event, event.readyForRetry(now))).count();
     }
 
     private List<OutboxEvent> claimOne(String eventId, String ownerId, Instant claimedUntil, Instant now) {
