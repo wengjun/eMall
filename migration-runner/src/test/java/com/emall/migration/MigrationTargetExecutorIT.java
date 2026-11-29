@@ -76,6 +76,29 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void isolatedCanaryMigratesShardZeroWithoutTouchingTheBaseDatabase() throws SQLException {
+        try (var root = DriverManager.getConnection(url, "root", password); var sql = root.createStatement()) {
+            sql.execute("CREATE DATABASE emall_user_00");
+            sql.execute("GRANT ALL PRIVILEGES ON emall_user_00.* TO 'migration_user'@'%'");
+            var properties = new MigrationRunnerProperties();
+            properties.setService("user");
+            properties.setDatabaseShardCount(8);
+            properties.setJdbcUrlTemplate(url.replace("/emall_user", "/{database}"));
+            properties.setUsername(user);
+            properties.setPassword(password);
+            properties.setLocations(List.of("classpath:db/migration"));
+            properties.setHistoryTable("canary_migration_history");
+            executor.execute(properties.expandTargets().get(0));
+            try (var rows = sql.executeQuery("SELECT table_schema FROM information_schema.tables "
+                    + "WHERE table_name='canary_migration_history'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("emall_user_00");
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    @Test
     void upgradesPopulatedOrderAndPaymentTablesWithoutSilentlyAcceptingDrift() throws SQLException {
         try (Connection connection = connection(); Statement sql = connection.createStatement()) {
             try {
@@ -122,6 +145,33 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void provisionedMigrationAccountsCanOnlyUseTheirOwnServiceDatabase() throws Exception {
+        var services = List.of("routing", "user", "product", "inventory", "order", "payment", "identity", "risk");
+        String script = Files.readString(Path.of("../ops/mysql/init/01-create-databases.sql"));
+        try (var root = DriverManager.getConnection(url + (url.contains("?") ? "&" : "?") + "allowMultiQueries=true",
+                "root", password); var sql = root.createStatement()) {
+            sql.execute(script);
+            while (sql.getMoreResults() || sql.getUpdateCount() != -1) {
+                // Consume all results so later bootstrap errors cannot be mistaken for success.
+            }
+        }
+        for (String service : services) {
+            try (var account = DriverManager.getConnection(url.replace("/emall_user", "/emall_" + service),
+                    service + "_migration", "local-migration-only"); var sql = account.createStatement()) {
+                sql.execute("CREATE TABLE migration_scope_probe(id BIGINT PRIMARY KEY)");
+                sql.execute("DROP TABLE migration_scope_probe");
+                for (String other : services) {
+                    if (!service.equals(other)) {
+                        assertThatThrownBy(() -> sql.execute("USE emall_" + other))
+                                .as("%s cannot use %s", service, other).isInstanceOfSatisfying(SQLException.class,
+                                        e -> assertThat(e.getErrorCode()).isEqualTo(1044));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void interruptedPaymentIndexUpgradeRejectsDuplicatesAndCanResume() throws SQLException {
         try (var db = connection(); var sql = db.createStatement()) {
             try {
@@ -151,6 +201,91 @@ class MigrationTargetExecutorIT {
             } finally {
                 sql.execute("DROP TABLE IF EXISTS payment_order_07, payment_order");
             }
+        }
+    }
+
+    @Test
+    void upgradesAnExistingStatementShardAndPreservesPendingWork() throws SQLException {
+        try (var db = connection(); var sql = db.createStatement()) {
+            try {
+                sql.execute("CREATE TABLE payment_channel_statement(statement_id BIGINT PRIMARY KEY,"
+                        + " reconciled BOOLEAN NOT NULL)");
+                sql.execute("CREATE TABLE payment_channel_statement_00 LIKE payment_channel_statement");
+                sql.execute("INSERT INTO payment_channel_statement_00 VALUES (7,FALSE)");
+                sql.execute("ALTER TABLE payment_channel_statement ADD reconcile_attempt BIGINT NOT NULL DEFAULT 0,"
+                        + " ADD review_required BOOLEAN NOT NULL DEFAULT FALSE,"
+                        + " ADD next_attempt_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+                        + " ADD INDEX idx_statement_due(reconciled, review_required, next_attempt_at, statement_id)");
+                var template = PhysicalTableSchema.inspect(db, "payment_channel_statement");
+                template.ensure(db, "payment_channel_statement", "payment_channel_statement_00");
+                template.ensure(db, "payment_channel_statement", "payment_channel_statement_00");
+                try (var rows = sql.executeQuery("SELECT statement_id FROM payment_channel_statement_00 WHERE "
+                        + "reconciled=FALSE AND review_required=FALSE AND reconcile_attempt=0"
+                        + " AND next_attempt_at<=CURRENT_TIMESTAMP(6)")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(7);
+                }
+            } finally {
+                sql.execute("DROP TABLE IF EXISTS payment_channel_statement_00, payment_channel_statement");
+            }
+        }
+    }
+
+    @Test
+    void upgradesPopulatedV6AndV7UserShardsWithoutInventingErasureReceipts() throws Exception {
+        try (var admin = DriverManager.getConnection(url, "root", password); var sql = admin.createStatement()) {
+            sql.execute("CREATE DATABASE emall_user_01");
+            sql.execute("GRANT ALL PRIVILEGES ON emall_user_01.* TO 'migration_user'@'%'");
+        }
+        String shardUrl = url.replace("/emall_user", "/emall_user_01");
+        String location = "filesystem:" + Path.of("../user/src/main/resources/db/migration").toRealPath();
+        var plan = new MigrationRunnerProperties();
+        plan.setService("user");
+        plan.setDatabaseShardCount(8);
+        plan.setShards(List.of(1));
+        plan.setDefaultTableShardCount(2);
+        plan.setCreatePhysicalTables(true);
+        plan.setJdbcUrlTemplate(url.replace("/emall_user", "/{database}"));
+        plan.setUsername(user);
+        plan.setPassword(password);
+        plan.setLocations(List.of(location));
+        var target = plan.expandTargets().get(0);
+        assertThat(target.jdbcUrl()).isEqualTo(shardUrl);
+        try (var db = DriverManager.getConnection(shardUrl, user, password); var sql = db.createStatement()) {
+            Flyway.configure().dataSource(shardUrl, user, password).locations(location).target("6").load().migrate();
+            sql.execute("CREATE TABLE user_account_00 LIKE user_account");
+            String insert = " (user_id,mobile,nickname,status,created_at,updated_at) "
+                    + "VALUES (1,'old','old','CLOSED',NOW(6),NOW(6))";
+            sql.execute("INSERT INTO user_account_00" + insert);
+            Flyway.configure().dataSource(shardUrl, user, password).locations(location).target("7").load().migrate();
+            sql.execute("CREATE TABLE user_account_01 LIKE user_account");
+            sql.execute("INSERT INTO user_account_01" + insert);
+            sql.execute("UPDATE user_account_01 SET release_completed=TRUE WHERE user_id=1");
+            sql.execute("INSERT INTO user_account_01 (user_id,mobile,nickname,status,created_at,updated_at,"
+                    + "release_lookup_hash,release_due_at) VALUES (2,'pending','pending','CLOSED',NOW(6),NOW(6),"
+                    + "REPEAT('a',64),'2024-01-02 00:00:00')");
+            executor.execute(target);
+            executor.execute(target);
+            for (String table : List.of("user_account_00", "user_account_01")) {
+                var schema = PhysicalTableSchema.inspect(db, table);
+                assertThat(schema).isEqualTo(PhysicalTableSchema.inspect(db, "user_account"));
+                try (var row = sql.executeQuery("SELECT release_completed,release_proof,release_claim_token FROM "
+                        + table + " WHERE user_id=1")) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getBoolean(1)).isEqualTo(table.endsWith("01"));
+                    assertThat(row.getString(2)).isNull();
+                    assertThat(row.getString(3)).isNull();
+                }
+            }
+            String pending = "SELECT release_lookup_hash FROM user_account_01 WHERE user_id=2 "
+                    + "AND release_due_at='2024-01-02 00:00:00' AND release_completed=FALSE AND release_proof IS NULL";
+            try (var row = sql.executeQuery(pending)) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("a".repeat(64));
+            }
+            sql.execute("ALTER TABLE user_account_01 MODIFY release_proof VARCHAR(127) NULL");
+            assertThatThrownBy(() -> executor.execute(target)).isInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("column drift on user_account_01.release_proof");
         }
     }
 
