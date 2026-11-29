@@ -100,12 +100,20 @@ abstract class PaymentConsumerTransactionContract {
 
     @BeforeEach
     void configurePersistence() throws Exception {
-        DataSource dataSource = dataSource();
-        jdbc = new JdbcTemplate(dataSource);
+        attachPersistence();
         for (String table : List.of("processed_message", "consumed_aggregate_version", "order_record", "outbox_event",
                 "outbox_aggregate_sequence", "order_payment_confirmation")) {
             jdbc.update("DELETE FROM " + table);
         }
+        Instant now = Instant.now();
+        orders.save(new Order(ORDER_ID, "payment-contract", USER_ID, 30001L, 1, OrderClientType.WEB, "browser", "web",
+                new BigDecimal("99.00"), new BigDecimal("99.00"), BigDecimal.ZERO, new BigDecimal("99.00"), "CNY", 1L,
+                null, "reservation-1", OrderStatus.CREATED, null, now, now));
+    }
+
+    final void attachPersistence() throws Exception {
+        DataSource dataSource = dataSource();
+        jdbc = new JdbcTemplate(dataSource);
         transactionManager = new DataSourceTransactionManager(dataSource);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.addMapper(OrderMapper.class);
@@ -134,10 +142,31 @@ abstract class PaymentConsumerTransactionContract {
         when(inventory.cancelReservation(anyString(), anyLong()))
                 .thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
         service = newService();
-        Instant now = Instant.now();
-        orders.save(new Order(ORDER_ID, "payment-contract", USER_ID, 30001L, 1, OrderClientType.WEB, "browser", "web",
-                new BigDecimal("99.00"), new BigDecimal("99.00"), BigDecimal.ZERO, new BigDecimal("99.00"), "CNY", 1L,
-                null, "reservation-1", OrderStatus.CREATED, null, now, now));
+    }
+
+    final void consumeWithReceiptHook(String payload, Runnable hook) throws Exception {
+        doAnswer(call -> {
+            call.callRealMethod();
+            hook.run();
+            return null;
+        }).when(processed).markProcessed(anyString());
+        consumer(service).onPaymentEvent(payload);
+    }
+
+    final void verifyCrashRecovery(String payload, boolean committed) throws Exception {
+        assertThat(currentOrder().status()).isEqualTo(committed ? OrderStatus.PENDING_RETRY : OrderStatus.CREATED);
+        for (String table : List.of("processed_message", "consumed_aggregate_version", "order_payment_confirmation")) {
+            assertThat(count(table)).as(table).isEqualTo(committed ? 1 : 0);
+        }
+        assertThat(count("outbox_event")).isZero();
+        consumer(service).onPaymentEvent(payload);
+        consumer(newService()).onPaymentEvent(payload);
+        assertThat(messageStatus()).isEqualTo("PROCESSED");
+        assertThat(runRecovery(newService())).isOne();
+        assertThat(runRecovery(newService())).isZero();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(count("outbox_event")).isOne();
+        verify(inventory, times(1)).confirm("reservation-1");
     }
 
     @Test
@@ -366,7 +395,7 @@ abstract class PaymentConsumerTransactionContract {
         return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
     }
 
-    private String message() throws Exception {
+    final String message() throws Exception {
         PaymentEventPayload payload = new PaymentEventPayload(80001L, ORDER_ID, USER_ID, new BigDecimal("99.00"),
                 "SUCCEEDED", "CNY", "trade-1");
         return json.writeValueAsString(OutboxEvent.create("payment-contract", "Payment", "80001",

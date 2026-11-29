@@ -1,43 +1,57 @@
 package com.emall.order.messaging;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.emall.testsupport.MySqlContractDatabase;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
-import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.condition.EnabledIf;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.DockerClientFactory;
-import org.testcontainers.containers.MySQLContainer;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-@EnabledIf("dockerIsAvailable")
 class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
-    private static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4");
-    private static DataSource dataSource;
+    @TempDir
+    static Path work;
 
-    @BeforeAll
-    static void startDatabase() {
-        MYSQL.start();
-        dataSource = new DriverManagerDataSource(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
-        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
-    }
-
-    @AfterAll
-    static void stopDatabase() {
-        if (MYSQL.isRunning()) {
-            MYSQL.stop();
-        }
-    }
+    @RegisterExtension
+    static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, true);
 
     @Override
     protected DataSource dataSource() {
-        return dataSource;
+        return MYSQL.dataSource();
     }
 
-    static boolean dockerIsAvailable() {
-        boolean available = DockerClientFactory.instance().isDockerAvailable();
-        if (!available && Boolean.getBoolean("emall.integration.require-docker")) {
-            throw new IllegalStateException("Docker is required for production integration tests");
+    @ParameterizedTest(name = "lost consumer, commit durable = {0}")
+    @ValueSource(booleans = {false, true})
+    void abruptExitAndRedeliveryOnEitherSideOfCommit(boolean committed, @TempDir Path temp) throws Exception {
+        String payload = message();
+        Files.writeString(temp.resolve("event.json"), payload);
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        Path args = temp.resolve("classpath.args");
+        Files.writeString(args, "-cp\n\"" + classpath.replace('\\', '/') + "\"\n");
+        var command = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "@" + args,
+                PaymentConsumerProcess.class.getName(), temp.toString(), String.valueOf(committed));
+        var db = MYSQL.dataSource();
+        command.environment().put("CONTRACT_DB_URL", db.getUrl());
+        command.environment().put("CONTRACT_DB_USER", db.getUsername());
+        command.environment().put("CONTRACT_DB_PASSWORD", db.getPassword());
+        Path log = temp.resolve("child.log");
+        var child = command.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            Path reached = temp.resolve("reached");
+            while (child.isAlive() && !Files.exists(reached) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(Files.exists(reached) && child.isAlive()).as("Commit checkpoint: %s", Files.readString(log))
+                    .isTrue();
+        } finally {
+            child.destroyForcibly();
+            assertThat(child.waitFor(15, TimeUnit.SECONDS)).as("Consumer process exited").isTrue();
         }
-        return available;
+        verifyCrashRecovery(payload, committed);
     }
 }
