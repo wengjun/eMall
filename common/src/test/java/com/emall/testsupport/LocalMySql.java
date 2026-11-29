@@ -34,6 +34,13 @@ public final class LocalMySql implements AutoCloseable {
     }
 
     public void start() throws Exception {
+        start(0);
+    }
+
+    public void start(int replicationServerId) throws Exception {
+        if (replicationServerId < 0 || server != null) {
+            throw new IllegalStateException("invalid server ID or already started");
+        }
         Process init = launch("init.log", "--initialize-insecure");
         try {
             if (!init.waitFor(90, TimeUnit.SECONDS) || init.exitValue() != 0) {
@@ -49,15 +56,21 @@ public final class LocalMySql implements AutoCloseable {
         url = "jdbc:mysql://127.0.0.1:" + port + "/" + database + "?sslMode=DISABLED&allowPublicKeyRetrieval=true"
                 + "&connectTimeout=1500&socketTimeout=10000";
         Path bootstrap = work.resolve("bootstrap.sql");
-        Files.writeString(bootstrap, """
+        String localBootstrap = replicationServerId > 0 ? "SET SESSION sql_log_bin=0;\n" : "";
+        Files.writeString(bootstrap, localBootstrap + """
                 ALTER USER 'root'@'localhost' IDENTIFIED BY '%1$s';
                 CREATE DATABASE `%2$s`;
                 CREATE USER '%3$s'@'%%' IDENTIFIED BY '%1$s';
                 GRANT ALL PRIVILEGES ON `%2$s`.* TO '%3$s'@'%%';
                 """.formatted(password, database, username));
         try {
-            server = launch("server.log", "--port=" + port, "--bind-address=127.0.0.1", "--mysqlx=OFF",
-                    "--init-file=" + bootstrap.toAbsolutePath());
+            var flags = new ArrayList<>(List.of("--port=" + port, "--bind-address=127.0.0.1", "--mysqlx=OFF",
+                    "--init-file=" + bootstrap.toAbsolutePath()));
+            if (replicationServerId > 0) {
+                flags.addAll(List.of("--server-id=" + replicationServerId, "--gtid-mode=ON",
+                        "--enforce-gtid-consistency=ON", "--relay-log=contract-relay"));
+            }
+            server = launch("server.log", flags.toArray(String[]::new));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
             while (server.isAlive() && System.nanoTime() < deadline) {
                 try (var db = DriverManager.getConnection(url, username, password);
@@ -92,6 +105,10 @@ public final class LocalMySql implements AutoCloseable {
                 "--local-infile=OFF", "--secure-file-priv=NULL", "--log-error=" + work.resolve(log).toAbsolutePath()));
         if (!System.getProperty("os.name").startsWith("Windows")) {
             command.add("--socket=" + work.resolve("private.sock").toAbsolutePath());
+        } else {
+            // Own the server PID, not a monitor that can exit while InnoDB still holds the
+            // temporary files.
+            command.add("--no-monitor");
         }
         command.addAll(List.of(flags));
         return new ProcessBuilder(command).directory(work.toFile()).redirectErrorStream(true)

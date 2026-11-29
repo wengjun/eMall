@@ -35,11 +35,11 @@ public class ShardRouteService implements ShardRouteDirectory {
         this.clock = clock;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     @Override
     public Optional<ShardRouteRecord> resolve(String namespace, String lookupHash) {
         validate(namespace, lookupHash);
-        ShardRouteEntity entity = mapper.selectById(routeId(namespace, lookupHash));
+        var entity = observed(routeId(namespace, lookupHash));
         if (entity == null || expired(entity)) {
             return Optional.empty();
         }
@@ -74,7 +74,7 @@ public class ShardRouteService implements ShardRouteDirectory {
         Instant normalizedExpiration = databasePrecision(expiresAt);
         String routeId = routeId(namespace, lookupHash);
         for (int attempt = 0; attempt < MAXIMUM_CAS_ATTEMPTS; attempt++) {
-            ShardRouteEntity current = mapper.selectById(routeId);
+            ShardRouteEntity current = observed(routeId);
             if (current == null) {
                 Instant now = databasePrecision(clock.instant());
                 ShardRouteEntity created =
@@ -165,22 +165,35 @@ public class ShardRouteService implements ShardRouteDirectory {
         return mapper.mobileOwnerErased(owner);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     @Override
     public ShardRoutePage scan(String cursor, int limit) {
         int boundedLimit = Math.max(1, Math.min(limit, 1000));
         LocalDateTime now = databaseTime(clock.instant());
-        QueryWrapper<ShardRouteEntity> query = new QueryWrapper<ShardRouteEntity>()
-                .and(active -> active.isNull("expires_at").or().gt("expires_at", now)).orderByAsc("route_id")
-                .last("LIMIT " + (boundedLimit + 1));
-        if (cursor != null && !cursor.isBlank()) {
-            query.gt("route_id", cursor);
+        var rows = mapper.observePage(cursor == null || cursor.isBlank() ? null : cursor, now, boundedLimit + 1);
+        if (rows.isEmpty()) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "route scan requires a writable database");
         }
-        List<ShardRouteEntity> entities = mapper.selectList(query);
-        boolean hasMore = entities.size() > boundedLimit;
-        List<ShardRouteEntity> page = hasMore ? entities.subList(0, boundedLimit) : entities;
+        rows.forEach(this::requireWriter);
+        if (rows.get(0).getRouteId() == null) {
+            return new ShardRoutePage(List.of(), null);
+        }
+        boolean hasMore = rows.size() > boundedLimit;
+        var page = hasMore ? rows.subList(0, boundedLimit) : rows;
         String nextCursor = hasMore ? page.get(page.size() - 1).getRouteId() : null;
         return new ShardRoutePage(page.stream().map(this::toDomain).toList(), nextCursor);
+    }
+
+    private ShardRouteEntity observed(String id) {
+        var observation = mapper.observe(id);
+        requireWriter(observation);
+        return observation.getRouteId() == null ? null : observation;
+    }
+
+    private void requireWriter(ShardRouteMapper.RouteObservation observation) {
+        if (observation == null || !Boolean.TRUE.equals(observation.getWritable())) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "route lookup requires a writable database");
+        }
     }
 
     private ShardRouteEntity entity(String routeId, String namespace, String lookupHash, long shardKey, long version,

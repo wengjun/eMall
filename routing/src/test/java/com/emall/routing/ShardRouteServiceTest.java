@@ -21,9 +21,24 @@ class ShardRouteServiceTest {
     private static final Instant NOW = Instant.parse("2026-07-15T10:00:00Z");
 
     @Test
+    void missingRoleEvidenceIsNotAnAbsentRouteOrACompletedScan() {
+        var mapper = mock(ShardRouteMapper.class);
+        var unproven = new ShardRouteMapper.RouteObservation();
+        unproven.setRouteId("order-id:" + HASH);
+        when(mapper.observe(unproven.getRouteId())).thenReturn(unproven);
+        var service = service(mapper);
+        assertThatThrownBy(() -> service.resolve("order-id", HASH)).isInstanceOf(BusinessException.class)
+                .hasMessageContaining("writable database");
+        assertThatThrownBy(() -> service.scan(null, 1)).isInstanceOf(BusinessException.class)
+                .hasMessageContaining("writable database");
+    }
+
+    @Test
     void createsAVersionedAuthoritativeRoute() {
         ShardRouteMapper mapper = mock(ShardRouteMapper.class);
-        when(mapper.selectById("order-id:" + HASH)).thenReturn(null);
+        var absent = new ShardRouteMapper.RouteObservation();
+        absent.setWritable(true);
+        when(mapper.observe("order-id:" + HASH)).thenReturn(absent);
         ShardRouteService service = service(mapper);
 
         var route = service.bind("order-id", HASH, 2001L, null, true);
@@ -36,7 +51,7 @@ class ShardRouteServiceTest {
     @Test
     void rejectsUniqueRouteOwnershipChanges() {
         ShardRouteMapper mapper = mock(ShardRouteMapper.class);
-        when(mapper.selectById("order-id:" + HASH)).thenReturn(entity(2001L, 4L));
+        when(mapper.observe("order-id:" + HASH)).thenReturn(entity(2001L, 4L));
         ShardRouteService service = service(mapper);
 
         assertThatThrownBy(() -> service.bind("order-id", HASH, 3001L, null, true))
@@ -46,7 +61,7 @@ class ShardRouteServiceTest {
     @Test
     void advancesVersionWithDatabaseCompareAndSet() {
         ShardRouteMapper mapper = mock(ShardRouteMapper.class);
-        when(mapper.selectById("order-id:" + HASH)).thenReturn(entity(2001L, 4L));
+        when(mapper.observe("order-id:" + HASH)).thenReturn(entity(2001L, 4L));
         when(mapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
         ShardRouteService service = service(mapper);
 
@@ -59,8 +74,9 @@ class ShardRouteServiceTest {
         return new ShardRouteService(mapper, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
-    private ShardRouteEntity entity(long shardKey, long version) {
-        ShardRouteEntity entity = new ShardRouteEntity();
+    private ShardRouteMapper.RouteObservation entity(long shardKey, long version) {
+        var entity = new ShardRouteMapper.RouteObservation();
+        entity.setWritable(true);
         entity.setRouteId("order-id:" + HASH);
         entity.setNamespace("order-id");
         entity.setLookupHash(HASH);

@@ -1,13 +1,45 @@
 package com.emall.routing;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import java.time.LocalDateTime;
+import java.util.List;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
 @Mapper
 public interface ShardRouteMapper extends BaseMapper<ShardRouteEntity> {
+    // A left join retains the server role even for absent keys and empty pages.
+    String ROLE = """
+            (SELECT <choose><when test="_databaseId == 'H2'">TRUE</when>
+            <otherwise>NOT (@@GLOBAL.read_only OR @@GLOBAL.super_read_only)</otherwise></choose> AS writable) role_state
+            """;
+
+    @Select("<script>SELECT role_state.writable, r.* FROM " + ROLE + """
+            LEFT JOIN global_shard_route r ON role_state.writable = TRUE AND r.route_id = #{id}
+            </script>
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    RouteObservation observe(@Param("id") String id);
+
+    @Select("<script>SELECT role_state.writable, r.* FROM " + ROLE + """
+            LEFT JOIN (SELECT * FROM global_shard_route WHERE (expires_at IS NULL OR expires_at &gt; #{now})
+            <if test="cursor != null and cursor != ''"> AND route_id &gt; #{cursor}</if>
+            ORDER BY route_id LIMIT #{limit}) r ON role_state.writable = TRUE ORDER BY r.route_id
+            </script>
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    List<RouteObservation> observePage(@Param("cursor") String cursor, @Param("now") LocalDateTime now,
+            @Param("limit") int limit);
+
+    @lombok.Getter
+    @lombok.Setter
+    class RouteObservation extends ShardRouteEntity {
+        private Boolean writable;
+    }
+
     @Insert("""
             INSERT INTO user_mobile_owner_fence (user_id, erased) VALUES (#{owner}, FALSE)
             ON DUPLICATE KEY UPDATE user_id = #{owner}

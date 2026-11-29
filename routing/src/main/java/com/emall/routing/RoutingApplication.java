@@ -7,6 +7,11 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 @MapperScan("com.emall.routing")
 @SpringBootApplication
 public class RoutingApplication {
+    @org.springframework.context.annotation.Bean
+    org.apache.ibatis.mapping.DatabaseIdProvider routingDatabaseIdProvider() {
+        return new org.apache.ibatis.mapping.VendorDatabaseIdProvider();
+    }
+
     public static void main(String[] args) throws java.io.IOException {
         if (args.length > 0 && ("repair-placement".equals(args[0]) || "enroll-witness".equals(args[0])
                 || "attach-witness-layout".equals(args[0]))) {
