@@ -27,7 +27,7 @@ metadata:
     {{- include "emall.labels" . | nindent 4 }}
 data:
   EMALL_KUBERNETES_NAMESPACE: {{ .Release.Namespace | quote }}
-  {{- range $key, $value := .Values.global.env }}
+  {{- range $key, $value := omit .Values.global.env "EMALL_RPC_PROTOCOL" "EMALL_DUBBO_REGISTRY_ADDRESS" "EMALL_DUBBO_PORT" }}
   {{- if hasPrefix "EMALL_ROUTING_WITNESS_" (upper $key) }}
   {{- fail "routing witness credentials must not be placed in the shared environment" }}
   {{- end }}

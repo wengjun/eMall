@@ -148,6 +148,12 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- if has .name (list "inventory" "order" "payment") }}
+            {{- range $key := list "EMALL_RPC_PROTOCOL" "EMALL_DUBBO_REGISTRY_ADDRESS" "EMALL_DUBBO_PORT" }}
+            - name: {{ $key }}
+              value: {{ required (printf "set global.env.%s for transaction RPC" $key) (index $.Values.global.env $key) | quote }}
+            {{- end }}
+            {{- end }}
             {{- if or (eq .name "order") (eq .name "payment") }}
             {{- range $key := list "EMALL_IDENTITY_URL" "EMALL_RISK_URL" }}
             - name: {{ $key }}

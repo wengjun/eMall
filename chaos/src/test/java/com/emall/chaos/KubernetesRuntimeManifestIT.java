@@ -17,6 +17,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.core.io.FileSystemResource;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
@@ -444,6 +448,58 @@ class KubernetesRuntimeManifestIT {
         var runtime = yamlMap(Files.readString(MANIFEST_DIR.resolve("external-secrets/runtime-secret.yml")));
         var entries = mapList(((Map<?, ?>) runtime.get("spec")).get("data"));
         assertThat(entries.stream().map(entry -> entry.get("secretKey"))).containsAll(required);
+    }
+
+    @Test
+    void enablesDubboOnlyOnWorkloadsWithMatchingSpringConfiguration() throws Exception {
+        var release = render();
+        assertThat(release.exitCode()).as(release.output()).isZero();
+        var configs = new LinkedHashMap<String, Map<String, Object>>();
+        var pods = new LinkedHashMap<String, Map<?, ?>>();
+        for (Object doc : yaml().loadAll(release.output())) {
+            if (!(doc instanceof Map<?, ?> resource)) {
+                continue;
+            }
+            String name = ((Map<?, ?>) resource.get("metadata")).get("name").toString();
+            if ("ConfigMap".equals(resource.get("kind"))) {
+                var data = new LinkedHashMap<String, Object>();
+                ((Map<?, ?>) resource.get("data")).forEach((key, value) -> data.put(key.toString(), value));
+                configs.put(name, data);
+            } else if ("Rollout".equals(resource.get("kind"))) {
+                var template = (Map<?, ?>) ((Map<?, ?>) resource.get("spec")).get("template");
+                pods.put(name, (Map<?, ?>) template.get("spec"));
+            }
+        }
+        assertThat(pods.keySet()).containsExactlyInAnyOrderElementsOf(ONLINE_SERVICES);
+        for (String service : ONLINE_SERVICES) {
+            var container = mapList(pods.get(service).get("containers")).get(0);
+            var env = new LinkedHashMap<String, Object>();
+            for (var ref : mapList(container.get("envFrom"))) {
+                if (ref.get("configMapRef") instanceof Map<?, ?> cm) {
+                    env.putAll(configs.get(cm.get("name").toString()));
+                }
+            }
+            for (var variable : mapList(container.get("env"))) {
+                if (variable.containsKey("value")) {
+                    env.put(variable.get("name").toString(), variable.get("value"));
+                }
+            }
+            var spring = new StandardEnvironment();
+            var sources = spring.getPropertySources();
+            sources.remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+            sources.remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+            sources.addFirst(new SystemEnvironmentPropertySource("rollout", env));
+            var config = REPOSITORY_ROOT.resolve(service).resolve("src/main/resources/application.yml");
+            new YamlPropertySourceLoader().load(service, new FileSystemResource(config)).forEach(sources::addLast);
+            if (Set.of("order", "inventory", "payment").contains(service)) {
+                assertThat(spring.getProperty("emall.rpc.protocol")).as(service).isEqualTo("dubbo");
+                assertThat(spring.getProperty("dubbo.protocol.port")).as(service).isEqualTo("20880");
+                assertThat(spring.getProperty("dubbo.registry.address")).as(service).startsWith("nacos://");
+            } else {
+                assertThat(spring.getProperty("emall.rpc.protocol", "http")).as(service).isEqualTo("http");
+                assertThat(env).as(service).doesNotContainKeys("EMALL_DUBBO_PORT", "EMALL_DUBBO_REGISTRY_ADDRESS");
+            }
+        }
     }
 
     private Path helmExecutable() {
