@@ -35,7 +35,7 @@ docker build --file Dockerfile.migration `
 
 每个 Job 只接收一个服务的凭据，先迁移一个金丝雀分片，再按有限并发分批执行并在批次间保留观测窗口。应用 Rollout 的
 init container 仅有读取自身 Job 状态的 RBAC 权限，因此某个服务迁移失败只会阻止该服务新 Pod 就绪，不会阻塞其他服务。
-修复后删除失败 Job 并使用同一不可变制品重建即可恢复；Flyway 历史表保证已成功分片不会重复执行。
+Flyway 脚本与物理分表 DDL 的 MySQL 会话均限制元数据锁及 InnoDB 行锁等待为 10 秒。这是每次等待锁的预算，不是整个 DDL 的执行时限。遇到错误 `1205`，先查阻塞事务、实际表结构及 Flyway 历史；一个脚本中较早的 MySQL DDL 可能已经提交。确认并处理部分变更后，必要时再审批修复该目标的历史记录。不要自动运行 `repair` 或把失败改为成功。按原不可变制品重建失败 Job，复核迁移、数据及应用放行结果；已成功分片不应重做。
 
 默认只允许向后兼容的 `EXPAND` 迁移。删除表、删除字段、重命名和截断必须在旧版本完全下线后切换到 `CONTRACT`，同时
 设置 `allowDestructiveChanges=true`、`minimumCompatibleVersion` 和审批单号；缺少任一门禁时执行器会拒绝运行。

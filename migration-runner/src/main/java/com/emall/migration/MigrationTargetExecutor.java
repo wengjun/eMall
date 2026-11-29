@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class MigrationTargetExecutor {
+    private static final String LOCK_BUDGET = "SET SESSION lock_wait_timeout=10, SESSION innodb_lock_wait_timeout=10";
     private static final Logger log = LoggerFactory.getLogger(MigrationTargetExecutor.class);
     private final MigrationScriptSafetyValidator safetyValidator = new MigrationScriptSafetyValidator();
 
@@ -26,9 +27,9 @@ public class MigrationTargetExecutor {
         }
         FluentConfiguration configuration =
                 Flyway.configure().dataSource(target.jdbcUrl(), target.username(), target.password())
-                        .locations(target.locations().toArray(String[]::new)).failOnMissingLocations(true)
-                        .validateMigrationNaming(true).validateOnMigrate(true).cleanDisabled(true)
-                        .table(target.historyTable()).baselineOnMigrate(target.baselineOnMigrate())
+                        .initSql(LOCK_BUDGET).locations(target.locations().toArray(String[]::new))
+                        .failOnMissingLocations(true).validateMigrationNaming(true).validateOnMigrate(true)
+                        .cleanDisabled(true).table(target.historyTable()).baselineOnMigrate(target.baselineOnMigrate())
                         .placeholders(Map.of("service", target.service(), "region", target.region(), "shard",
                                 Integer.toString(target.shard()), "operator", target.operator()));
         Flyway flyway = configuration.load();
@@ -49,7 +50,7 @@ public class MigrationTargetExecutor {
         try (Connection connection =
                 DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password());
                 Statement statement = connection.createStatement()) {
-            statement.execute("SET SESSION lock_wait_timeout = 10");
+            statement.execute(LOCK_BUDGET);
             if (target.inventoryV9WritersDrained()) {
                 log.info("Starting offline inventory conversion database={} approval={}", target.database(),
                         target.approvalReference());

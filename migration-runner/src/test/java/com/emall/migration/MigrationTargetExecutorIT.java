@@ -377,6 +377,85 @@ class MigrationTargetExecutorIT {
         }
     }
 
+    @Test
+    void logicalMigrationTimesOutOnServerMetadataLockAndCanRecoverAfterInspection(@TempDir Path scripts)
+            throws Exception {
+        String dbName = "emall_ddl_budget";
+        String jdbc = url.replace("/emall_user", "/" + dbName).replace("socketTimeout=10000", "socketTimeout=25000");
+        var locations = List.of("filesystem:" + scripts.toAbsolutePath());
+        var target = new MigrationTarget("user", "default", 0, dbName, jdbc, user, password, locations,
+                "budget_history", "acceptance", "expand", false, false, false, List.of(), MigrationPhase.EXPAND, false,
+                "", "", false);
+        Files.writeString(scripts.resolve("V1__record_session_budget.sql"), """
+                CREATE TABLE ddl_budget_probe (id BIGINT PRIMARY KEY, metadata_seconds BIGINT NOT NULL,
+                    row_seconds BIGINT NOT NULL) ENGINE=InnoDB;
+                INSERT INTO ddl_budget_probe
+                    VALUES (1, @@SESSION.lock_wait_timeout, @@SESSION.innodb_lock_wait_timeout);
+                CREATE TABLE ddl_budget_neighbor (id BIGINT PRIMARY KEY) ENGINE=InnoDB;
+                """);
+        try (var root = DriverManager.getConnection(url, "root", password); var admin = root.createStatement()) {
+            admin.execute("CREATE DATABASE emall_ddl_budget");
+            admin.execute("GRANT ALL ON emall_ddl_budget.* TO 'migration_user'@'%'");
+            executor.execute(target);
+            try (var db = DriverManager.getConnection(jdbc, user, password); var writer = db.createStatement()) {
+                try (var budget = writer.executeQuery("SELECT metadata_seconds, row_seconds FROM ddl_budget_probe")) {
+                    assertThat(budget.next()).isTrue();
+                    assertThat(budget.getLong(1)).isEqualTo(10);
+                    assertThat(budget.getLong(2)).isEqualTo(10);
+                }
+                Files.writeString(scripts.resolve("V2__expand_active_table.sql"),
+                        "ALTER TABLE ddl_budget_probe ADD COLUMN expanded INT NOT NULL DEFAULT 0, ALGORITHM=INSTANT;");
+                db.setAutoCommit(false);
+                writer.executeUpdate("UPDATE ddl_budget_probe SET row_seconds=12 WHERE id=1");
+                var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+                try {
+                    var ddl = worker.submit(() -> executor.execute(target));
+                    org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8)).until(() -> {
+                        try (var rows = admin.executeQuery("SELECT COUNT(*) FROM performance_schema.metadata_locks "
+                                + "WHERE OBJECT_SCHEMA='emall_ddl_budget' AND OBJECT_NAME='ddl_budget_probe' "
+                                + "AND LOCK_STATUS='PENDING'")) {
+                            rows.next();
+                            return rows.getInt(1) > 0;
+                        }
+                    });
+                    assertThat(admin.executeUpdate("INSERT INTO emall_ddl_budget.ddl_budget_neighbor VALUES (1)"))
+                            .isOne();
+                    assertThatThrownBy(() -> ddl.get(18, java.util.concurrent.TimeUnit.SECONDS)).satisfies(failure -> {
+                        Throwable cause = failure;
+                        while (cause.getCause() != null) {
+                            cause = cause.getCause();
+                        }
+                        assertThat(cause).isInstanceOfSatisfying(SQLException.class,
+                                sql -> assertThat(sql.getErrorCode()).isEqualTo(1205));
+                    });
+                } finally {
+                    db.rollback();
+                    worker.shutdownNow();
+                }
+                db.setAutoCommit(true);
+                try (var column = db.getMetaData().getColumns(dbName, null, "ddl_budget_probe", "expanded")) {
+                    assertThat(column.next()).isFalse();
+                }
+                try (var history =
+                        writer.executeQuery("SELECT COUNT(*) FROM budget_history WHERE version='2' AND success=1")) {
+                    history.next();
+                    assertThat(history.getInt(1)).isZero();
+                }
+                // The operator verified that the single failed ALTER had no effect before
+                // repairing Flyway history.
+                Flyway.configure().dataSource(jdbc, user, password).locations(locations.toArray(String[]::new))
+                        .table("budget_history").load().repair();
+                executor.execute(target);
+                executor.execute(target);
+                try (var row = writer.executeQuery("SELECT row_seconds, expanded FROM ddl_budget_probe WHERE id=1")) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getInt(1)).isEqualTo(10);
+                    assertThat(row.getInt(2)).isZero();
+                }
+            }
+        }
+    }
+
     private MigrationTarget target(String jdbcUrl, String username, String password, List<String> locations,
             String historyTable, boolean createPhysicalTables) {
         return new MigrationTarget("user", "default", 0, "emall_user", jdbcUrl, username, password, locations,
