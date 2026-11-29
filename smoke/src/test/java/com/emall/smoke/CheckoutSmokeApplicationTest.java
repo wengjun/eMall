@@ -1,6 +1,7 @@
 package com.emall.smoke;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -35,21 +36,26 @@ class CheckoutSmokeApplicationTest {
     }
 
     @Test
+    void authenticatedCheckoutRequiresBoundShopperCredentialsBeforeSetup() {
+        var shopper = new CheckoutSmokeApplication("http://127.0.0.1:1", "setup-token");
+        assertThatThrownBy(() -> shopper.run(0, "token")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> shopper.run(42, " ")).isInstanceOf(IllegalArgumentException.class);
+        var noSetup = new CheckoutSmokeApplication("http://127.0.0.1:1", "");
+        assertThatThrownBy(() -> noSetup.run(42, "token")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void shouldCompleteAuthenticatedCheckoutAgainstHttpGateway() throws Exception {
         Map<String, String> authorizationByPath = new ConcurrentHashMap<>();
-        Map<String, String> idempotencyByPath = new ConcurrentHashMap<>();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/", exchange -> respond(exchange, authorizationByPath, idempotencyByPath));
+        server.createContext("/", exchange -> respond(exchange, authorizationByPath));
         server.start();
 
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
-        new CheckoutSmokeApplication(baseUrl, "setup-token").run();
+        new CheckoutSmokeApplication(baseUrl, "setup-token").run(70001L, "shopper-token");
 
-        assertThat(authorizationByPath.get("/api/identity/registrations")).isEmpty();
-        assertThat(idempotencyByPath.get("/api/identity/registrations")).startsWith("smoke-registration-");
-        assertThat(authorizationByPath.keySet()).anyMatch(path -> path.startsWith("/api/identity/registrations/"));
-        assertThat(authorizationByPath.get("/api/identity/sessions")).isEmpty();
-        assertThat(authorizationByPath.get("/api/users/70001")).isEqualTo("Bearer shopper-token");
+        assertThat(authorizationByPath.keySet()).noneMatch(path -> path.startsWith("/api/identity/")
+                || path.startsWith("/api/users/") || path.startsWith("/api/risk/"));
         assertThat(authorizationByPath.get("/api/products")).isEqualTo("Bearer setup-token");
         assertThat(authorizationByPath.get("/api/products/10001/status")).isEqualTo("Bearer setup-token");
         assertThat(authorizationByPath.get("/api/inventory/10001/stock")).isEqualTo("Bearer setup-token");
@@ -99,23 +105,16 @@ class CheckoutSmokeApplicationTest {
                 "nonce-1")).isNotEqualTo(first);
     }
 
-    private void respond(HttpExchange exchange, Map<String, String> authorizationByPath,
-            Map<String, String> idempotencyByPath) throws IOException {
+    private void respond(HttpExchange exchange, Map<String, String> authorizationByPath) throws IOException {
         String path = exchange.getRequestURI().getPath();
         authorizationByPath.put(path, header(exchange, "Authorization"));
-        idempotencyByPath.put(path, header(exchange, "Idempotency-Key"));
         String response = switch (path) {
-            case "/api/identity/registrations" -> "{\"success\":true,\"data\":{\"accountId\":70001}}";
-            case "/api/identity/sessions" -> "{\"success\":true,\"data\":{\"accessToken\":\"shopper-token\"}}";
             case "/api/products" -> "{\"success\":true,\"data\":{\"skuId\":10001}}";
-            case "/api/users/70001" -> "{\"success\":true,\"data\":{\"userId\":70001}}";
             case "/api/orders" -> "{\"success\":true,\"data\":{\"orderId\":80001,\"payableAmount\":3799}}";
             case "/api/payments" -> "{\"success\":true,\"data\":{\"paymentId\":90001}}";
             case "/api/payments/90001/callbacks" -> "{\"success\":true,\"data\":{\"status\":\"SUCCEEDED\"}}";
             case "/api/orders/80001" -> "{\"success\":true,\"data\":{\"status\":\"PAID\"}}";
-            default -> path.startsWith("/api/identity/registrations/")
-                    ? "{\"success\":true,\"data\":{\"accountId\":70001,\"accountStatus\":\"ACTIVE\"}}"
-                    : "{\"success\":true,\"data\":{}}";
+            default -> "{\"success\":true,\"data\":{}}";
         };
         byte[] body = response.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json");

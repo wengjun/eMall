@@ -28,8 +28,9 @@ final class ProductionHttpGate {
 
     static String requireEnv(String envName) {
         String value = System.getenv(envName);
-        assumeTrue(value != null && !value.isBlank(),
-                () -> "Set " + envName + " to run this production integration test.");
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("An enabled production integration test requires " + envName);
+        }
         return value;
     }
 
@@ -55,23 +56,6 @@ final class ProductionHttpGate {
         HttpRequest request =
                 builder.POST(HttpRequest.BodyPublishers.ofString(OBJECT_MAPPER.writeValueAsString(body))).build();
         return sendApiRequest(request, "POST " + path);
-    }
-
-    static long registerShopper(String baseUrl, String mobile, String nickname) throws Exception {
-        String registrationId = "production-it-registration-" + System.currentTimeMillis() + "-" + mobile;
-        JsonNode response = postJson(baseUrl, "/api/identity/registrations",
-                Map.of("mobile", mobile, "displayName", nickname, "password", "ProductionIT12345"), null,
-                Map.of("Idempotency-Key", registrationId));
-        long accountId = response.path("data").path("accountId").asLong();
-        for (int attempt = 0; attempt < 40; attempt++) {
-            JsonNode status = getJson(baseUrl, "/api/identity/registrations/" + registrationId).path("data");
-            assertThat(status.path("accountId").asLong()).isEqualTo(accountId);
-            if ("ACTIVE".equals(status.path("accountStatus").asText())) {
-                return accountId;
-            }
-            Thread.sleep(250);
-        }
-        throw new AssertionError("registration did not become active: " + registrationId);
     }
 
     static long createOnSaleProduct(String baseUrl, String suffix, java.math.BigDecimal price, String token)

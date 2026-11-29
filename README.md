@@ -42,6 +42,8 @@ docker compose -f compose.yml logs --tail 100 order payment
 docker compose -f compose.yml down
 ```
 
+鉴权冒烟使用已签发的测试凭据：配置 `EMALL_SMOKE_USER_ID`、`EMALL_SMOKE_SHOPPER_ACCESS_TOKEN` 和有商品及库存操作权限的 `EMALL_SMOKE_SETUP_ACCESS_TOKEN`，再把冒烟参数 `trade-core` 改为 `authenticated`。只在隔离环境使用模拟支付渠道。
+
 ## 如何验证容量
 
 十亿是账户基数，不是十亿个订单服务实例；核心版只承接用户 ID，不实现账户系统。百万在线、百万在途请求和

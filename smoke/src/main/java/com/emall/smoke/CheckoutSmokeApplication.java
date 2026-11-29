@@ -34,7 +34,8 @@ public final class CheckoutSmokeApplication {
         if (args.length < 2 || "trade-core".equals(args[1])) {
             smoke.runCore();
         } else if ("authenticated".equals(args[1])) {
-            smoke.run();
+            smoke.run(Long.parseLong(System.getenv().getOrDefault("EMALL_SMOKE_USER_ID", "0")),
+                    System.getenv("EMALL_SMOKE_SHOPPER_ACCESS_TOKEN"));
         } else {
             throw new IllegalArgumentException("Expected trade-core or authenticated");
         }
@@ -76,26 +77,13 @@ public final class CheckoutSmokeApplication {
         throw new IllegalStateException("Payment succeeded but order did not become PAID: " + orderId);
     }
 
-    void run() throws IOException, InterruptedException {
-        String suffix = String.valueOf(System.currentTimeMillis());
-        String mobile = "155" + suffix.substring(suffix.length() - 8);
-        String password = "SmokeCheckout!" + suffix;
-        String registrationId = "smoke-registration-" + suffix;
-
-        JsonNode registration = post("/api/identity/registrations",
-                Map.of("mobile", mobile, "displayName", "smoke", "password", password), null,
-                Map.of("Idempotency-Key", registrationId));
-        long accountId = registration.path("data").path("accountId").asLong();
-        awaitActiveRegistration(registrationId, accountId);
-        JsonNode session = post("/api/identity/sessions",
-                Map.of("subject", mobile, "password", password, "deviceId", "java-smoke"), null);
-        String shopperAccessToken = session.path("data").path("accessToken").asText();
-        if (shopperAccessToken.isBlank()) {
-            throw new IllegalStateException("Identity login did not return an access token");
+    void run(long accountId, String shopperAccessToken) throws IOException, InterruptedException {
+        if (accountId <= 0 || shopperAccessToken == null || shopperAccessToken.isBlank() || setupAccessToken == null
+                || setupAccessToken.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Authenticated checkout requires a shopper ID, shopper token and setup token");
         }
-
-        JsonNode user = get("/api/users/" + accountId, shopperAccessToken);
-
+        String suffix = java.util.UUID.randomUUID().toString();
         long skuId =
                 post("/api/products",
                         Map.of("spuId", 1L, "title", "Smoke keyboard", "category", "office", "price",
@@ -106,10 +94,9 @@ public final class CheckoutSmokeApplication {
         post("/api/inventory/" + skuId + "/stock", Map.of("requestId", "smoke-stock-" + suffix, "quantity", 10),
                 setupAccessToken);
 
-        JsonNode order = post("/api/orders",
-                Map.of("requestId", "smoke-order-" + suffix, "userId", user.path("data").path("userId").asLong(),
-                        "skuId", skuId, "quantity", 1, "clientType", "WEB", "deviceId", "java-smoke", "channel",
-                        "web-smoke"),
+        JsonNode order = post(
+                "/api/orders", Map.of("requestId", "smoke-order-" + suffix, "userId", accountId, "skuId", skuId,
+                        "quantity", 1, "clientType", "WEB", "deviceId", "java-smoke", "channel", "web-smoke"),
                 shopperAccessToken);
         BigDecimal payableAmount = order.path("data").path("payableAmount").decimalValue();
 
@@ -119,8 +106,7 @@ public final class CheckoutSmokeApplication {
 
         JsonNode payment = post("/api/payments",
                 Map.of("requestId", "smoke-payment-" + suffix, "orderId", order.path("data").path("orderId").asLong(),
-                        "userId", user.path("data").path("userId").asLong(), "amount", payableAmount, "channel",
-                        "mock"),
+                        "userId", accountId, "amount", payableAmount, "channel", "mock"),
                 shopperAccessToken);
 
         long paymentId = payment.path("data").path("paymentId").asLong();
@@ -222,22 +208,6 @@ public final class CheckoutSmokeApplication {
             throw new IllegalStateException("GET " + path + " failed: " + response.body());
         }
         return json;
-    }
-
-    private void awaitActiveRegistration(String registrationId, long expectedAccountId)
-            throws IOException, InterruptedException {
-        String path = "/api/identity/registrations/" + registrationId;
-        for (int attempt = 0; attempt < 40; attempt++) {
-            JsonNode registration = get(path, null).path("data");
-            if (registration.path("accountId").asLong() != expectedAccountId) {
-                throw new IllegalStateException("registration account binding changed during projection");
-            }
-            if ("ACTIVE".equals(registration.path("accountStatus").asText())) {
-                return;
-            }
-            Thread.sleep(250);
-        }
-        throw new IllegalStateException("identity registration did not become active: " + registrationId);
     }
 
     private static void authorize(HttpRequest.Builder builder, String accessToken) {

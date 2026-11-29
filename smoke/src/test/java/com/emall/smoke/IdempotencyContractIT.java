@@ -15,12 +15,8 @@ class IdempotencyContractIT {
         String baseUrl = ProductionHttpGate.envOrDefault("EMALL_BASE_URL", "http://localhost:8080");
         String suffix = String.valueOf(System.currentTimeMillis());
         String setupToken = ProductionHttpGate.requireEnv("EMALL_SMOKE_SETUP_ACCESS_TOKEN");
-        String mobile = "177" + suffix.substring(suffix.length() - 8);
-        long userId = ProductionHttpGate.registerShopper(baseUrl, mobile, "idempotency");
-        String shopperToken = ProductionHttpGate
-                .postJson(baseUrl, "/api/identity/sessions",
-                        Map.of("subject", mobile, "password", "ProductionIT12345", "deviceId", "contract"), null)
-                .required("data").required("accessToken").asText();
+        long userId = Long.parseLong(ProductionHttpGate.requireEnv("EMALL_SMOKE_USER_ID"));
+        String shopperToken = ProductionHttpGate.requireEnv("EMALL_SMOKE_SHOPPER_ACCESS_TOKEN");
         var shopper = Map.of("Authorization", "Bearer " + shopperToken);
         long skuId = ProductionHttpGate.createOnSaleProduct(baseUrl, suffix, new BigDecimal("2599.00"), setupToken);
         ProductionHttpGate.postJson(baseUrl, "/api/inventory/" + skuId + "/stock",
