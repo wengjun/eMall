@@ -33,6 +33,7 @@ import com.emall.payment.channel.PaymentChannelClient;
 import com.emall.payment.channel.PaymentChannelProperties;
 import com.emall.payment.domain.PaymentStatus;
 import com.emall.payment.domain.PaymentChannelStatement;
+import com.emall.payment.domain.ReconciliationStatus;
 import com.emall.payment.domain.StatementType;
 import com.emall.payment.domain.PaymentLedgerEntry;
 import com.emall.payment.domain.LedgerDirection;
@@ -43,6 +44,7 @@ import com.emall.payment.repository.PaymentLedgerEntryMapper;
 import com.emall.payment.repository.PaymentRefundOrderMapper;
 import com.emall.payment.integration.OrderClient;
 import com.emall.payment.repository.InMemoryOutboxRepository;
+import com.emall.payment.repository.InMemoryPaymentRepository;
 import com.emall.payment.repository.MybatisPlusPaymentRepository;
 import com.emall.payment.repository.PaymentOrderMapper;
 import com.emall.payment.repository.PaymentRouteMapper;
@@ -140,6 +142,40 @@ abstract class PaymentIntentDatabaseContract {
                 sql.update("DELETE FROM payment_route_index WHERE order_id IN (?,?)", firstOrder, secondOrder);
                 sql.update("DELETE FROM payment_order WHERE order_id IN (?,?)", firstOrder, secondOrder);
             }
+        }
+    }
+
+    @Test
+    void rollsBackTheReconciliationRecordAndStatementFlagTogether() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var settlements = org.mockito.Mockito.spy(settlement(db));
+        var reconciliation = new PaymentStatementReconciler(new InMemoryPaymentRepository(), settlements,
+                new SnowflakeIdGenerator(1), ShardRoutingOperations.noop(), ShardRouteIndex.local(),
+                OwnershipGuard.noop(), BusinessMetrics.noop(),
+                new PaymentTransactions(new DataSourceTransactionManager(db), null, 5, "jdbc"));
+        var statement = reconciliation.ingestChannelStatement("test", "rollback-trade", 9611, BigDecimal.ONE,
+                StatementType.PAYMENT, java.time.Instant.now());
+        long id = statement.statementId();
+        try {
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                throw new IllegalStateException("failure after statement update");
+            }).doCallRealMethod().when(settlements).markStatementReconciled(id);
+            String count = "SELECT COUNT(*) FROM payment_reconciliation_record WHERE statement_id=?";
+
+            assertThatThrownBy(() -> reconciliation.reconcileStatement(id)).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("failure after statement update");
+            assertThat(sql.queryForObject(count, Integer.class, id)).isZero();
+            assertThat(settlements.findUnreconciledStatementById(id)).isPresent();
+
+            assertThat(reconciliation.reconcileStatement(id).status())
+                    .isEqualTo(ReconciliationStatus.PAYMENT_NOT_FOUND);
+            assertThat(sql.queryForObject(count, Integer.class, id)).isOne();
+            assertThat(settlements.findUnreconciledStatementById(id)).isEmpty();
+        } finally {
+            sql.update("DELETE FROM payment_reconciliation_record WHERE statement_id=?", id);
+            sql.update("DELETE FROM payment_channel_statement WHERE statement_id=?", id);
         }
     }
 
@@ -555,11 +591,10 @@ abstract class PaymentIntentDatabaseContract {
                 session.getMapper(PaymentRouteMapper.class));
         var idempotency = new IdempotencyService(new InMemoryIdempotencyRepository(), java.time.Clock.systemUTC(),
                 java.time.Duration.ofSeconds(30), java.time.Duration.ofDays(1));
-        var service = new PaymentService(repository, settlement(db), new InMemoryOutboxRepository(),
+        return new PaymentService(repository, settlement(db), new InMemoryOutboxRepository(),
                 new SnowflakeIdGenerator(1), orders, mock(PaymentCallbackVerifier.class),
                 mock(PaymentCallbackReplayGuard.class), channel, ShardRoutingOperations.noop(), OwnershipGuard.noop(),
-                BusinessMetrics.noop(), identity, risk, idempotency, routes);
-        service.configureLocalTransaction(new DataSourceTransactionManager(db), null, 5, "jdbc");
-        return service;
+                BusinessMetrics.noop(), identity, risk, idempotency, routes,
+                new PaymentTransactions(new DataSourceTransactionManager(db), null, 5, "jdbc"));
     }
 }
