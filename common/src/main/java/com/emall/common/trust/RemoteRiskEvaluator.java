@@ -30,7 +30,7 @@ class RemoteRiskEvaluator implements RiskEvaluator {
         try {
             ApiResponse<RiskDecision> response = restClient.post().uri("/api/risk/evaluate")
                     .header("Authorization", "Bearer " + serviceToken()).body(request).retrieve().body(RESPONSE_TYPE);
-            if (response == null || !response.success() || response.data() == null) {
+            if (response == null || !response.success() || response.data() == null || response.data().level() == null) {
                 return fallback("risk-invalid-response");
             }
             return response.data();
