@@ -131,7 +131,8 @@ abstract class PaymentConsumerTransactionContract {
         localTransaction = new OrderLocalTransaction(beans.getBeanProvider(PlatformTransactionManager.class),
                 beans.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), 3);
         when(inventory.confirm(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "CONFIRMED"));
-        when(inventory.release(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
+        when(inventory.cancelReservation(anyString(), anyLong()))
+                .thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
         service = newService();
         Instant now = Instant.now();
         orders.save(new Order(ORDER_ID, "payment-contract", USER_ID, 30001L, 1, OrderClientType.WEB, "browser", "web",
@@ -188,7 +189,7 @@ abstract class PaymentConsumerTransactionContract {
 
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThatThrownBy(() -> service.cancel(ORDER_ID)).hasMessageContaining("refund flow");
-        verify(inventory, never()).release(anyString());
+        verify(inventory, never()).cancelReservation(anyString(), anyLong());
         assertThat(count("outbox_event")).isZero();
 
         unavailable.set(false);
@@ -243,10 +244,10 @@ abstract class PaymentConsumerTransactionContract {
                     .containsExactlyInAnyOrder(true, false);
             if (currentOrder().status() == OrderStatus.PAID) {
                 verify(inventory, times(1)).confirm("reservation-1");
-                verify(inventory, never()).release(anyString());
+                verify(inventory, never()).cancelReservation(anyString(), anyLong());
             } else {
                 assertThat(currentOrder().status()).isEqualTo(OrderStatus.CANCELLED);
-                verify(inventory, times(1)).release("reservation-1");
+                verify(inventory, times(1)).cancelReservation("reservation-1", 30001L);
                 verify(inventory, never()).confirm(anyString());
             }
             assertThat(count("outbox_event")).isEqualTo(1);
@@ -289,7 +290,7 @@ abstract class PaymentConsumerTransactionContract {
                     .hasMessageContaining("outside a database transaction");
         });
         verify(inventory, never()).confirm(anyString());
-        verify(inventory, never()).release(anyString());
+        verify(inventory, never()).cancelReservation(anyString(), anyLong());
     }
 
     private boolean attempt(CountDownLatch start, Supplier<Order> action) throws InterruptedException {

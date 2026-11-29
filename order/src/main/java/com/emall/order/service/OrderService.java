@@ -324,8 +324,10 @@ public class OrderService {
     }
 
     private Order cancelAfterRetry(Order order) {
-        InventoryReservation reservation = inventoryClient.release(order.inventoryReservationId());
-        if (reservation != null && reservation.released()) {
+        InventoryReservation reservation =
+                inventoryClient.cancelReservation(order.inventoryReservationId(), order.skuId());
+        if (reservation != null && reservation.released() && reservation.skuId() == order.skuId()
+                && order.inventoryReservationId().equals(reservation.requestId())) {
             Order cancelled = order.markCancelled();
             Order persisted = persistTransition("retry-cancel", order, cancelled, EventTypes.ORDER_CANCELLED);
             if (persisted.equals(cancelled)) {

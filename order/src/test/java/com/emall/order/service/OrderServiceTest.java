@@ -106,6 +106,20 @@ class OrderServiceTest {
     }
 
     @Test
+    void cancellingAnUncertainReservationRequiresAnAcknowledgmentForTheSameSku() {
+        inventoryClient.reserveStatus = "UNAVAILABLE";
+        Order order = orderService.create("cancel-before-reserve", 7L, 3L, 1);
+        inventoryClient.cancelResponseSku = 4L;
+        assertThat(orderService.cancel(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(drainOutbox()).isEmpty();
+
+        inventoryClient.cancelResponseSku = null;
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(orderService.cancel(order.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.cancelled");
+    }
+
+    @Test
     void finalInventoryDenialCancelsExactlyOnceEvenWhenReasonLooksTransient() {
         inventoryClient.reserveStatus = "REJECTED";
         var order = orderService.create("out-of-stock", 7L, 3L, 1);
@@ -276,6 +290,7 @@ class OrderServiceTest {
     private static final class FakeInventoryClient extends InventoryClient {
         private String confirmedRequestId;
         private String releasedRequestId;
+        private Long cancelResponseSku;
         private String reserveStatus = "RESERVED";
         private String confirmStatus = "CONFIRMED";
         private RuntimeException confirmFailure;
@@ -303,13 +318,14 @@ class OrderServiceTest {
         }
 
         @Override
-        public InventoryReservation release(String requestId) {
+        public InventoryReservation cancelReservation(String requestId, long skuId) {
             releasedRequestId = requestId;
             if (releaseFailure != null) {
                 throw releaseFailure;
             }
             Instant now = Instant.now();
-            return new InventoryReservation(requestId, 30001L, 1, "RELEASED", null, now, now, now);
+            return new InventoryReservation(requestId, cancelResponseSku == null ? skuId : cancelResponseSku, 0,
+                    "RELEASED", null, now, now, now);
         }
     }
 

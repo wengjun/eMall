@@ -56,7 +56,9 @@ class InventoryDubboDeadlineIT {
         ref.setUrl("tri://127.0.0.1:" + port);
         ref.setScope("remote");
         ref.setRetries(0);
-        ref.setTimeout(2000);
+        // Allow transport startup during the fixture call; InventoryClient sets its own
+        // per-call deadline.
+        ref.setTimeout(10000);
         var app = new ApplicationConfig("inventory-deadline-it");
         app.setQosEnable(false);
         var protocol = new ProtocolConfig("tri", port);
@@ -66,11 +68,10 @@ class InventoryDubboDeadlineIT {
             bootstrap.application(app).registry(new RegistryConfig("N/A")).protocol(protocol).service(service)
                     .reference(ref).start();
             var remote = ref.get();
-            remote.getReservation("warmup");
+            remote.confirm("warmup");
             var client = new InventoryClient(null, new AdaptiveRecoveryController(AdaptiveRecoveryPolicy.standard()),
                     "dubbo");
             ReflectionTestUtils.setField(client, "inventoryRpcService", remote);
-            client.confirm("warmup");
             try (var deadline = OutboundDeadline.start(Duration.ofMillis(1000))) {
                 assertThatThrownBy(() -> client.confirm("slow")).isInstanceOf(RuntimeException.class);
             }
