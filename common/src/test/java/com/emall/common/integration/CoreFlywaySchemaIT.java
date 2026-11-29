@@ -21,7 +21,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.MySQLContainer;
 
-@EnabledIf("dockerIsAvailable")
+@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class CoreFlywaySchemaIT {
     static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.4").withDatabaseName("emall_schema_it")
             .withUsername("root").withPassword("emall").withStartupTimeout(Duration.ofMinutes(2));
@@ -36,10 +36,6 @@ class CoreFlywaySchemaIT {
     @AfterAll
     static void stopMysql() {
         mysql.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
     }
 
     @Test

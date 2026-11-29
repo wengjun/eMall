@@ -6,8 +6,11 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import com.emall.testsupport.DockerIntegrationSupport;
+import org.junit.jupiter.api.condition.EnabledIf;
 
-@Testcontainers(disabledWithoutDocker = true)
+@EnabledIf(DockerIntegrationSupport.CONDITION)
+@Testcontainers
 class InventoryRepositoryIT extends InventoryDatabaseContract {
     @Container
     static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4").withDatabaseName("emall_inventory")

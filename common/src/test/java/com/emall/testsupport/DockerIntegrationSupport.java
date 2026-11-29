@@ -1,4 +1,4 @@
-package com.emall.common.integration;
+package com.emall.testsupport;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -7,31 +7,38 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import org.testcontainers.DockerClientFactory;
 
-final class DockerIntegrationSupport {
+public final class DockerIntegrationSupport {
+    public static final String CONDITION = "com.emall.testsupport.DockerIntegrationSupport#isDockerAvailable";
     private static final long DOCKER_CHECK_TIMEOUT_SECONDS =
             Long.getLong("emall.testcontainers.docker-check-timeout-seconds", 90L);
-    private static volatile Boolean dockerAvailable;
+    private static final Probe DOCKER = new Probe(DockerIntegrationSupport::checkDockerWithTimeout);
 
     private DockerIntegrationSupport() {
     }
 
-    static boolean isDockerAvailable() {
-        Boolean current = dockerAvailable;
-        if (current != null) {
-            return current;
+    public static boolean isDockerAvailable() {
+        return DOCKER.available(Boolean.getBoolean("emall.integration.require-docker"));
+    }
+
+    static final class Probe {
+        private final BooleanSupplier check;
+        private Boolean result;
+
+        Probe(BooleanSupplier check) {
+            this.check = check;
         }
-        synchronized (DockerIntegrationSupport.class) {
-            current = dockerAvailable;
-            if (current == null) {
-                current = checkDockerWithTimeout();
-                dockerAvailable = current;
+
+        synchronized boolean available(boolean required) {
+            if (result == null) {
+                result = check.getAsBoolean();
             }
-            if (!current && Boolean.getBoolean("emall.integration.require-docker")) {
+            if (required && !result) {
                 throw new IllegalStateException("Docker is required for production integration tests");
             }
-            return current;
+            return result;
         }
     }
 

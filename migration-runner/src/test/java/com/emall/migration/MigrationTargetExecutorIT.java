@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.testsupport.LocalMySql;
+import com.emall.testsupport.DockerIntegrationSupport;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,7 +19,6 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.MySQLContainer;
 
 class MigrationTargetExecutorIT {
@@ -36,14 +36,14 @@ class MigrationTargetExecutorIT {
     @BeforeAll
     static void startMySql() throws Exception {
         String home = System.getProperty("emall.mysql.home");
-        if (home != null && !home.isBlank()) {
+        if (home != null && !home.isBlank() && !Boolean.getBoolean("emall.integration.require-docker")) {
             local = new LocalMySql(Path.of(home), work, "emall_user", "migration_user");
             local.start();
             url = local.url();
             user = "migration_user";
             password = local.password();
         } else {
-            requireDocker();
+            Assumptions.assumeTrue(DockerIntegrationSupport.isDockerAvailable(), "Docker is unavailable");
             MYSQL.start();
             url = MYSQL.getJdbcUrl();
             user = MYSQL.getUsername();
@@ -409,11 +409,4 @@ class MigrationTargetExecutorIT {
         return DriverManager.getConnection(url, user, password);
     }
 
-    private static void requireDocker() {
-        boolean available = DockerClientFactory.instance().isDockerAvailable();
-        if (!available && Boolean.getBoolean("emall.integration.require-docker")) {
-            throw new IllegalStateException("Docker is required for production integration tests");
-        }
-        Assumptions.assumeTrue(available, "Docker is unavailable");
-    }
 }

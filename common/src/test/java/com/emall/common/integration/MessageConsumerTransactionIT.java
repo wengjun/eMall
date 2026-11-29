@@ -24,7 +24,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
-@EnabledIf("dockerIsAvailable")
+@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class MessageConsumerTransactionIT {
     private static final MySQLContainer<?> MYSQL =
             new MySQLContainer<>(DockerImageName.parse("mysql:8.4")).withDatabaseName("message_test")
@@ -53,10 +53,6 @@ class MessageConsumerTransactionIT {
     @AfterAll
     static void stopDatabase() {
         MYSQL.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
     }
 
     @Test

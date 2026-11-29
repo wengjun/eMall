@@ -13,7 +13,7 @@ import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
-@EnabledIf("dockerIsAvailable")
+@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class RedisRuntimePrimitivesIT {
     static final GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
             .withExposedPorts(6379).withStartupTimeout(Duration.ofMinutes(2));
@@ -26,10 +26,6 @@ class RedisRuntimePrimitivesIT {
     @AfterAll
     static void stopRedis() {
         redis.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
     }
 
     @Test

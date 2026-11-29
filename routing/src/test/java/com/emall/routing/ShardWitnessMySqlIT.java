@@ -7,8 +7,11 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import com.emall.testsupport.DockerIntegrationSupport;
+import org.junit.jupiter.api.condition.EnabledIf;
 
-@Testcontainers(disabledWithoutDocker = true)
+@EnabledIf(DockerIntegrationSupport.CONDITION)
+@Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"spring.flyway.enabled=true", "spring.cloud.nacos.discovery.enabled=false",
                 "spring.cloud.nacos.config.enabled=false", "emall.security.auth.enabled=false",

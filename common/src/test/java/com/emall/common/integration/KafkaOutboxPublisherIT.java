@@ -34,7 +34,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
-@EnabledIf("dockerIsAvailable")
+@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class KafkaOutboxPublisherIT {
     private static final String TOPIC = "emall.outbox.it";
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper().findAndRegisterModules();
@@ -50,10 +50,6 @@ class KafkaOutboxPublisherIT {
     @AfterAll
     static void stopKafka() {
         kafka.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
     }
 
     @Test
