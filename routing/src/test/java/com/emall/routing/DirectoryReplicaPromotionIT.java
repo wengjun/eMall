@@ -10,8 +10,6 @@ import com.emall.common.exception.BusinessException;
 import com.emall.testsupport.LocalMySql;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
-import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -40,18 +38,7 @@ class DirectoryReplicaPromotionIT {
             var writer = new Node(source);
             var replica = new Node(candidate);
             assertThat(writer.string("SELECT @@server_uuid")).isNotEqualTo(replica.string("SELECT @@server_uuid"));
-            String secret = UUID.randomUUID().toString().replace("-", "");
-            try (var connection = DriverManager.getConnection(source.url(), "root", source.password());
-                    var setup = connection.createStatement()) {
-                setup.execute("SET SESSION sql_log_bin=0");
-                setup.execute("CREATE USER 'replica'@'127.0.0.1' IDENTIFIED BY '" + secret + "'");
-                setup.execute("GRANT REPLICATION SLAVE ON *.* TO 'replica'@'127.0.0.1'");
-            }
-            replica.admin.execute("SET GLOBAL super_read_only=ON");
-            replica.admin.execute("CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1', SOURCE_PORT="
-                    + writer.string("SELECT @@port") + ", SOURCE_USER='replica', SOURCE_PASSWORD='" + secret
-                    + "', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1");
-            replica.admin.execute("START REPLICA");
+            candidate.follow(source);
             Flyway.configure().dataSource(writer.app).locations("classpath:db/migration").load().migrate();
             var first = writer.tx.execute(s -> writer.routes.bind("order-id", FIRST, 37, null, true));
             replica.awaitExecuted(writer.string("SELECT @@GLOBAL.gtid_executed"));

@@ -94,6 +94,33 @@ public final class LocalMySql implements AutoCloseable {
         return url;
     }
 
+    /** Connects two already running, fixture-owned GTID servers. */
+    public void follow(LocalMySql source) throws SQLException {
+        if (source == this || server == null || source.server == null || !server.isAlive()
+                || !source.server.isAlive()) {
+            throw new IllegalStateException("replication requires two live isolated servers");
+        }
+        String secret = UUID.randomUUID().toString().replace("-", "");
+        String account = "repl_" + UUID.randomUUID().toString().substring(0, 8);
+        int port;
+        try (var db = DriverManager.getConnection(source.url, "root", source.password);
+                var sql = db.createStatement()) {
+            try (var row = sql.executeQuery("SELECT @@port")) {
+                row.next();
+                port = row.getInt(1);
+            }
+            sql.execute("SET SESSION sql_log_bin=0");
+            sql.execute("CREATE USER '" + account + "'@'127.0.0.1' IDENTIFIED BY '" + secret + "'");
+            sql.execute("GRANT REPLICATION SLAVE ON *.* TO '" + account + "'@'127.0.0.1'");
+        }
+        try (var db = DriverManager.getConnection(url, "root", password); var sql = db.createStatement()) {
+            sql.execute("SET GLOBAL super_read_only=ON");
+            sql.execute("CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1', SOURCE_PORT=" + port + ", SOURCE_USER='"
+                    + account + "', SOURCE_PASSWORD='" + secret + "', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1");
+            sql.execute("START REPLICA");
+        }
+    }
+
     public String password() {
         return password;
     }
