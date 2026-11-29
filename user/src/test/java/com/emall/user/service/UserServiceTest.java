@@ -2,9 +2,14 @@ package com.emall.user.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 import com.emall.common.exception.BusinessException;
 import com.emall.common.id.SnowflakeIdGenerator;
+import com.emall.common.region.OwnershipGuard;
+import com.emall.common.sharding.ShardRouteIndex;
+import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.user.domain.UserAccount;
 import com.emall.user.domain.UserStatus;
 import com.emall.user.repository.InMemoryUserRepository;
@@ -34,6 +39,23 @@ class UserServiceTest {
     }
 
     @Test
+    void failedProfileReadCannotReleaseAnExistingMobileBinding() {
+        var routes = ShardRouteIndex.local();
+        var repository = spy(new InMemoryUserRepository());
+        var service = new UserService(repository, new SnowflakeIdGenerator(1), ShardRoutingOperations.noop(),
+                OwnershipGuard.noop(), routes);
+        String mobile = "13800000005";
+        var original = service.register(501L, mobile, "alice");
+        doThrow(new IllegalStateException("profile unavailable")).doCallRealMethod().when(repository).findById(501L);
+
+        assertThatThrownBy(() -> service.register(501L, mobile, "alice")).hasMessage("profile unavailable");
+        assertThat(routes.authoritativeOwner("user-mobile", mobile)).hasValue(501L);
+        assertThatThrownBy(() -> service.register(502L, mobile, "bob")).isInstanceOf(BusinessException.class)
+                .hasMessage("mobile already registered");
+        assertThat(service.register(501L, mobile, "alice")).isEqualTo(original);
+    }
+
+    @Test
     void shouldRejectMissingUser() {
         assertThatThrownBy(() -> userService.get(404L)).isInstanceOf(BusinessException.class)
                 .hasMessageContaining("user not found");
@@ -47,7 +69,7 @@ class UserServiceTest {
 
         assertThat(closed.status()).isEqualTo(UserStatus.CLOSED);
         assertThatThrownBy(() -> userService.changeStatus(created.userId(), UserStatus.NORMAL))
-                .isInstanceOf(BusinessException.class).hasMessageContaining("closed user cannot be changed");
+                .isInstanceOf(BusinessException.class).hasMessageContaining("closed profile cannot be changed");
     }
 
     @Test

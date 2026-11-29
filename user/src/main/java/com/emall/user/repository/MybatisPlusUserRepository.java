@@ -7,6 +7,9 @@ import com.emall.user.domain.UserAccount;
 import com.emall.user.domain.UserStatus;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.Instant;
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
 import java.util.Optional;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DuplicateKeyException;
@@ -21,6 +24,53 @@ public class MybatisPlusUserRepository implements UserRepository {
     public MybatisPlusUserRepository(UserAccountMapper userAccountMapper, FieldEncryptor fieldEncryptor) {
         this.userAccountMapper = userAccountMapper;
         this.fieldEncryptor = fieldEncryptor;
+    }
+
+    @Override
+    public UserAccount create(UserAccount user) {
+        try {
+            userAccountMapper.insert(toEntity(user));
+        } catch (DuplicateKeyException ex) {
+            // A duplicate insert may have waited for a concurrent commit after our first
+            // snapshot.
+            return locked(user.userId())
+                    .filter(current -> current.status() != UserStatus.CLOSED && current.mobile().equals(user.mobile()))
+                    .orElseThrow(
+                            () -> new BusinessException(ErrorCode.CONFLICT, "conflicting profile identity or mobile"));
+        }
+        return user;
+    }
+
+    @Override
+    public UserAccount rename(long userId, String nickname) {
+        return patch(userId, new UpdateWrapper<UserAccountEntity>().set("nickname", nickname));
+    }
+
+    @Override
+    public UserAccount changeStatus(long userId, UserStatus status) {
+        return patch(userId, new UpdateWrapper<UserAccountEntity>().set("status", status.name()));
+    }
+
+    private UserAccount patch(long userId, UpdateWrapper<UserAccountEntity> fields) {
+        if (userAccountMapper.update(null, fields.eq("user_id", userId).ne("status", UserStatus.CLOSED.name())
+                .set("updated_at", LocalDateTime.ofInstant(Instant.now(), ZoneOffset.UTC))) == 0) {
+            var current = locked(userId);
+            if (current.isEmpty()) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "user not found");
+            }
+            if (current.get().status() == UserStatus.CLOSED) {
+                throw new BusinessException(ErrorCode.CONFLICT, "closed profile cannot be changed");
+            }
+            return current.get();
+        }
+        return locked(userId).orElseThrow();
+    }
+
+    private Optional<UserAccount> locked(long userId) {
+        return Optional
+                .ofNullable(userAccountMapper
+                        .selectOne(new QueryWrapper<UserAccountEntity>().eq("user_id", userId).last("FOR UPDATE")))
+                .map(this::toDomain);
     }
 
     @Override

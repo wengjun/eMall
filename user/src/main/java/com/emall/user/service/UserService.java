@@ -1,6 +1,7 @@
 package com.emall.user.service;
 
 import com.emall.common.api.ErrorCode;
+import com.emall.common.event.IdentityProfileBinding;
 import com.emall.common.exception.BusinessException;
 import com.emall.common.id.SnowflakeIdGenerator;
 import com.emall.common.region.OwnershipGuard;
@@ -50,6 +51,9 @@ public class UserService {
 
     @Transactional
     public UserAccount register(long userId, String mobile, String nickname) {
+        if (!IdentityProfileBinding.isCanonical(mobile)) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "a canonical customer mobile number is required");
+        }
         try {
             shardRouteIndex.bindUniqueTransactional("user-mobile", mobile, userId);
         } catch (BusinessException ex) {
@@ -58,19 +62,16 @@ public class UserService {
             }
             throw ex;
         }
-        try {
-            return registerInShard(userId, mobile, nickname);
-        } catch (RuntimeException ex) {
-            shardRouteIndex.removeIfOwned("user-mobile", mobile, userId);
-            throw ex;
-        }
+        // Only the transaction's versioned reservation may compensate a failed
+        // registration.
+        return registerInShard(userId, mobile, nickname);
     }
 
     private UserAccount registerInShard(long userId, String mobile, String nickname) {
         return shardRoutingOperations.execute("user_account", userId, () -> {
             UserAccount sameIdentity = userRepository.findById(userId).orElse(null);
             if (sameIdentity != null) {
-                verifyBinding(sameIdentity, bindingHash(mobile));
+                verifyBinding(sameIdentity, IdentityProfileBinding.hash(mobile));
                 return sameIdentity;
             }
             userRepository.findByMobile(mobile).ifPresent(existing -> {
@@ -82,7 +83,7 @@ public class UserService {
             Instant now = Instant.now();
             ownershipGuard.checkWrite("user", userId);
             UserAccount user = new UserAccount(userId, mobile, nickname, UserStatus.NORMAL, now, now);
-            return userRepository.save(user);
+            return userRepository.create(user);
         });
     }
 
@@ -142,8 +143,7 @@ public class UserService {
     public UserAccount rename(long userId, String nickname) {
         return shardRoutingOperations.execute("user_account", userId, () -> {
             ownershipGuard.checkWrite("user", userId);
-            UserAccount user = get(userId);
-            return userRepository.save(user.rename(nickname));
+            return userRepository.rename(userId, nickname);
         });
     }
 
@@ -151,11 +151,7 @@ public class UserService {
     public UserAccount changeStatus(long userId, UserStatus status) {
         return shardRoutingOperations.execute("user_account", userId, () -> {
             ownershipGuard.checkWrite("user", userId);
-            UserAccount user = get(userId);
-            if (user.status() == UserStatus.CLOSED) {
-                throw new BusinessException(ErrorCode.CONFLICT, "closed user cannot be changed");
-            }
-            return userRepository.save(user.changeStatus(status));
+            return userRepository.changeStatus(userId, status);
         });
     }
 
