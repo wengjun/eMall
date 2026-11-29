@@ -1,0 +1,5 @@
+1f1c5d67088ccf355d1e0681d58bbcaf46a9dd1bf7215769dcd3e6a62053d8aa rollout-argoproj.io-v1alpha1 https://raw.githubusercontent.com/argoproj/argo-rollouts/v1.8.3/manifests/crds/rollout-crd.yaml
+0571c500c4dffbd3693a4bf4063b11f5b9e28296972ccab2b1e461642257f697 analysistemplate-argoproj.io-v1alpha1 https://raw.githubusercontent.com/argoproj/argo-rollouts/v1.8.3/manifests/crds/analysis-template-crd.yaml
+c949e7c3951227b92a582817a7a660558ce0fb94c081da264b4e2bbe4a1e5387 gateway-gateway.networking.k8s.io-v1 https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.3.0/config/crd/standard/gateway.networking.k8s.io_gateways.yaml
+a4ecf600c7e0bfd3cdb24e6411938d9b330117a26675f303cc6d9a407cb257d1 httproute-gateway.networking.k8s.io-v1 https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.3.0/config/crd/standard/gateway.networking.k8s.io_httproutes.yaml
+cd2e7a62c6236c476a593b8367d22c1c59b61d64d915f9af3e07f772e5f05b15 externalsecret-external-secrets.io-v1 https://raw.githubusercontent.com/external-secrets/external-secrets/v1.0.0/config/crds/bases/external-secrets.io_externalsecrets.yaml

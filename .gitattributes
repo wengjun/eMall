@@ -1,0 +1,2 @@
+ops/helm/validation/*.sh text eol=lf
+ops/helm/validation/*.lock text eol=lf

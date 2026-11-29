@@ -81,7 +81,9 @@ jobs:
           mkdir -p target
           helm lint ops/helm/emall --strict
           helm template emall ops/helm/emall --namespace emall > target/emall-rendered.yml
-          helm template emall ops/helm/emall -f ops/helm/emall/values-empty-cluster.yaml > target/emall-new-cluster.yml
+          helm template emall ops/helm/emall --namespace emall > target/emall-repeat.yml
+          cmp target/emall-rendered.yml target/emall-repeat.yml
+          helm template emall ops/helm/emall --namespace emall -f ops/helm/emall/values-empty-cluster.yaml > target/emall-new-cluster.yml
           grep -q 'EMALL_SHARDING_KEYHASH: "MIX64_V2"' target/emall-new-cluster.yml
           grep -q 'EMALL_SHARDING_KEYHASH: "MODULO_V1"' target/emall-rendered.yml
           helm lint ops/loadtest --strict
@@ -91,34 +93,48 @@ jobs:
             --set mode=coordinator > target/loadtest-coordinator-rendered.yml
       - name: Validate rendered Kubernetes schemas
         run: |
+          python3 -m venv target/schema-tools
+          target/schema-tools/bin/pip install --only-binary=:all: PyYAML==6.0.3
           curl -fsSLO https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz
           curl -fsSLO https://github.com/yannh/kubeconform/releases/download/v0.7.0/CHECKSUMS
           grep 'kubeconform-linux-amd64.tar.gz$' CHECKSUMS | sha256sum --check
           tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
-          ./kubeconform -strict -summary -ignore-missing-schemas target/emall-rendered.yml \
-            target/loadtest-worker-rendered.yml target/loadtest-coordinator-rendered.yml
-      - uses: helm/kind-action@v1
+          PYTHON="$PWD/target/schema-tools/bin/python" KUBECONFORM="$PWD/kubeconform" \
+            bash ops/helm/validation/check-manifests.sh target/release-validation \
+              emall target/emall-rendered.yml emall target/emall-new-cluster.yml \
+              emall ops/k8s/external-secrets/runtime-secret.yml \
+              emall-loadtest target/loadtest-worker-rendered.yml emall-loadtest target/loadtest-coordinator-rendered.yml
+      - uses: helm/kind-action@v1.12.0
         with:
           cluster_name: emall-manifest-validation
-      - name: Install pinned rollout CRDs
-        run: |
-          kubectl create namespace argo-rollouts
-          kubectl apply -n argo-rollouts -f https://github.com/argoproj/argo-rollouts/releases/download/v1.8.3/install.yaml
-          kubectl wait --for=condition=Established --timeout=120s crd/rollouts.argoproj.io
-          kubectl wait --for=condition=Established --timeout=120s crd/analysistemplates.argoproj.io
+          version: v0.27.0
+          kubectl_version: v1.32.2
+          node_image: kindest/node:v1.32.2@sha256:f226345927d7e348497136874b6d207e0b32cc52154ad8323129352923a3142f
       - name: Run Kubernetes server-side dry run
         run: |
-          kubectl create namespace emall
-          helm template emall ops/helm/emall --namespace emall \
-            --set gatewayApi.enabled=false \
-            --set serviceMesh.enabled=false \
-            --set migration.externalSecrets.enabled=false > target/emall-server-dry-run.yml
-          kubectl apply --server-side --dry-run=server --namespace emall -f target/emall-server-dry-run.yml
-          kubectl create namespace emall-loadtest
-          kubectl apply --server-side --dry-run=server --namespace emall-loadtest \
-            -f target/loadtest-worker-rendered.yml
-          kubectl apply --server-side --dry-run=server --namespace emall-loadtest \
-            -f target/loadtest-coordinator-rendered.yml
+          kind get kubeconfig --name emall-manifest-validation > target/kind-validation.config
+          bash ops/helm/validation/check-admission.sh target/release-validation target/kind-validation.config
+      - name: Exercise the migration gate with a real init container
+        run: |
+          PYTHON="$PWD/target/schema-tools/bin/python" bash ops/helm/validation/check-migration-gate.sh \
+            target/release-validation target/kind-validation.config
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-evidence-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ops/helm/validation/crds.lock
+            ops/k8s/external-secrets/runtime-secret.yml
+            target/emall-rendered.yml
+            target/emall-new-cluster.yml
+            target/loadtest-*-rendered.yml
+            target/release-validation/crds/*.yaml
+            target/release-validation/manifest-index.tsv
+            target/release-validation/validated.sha256
+            target/release-validation/admission-isolated.*/*
+            target/release-validation/migration-gate.*/receipt
+            target/release-validation/migration-gate.*/PASS
 
   security-scan:
     runs-on: ubuntu-latest

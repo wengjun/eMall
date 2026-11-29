@@ -165,51 +165,48 @@ class KubernetesRuntimeManifestIT {
     void shouldGateChartRenderingSchemaAndServerDryRunInCi() throws IOException {
         String workflow = Files.readString(REPOSITORY_ROOT.resolve(".github/workflows/ci.yml"));
 
-        assertThat(workflow).contains("deployment-manifests:").contains("helm lint ops/helm/emall --strict")
-                .contains("helm template emall ops/helm/emall").contains("kubeconform-linux-amd64.tar.gz")
-                .contains("sha256sum --check").contains("-strict -summary -ignore-missing-schemas")
-                .contains("argoproj/argo-rollouts/releases/download/v1.8.3/install.yaml")
-                .contains("migration.externalSecrets.enabled=false")
-                .contains("kubectl apply --server-side --dry-run=server");
+        var jobs = (Map<?, ?>) yamlMap(workflow).get("jobs");
+        var job = (Map<?, ?>) jobs.get("deployment-manifests");
+        var steps = mapList(job.get("steps"));
+        var commands = steps.stream().filter(step -> step.containsKey("run"))
+                .collect(Collectors.toMap(step -> step.get("name").toString(), step -> step.get("run").toString()));
+        assertThat(commands.get("Lint and render production charts")).contains("cmp target/emall-rendered.yml");
+        assertThat(commands.get("Validate rendered Kubernetes schemas")).contains(
+                "check-manifests.sh target/release-validation", "emall target/emall-rendered.yml",
+                "emall target/emall-new-cluster.yml", "emall ops/k8s/external-secrets/runtime-secret.yml",
+                "emall-loadtest target/loadtest-worker-rendered.yml",
+                "emall-loadtest target/loadtest-coordinator-rendered.yml");
+        assertThat(commands.get("Run Kubernetes server-side dry run"))
+                .contains("check-admission.sh target/release-validation target/kind-validation.config")
+                .doesNotContain("helm template", "--set");
+        assertThat(commands.get("Exercise the migration gate with a real init container"))
+                .contains("check-migration-gate.sh", "target/release-validation target/kind-validation.config");
     }
 
     @Test
     void shouldRenderOneCompleteAndUniqueProductionManifestWithHelm() throws Exception {
-        Path helm = helmExecutable();
-        if (helm == null) {
-            if (Boolean.parseBoolean(System.getenv("EMALL_INTEGRATION_REQUIRE_HELM"))) {
-                fail("Helm is required but no executable was found");
-            }
-            Assumptions.abort("Helm executable is not available");
-        }
-
-        Path output = Files.createTempFile(Path.of("target"), "helm-rendered-", ".yaml");
-        String rendered;
-        try {
-            Process process = new ProcessBuilder(helm.toString(), "template", "emall", CHART_DIR.toString(),
-                    "--namespace", "emall").redirectErrorStream(true).redirectOutput(output.toFile()).start();
-            boolean completed = process.waitFor(60, TimeUnit.SECONDS);
-            if (!completed) {
-                process.destroyForcibly();
-                fail("Helm rendering timed out");
-            }
-            rendered = Files.readString(output, StandardCharsets.UTF_8);
-            assertThat(process.exitValue()).as(rendered).isZero();
-            assertThat(rendered).doesNotContain(":latest").doesNotContain("kind: Deployment");
-        } finally {
-            Files.deleteIfExists(output);
-        }
+        var result = render();
+        assertThat(result.exitCode()).as(result.output()).isZero();
+        String rendered = result.output();
+        assertThat(rendered).doesNotContain(":latest").doesNotContain("kind: Deployment");
 
         Map<String, Integer> kindCounts = new LinkedHashMap<>();
         Set<String> resourceKeys = new HashSet<>();
         Set<String> rolloutNames = new HashSet<>();
         Set<String> migrationJobNames = new HashSet<>();
+        Set<String> customTypes = new HashSet<>();
         for (Object value : yaml().loadAll(rendered)) {
             if (!(value instanceof Map<?, ?> resource)) {
                 continue;
             }
             String apiVersion = String.valueOf(resource.get("apiVersion"));
             String kind = String.valueOf(resource.get("kind"));
+            String[] api = apiVersion.split("/");
+            if (api.length == 2 && !Set
+                    .of("apps", "autoscaling", "batch", "networking.k8s.io", "policy", "rbac.authorization.k8s.io")
+                    .contains(api[0])) {
+                customTypes.add(kind.toLowerCase(java.util.Locale.ROOT) + "-" + api[0] + "-" + api[1]);
+            }
             Map<?, ?> metadata = (Map<?, ?>) resource.get("metadata");
             String name = String.valueOf(metadata.get("name"));
             kindCounts.merge(kind, 1, Integer::sum);
@@ -217,6 +214,16 @@ class KubernetesRuntimeManifestIT {
                     .as("duplicate rendered resource %s/%s/%s", apiVersion, kind, name).isTrue();
             if (kind.equals("Rollout")) {
                 rolloutNames.add(name);
+                var manifest = resource.toString();
+                if (name.equals("routing")) {
+                    for (String key : List.of("url", "username", "password")) {
+                        assertThat(manifest)
+                                .contains("name=EMALL_ROUTING_WITNESS_" + key.toUpperCase(java.util.Locale.ROOT)
+                                        + ", valueFrom={secretKeyRef={name=emall-routing-witness, key=" + key);
+                    }
+                } else {
+                    assertThat(manifest).doesNotContain("emall-routing-witness", "EMALL_ROUTING_WITNESS_");
+                }
             }
             if (kind.equals("Job") && name.contains("-migration-")) {
                 migrationJobNames.add(name);
@@ -224,6 +231,16 @@ class KubernetesRuntimeManifestIT {
         }
 
         assertThat(rolloutNames).containsExactlyInAnyOrderElementsOf(ONLINE_SERVICES);
+        var pins = Files.readAllLines(REPOSITORY_ROOT.resolve("ops/helm/validation/crds.lock")).stream()
+                .map(line -> line.split(" ")).toList();
+        pins.forEach(pin -> {
+            assertThat(pin).hasSize(3);
+            assertThat(pin[0]).matches("[0-9a-f]{64}");
+            assertThat(pin[2]).startsWith("https://raw.githubusercontent.com/");
+        });
+        assertThat(pins.stream().map(pin -> pin[1]).toList()).containsExactlyInAnyOrderElementsOf(customTypes);
+        assertThat(yamlMap(Files.readString(MANIFEST_DIR.resolve("external-secrets/runtime-secret.yml"))))
+                .containsEntry("apiVersion", "external-secrets.io/v1");
         assertThat(migrationJobNames).hasSize(MIGRATION_RUNNER_SERVICES.size());
         for (String service : MIGRATION_RUNNER_SERVICES) {
             assertThat(migrationJobNames).filteredOn(name -> name.startsWith(service + "-migration-")).singleElement()
