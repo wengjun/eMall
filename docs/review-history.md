@@ -345,8 +345,8 @@
 - 影响：两次调用之间失败会产生可登录但没有用户档案的孤儿身份；重试时可能发生手机号、主体和用户 ID 绑定冲突；
   停用或删除只在一个服务生效时可能继续访问业务数据或违反隐私删除要求。
 - 证据：[CheckoutSmokeApplication.java](../smoke/src/main/java/com/emall/smoke/CheckoutSmokeApplication.java#L41)、
-  [IdentityService.java](../identity/src/main/java/com/emall/identity/IdentityService.java#L55)、
-  [UserController.java](../user/src/main/java/com/emall/user/api/UserController.java#L42)。
+  [IdentityService.java](https://github.com/wengjun/eMall/blob/a5fabebd4a0a2e254c32df1d34686d9a4c527bd2/identity/src/main/java/com/emall/identity/IdentityService.java#L55)、
+  [UserController.java](https://github.com/wengjun/eMall/blob/a5fabebd4a0a2e254c32df1d34686d9a4c527bd2/user/src/main/java/com/emall/user/api/UserController.java#L42)。
 - 修复方向：定义账户生命周期的权威服务和状态机；由身份服务通过 Outbox 发布版本化 `AccountCreated`、
   `AccountSuspended`、`AccountDeleted` 事件，用户服务幂等创建和同步档案，或者建立专用注册 Saga；增加孤儿扫描、
   绑定校验、补偿和隐私删除编排。
@@ -443,9 +443,9 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
 - 问题：登录接口只接收账号标识和设备号，没有密码、短信验证码、扫码凭证或其他身份因子。权限授予、
   会话撤销、服务客户端注册和商家子账号创建接口也没有管理员认证。
 - 影响：知道账号 `subject` 的调用者可以为该账号创建有效会话；匿名调用者还可以修改权限和注册内部客户端。
-- 证据：[IdentityService.java](../identity/src/main/java/com/emall/identity/IdentityService.java#L39)、
-  [IdentityController.java](../identity/src/main/java/com/emall/identity/IdentityController.java#L31)、
-  [IdentityController.java](../identity/src/main/java/com/emall/identity/IdentityController.java#L47)。
+- 证据：[IdentityService.java](https://github.com/wengjun/eMall/blob/dcb59accdcf81661839283abeb0ff8a861510a77/identity/src/main/java/com/emall/identity/IdentityService.java#L39)、
+  [IdentityController.java](https://github.com/wengjun/eMall/blob/dcb59accdcf81661839283abeb0ff8a861510a77/identity/src/main/java/com/emall/identity/IdentityController.java#L31)、
+  [IdentityController.java](https://github.com/wengjun/eMall/blob/dcb59accdcf81661839283abeb0ff8a861510a77/identity/src/main/java/com/emall/identity/IdentityController.java#L47)。
 - 修复方向：实现密码或验证码认证、凭证哈希、失败锁定、会话轮换和管理员 RBAC；管理接口必须只允许经过
   强认证和审计的管理员调用。
 - 验收标准：错误凭证无法登录；匿名用户无法调用管理接口；越权、暴力破解、会话吊销和权限边界均有自动化测试。
@@ -521,7 +521,7 @@ Maven 构建成功、存在接口或存在配置文件，均不能单独作为�
   保存在业务分片中，却在确定目标分片前查询；Outbox、过期任务和补偿任务也没有跨分片扫描能力。
 - 影响：当前部署仍是单库；开启分片后会出现数据写入错误库、按 ID 查询不到、事件不发布和补偿任务漏处理。
 - 证据：[ShardRoutingAutoConfiguration.java](../common/src/main/java/com/emall/common/sharding/ShardRoutingAutoConfiguration.java#L39)、
-  [UserService.java](../user/src/main/java/com/emall/user/service/UserService.java#L38)、
+  [UserService.java](https://github.com/wengjun/eMall/blob/dcb59accdcf81661839283abeb0ff8a861510a77/user/src/main/java/com/emall/user/service/UserService.java#L38)、
   [OrderService.java](../order/src/main/java/com/emall/order/service/OrderService.java#L332)、
   [OutboxPublisherSupport.java](../common/src/main/java/com/emall/common/outbox/OutboxPublisherSupport.java#L53)。
 - 修复方向：在事务开始前确定分片；统一实体的主分片键；把全局路由索引放入独立路由存储；Outbox 和后台任务按
