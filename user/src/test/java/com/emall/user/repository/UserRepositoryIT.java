@@ -22,31 +22,32 @@ import com.emall.common.messaging.ProcessedMessageRecordMapper;
 import com.emall.common.outbox.OutboxEventRecord;
 import com.emall.user.messaging.IdentityAccountEventConsumer;
 import com.emall.user.service.UserService;
+import com.emall.testsupport.MySqlContractDatabase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.Duration;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.HexFormat;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.MySQLContainer;
 
 @SpringBootTest(properties = {"emall.storage=jdbc", "spring.flyway.enabled=true",
         "spring.kafka.listener.auto-startup=false", "spring.task.scheduling.enabled=false",
-        "emall.events.outbox-publish-delay=1h", "emall.user.release-delay=1h"})
-@EnabledIf("dockerIsAvailable")
+        "emall.events.outbox-publish-delay=PT1H", "emall.user.release-delay=PT1H"})
 class UserRepositoryIT {
-    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.4").withDatabaseName("emall_user")
-            .withUsername("emall").withPassword("emall").withStartupTimeout(Duration.ofMinutes(2));
+    @TempDir
+    static Path work;
+    @RegisterExtension
+    static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
 
     @Autowired
     private UserRepository userRepository;
@@ -71,31 +72,19 @@ class UserRepositoryIT {
 
     @DynamicPropertySource
     static void databaseProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> mysql().getJdbcUrl());
-        registry.add("spring.datasource.username", () -> mysql().getUsername());
-        registry.add("spring.datasource.password", () -> mysql().getPassword());
-    }
-
-    @AfterAll
-    static void stopMysql() {
-        mysql.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
+        registry.add("spring.datasource.url", () -> MYSQL.dataSource().getUrl());
+        registry.add("spring.datasource.username", () -> MYSQL.dataSource().getUsername());
+        registry.add("spring.datasource.password", () -> MYSQL.dataSource().getPassword());
     }
 
     @Test
     void racingRegistrationsAndProfileMutationsPreserveOwnershipAndRestrictions() throws Exception {
-        var db = new org.springframework.jdbc.datasource.DriverManagerDataSource(mysql.getJdbcUrl(),
-                mysql.getUsername(), mysql.getPassword());
-        ProfileMutationContract.exercise(db);
+        ProfileMutationContract.exercise(MYSQL.dataSource());
     }
 
     @Test
     void recoversErasedMobileOwnershipAfterProfileCommit() throws Exception {
-        var db = new org.springframework.jdbc.datasource.DriverManagerDataSource(mysql.getJdbcUrl(),
-                mysql.getUsername(), mysql.getPassword());
+        var db = MYSQL.dataSource();
         MobileReleaseContract.exercise(db);
         DeletionReceiptContract.exercise(db);
     }
@@ -165,10 +154,4 @@ class UserRepositoryIT {
         assertThat(userRepository.findByMobile(unclaimed)).get().extracting(UserAccount::userId).isEqualTo(7302L);
     }
 
-    private static MySQLContainer<?> mysql() {
-        if (!mysql.isRunning()) {
-            mysql.start();
-        }
-        return mysql;
-    }
 }

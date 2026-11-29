@@ -7,6 +7,7 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -19,33 +20,21 @@ import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
 
-@AutoConfiguration
+@AutoConfiguration(afterName = {"com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration",
+        "org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration"})
 @ConditionalOnClass(ProcessedMessageRecordMapper.class)
 @Import(MessagingAutoConfiguration.MessagingMapperScanConfiguration.class)
 public class MessagingAutoConfiguration {
     @Bean
-    @ConditionalOnBean(ProcessedMessageRecordMapper.class)
+    @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
     @ConditionalOnMissingBean
-    ProcessedMessageRepository mybatisPlusProcessedMessageRepository(ProcessedMessageRecordMapper mapper) {
-        return new MybatisPlusProcessedMessageRepositorySupport(mapper) {
-        };
-    }
-
-    @Bean
-    @ConditionalOnMissingBean({ProcessedMessageRepository.class, ProcessedMessageRecordMapper.class})
     ProcessedMessageRepository inMemoryProcessedMessageRepository() {
         return new InMemoryProcessedMessageRepository();
     }
 
     @Bean
-    @ConditionalOnBean(AggregateVersionRecordMapper.class)
+    @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
     @ConditionalOnMissingBean
-    AggregateVersionGuard mybatisPlusAggregateVersionGuard(AggregateVersionRecordMapper mapper) {
-        return new MybatisPlusAggregateVersionGuard(mapper);
-    }
-
-    @Bean
-    @ConditionalOnMissingBean({AggregateVersionGuard.class, AggregateVersionRecordMapper.class})
     AggregateVersionGuard inMemoryAggregateVersionGuard() {
         return new InMemoryAggregateVersionGuard();
     }
@@ -66,7 +55,20 @@ public class MessagingAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnBean(SqlSessionFactory.class)
+    @ConditionalOnProperty(name = "emall.storage", havingValue = "jdbc", matchIfMissing = true)
     @MapperScan(basePackages = "com.emall.common.messaging", annotationClass = Mapper.class)
     static class MessagingMapperScanConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        ProcessedMessageRepository mybatisPlusProcessedMessageRepository(ProcessedMessageRecordMapper mapper) {
+            return new MybatisPlusProcessedMessageRepositorySupport(mapper) {
+            };
+        }
+
+        @Bean
+        @ConditionalOnMissingBean
+        AggregateVersionGuard mybatisPlusAggregateVersionGuard(AggregateVersionRecordMapper mapper) {
+            return new MybatisPlusAggregateVersionGuard(mapper);
+        }
     }
 }

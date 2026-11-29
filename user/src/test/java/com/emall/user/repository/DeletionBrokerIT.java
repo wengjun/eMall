@@ -34,8 +34,8 @@ import org.testcontainers.utility.DockerImageName;
 
 @Testcontainers
 @EnabledIf("dockerIsAvailable")
-@SpringBootTest(properties = {"emall.storage=jdbc", "spring.flyway.enabled=true", "emall.user.release-delay=1h",
-        "emall.events.outbox-publish-delay=1h", "emall.events.identity-topic=erase.commands",
+@SpringBootTest(properties = {"emall.storage=jdbc", "spring.flyway.enabled=true", "emall.user.release-delay=PT1H",
+        "emall.events.outbox-publish-delay=PT1H", "emall.events.identity-topic=erase.commands",
         "emall.events.user-profile-topic=erase.receipts"})
 class DeletionBrokerIT {
     @Container
