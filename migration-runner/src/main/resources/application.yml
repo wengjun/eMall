@@ -11,6 +11,7 @@ emall:
     service: ${EMALL_MIGRATION_SERVICE:}
     region: ${EMALL_MIGRATION_REGION:default}
     shards: ${EMALL_MIGRATION_SHARDS:0}
+    database-shard-count: ${EMALL_MIGRATION_DATABASE_SHARD_COUNT:0}
     jdbc-url-template: ${EMALL_MIGRATION_JDBC_URL_TEMPLATE:}
     username: ${EMALL_MIGRATION_DB_USERNAME:}
     password: ${EMALL_MIGRATION_DB_PASSWORD:}
@@ -22,6 +23,7 @@ emall:
     dry-run: ${EMALL_MIGRATION_DRY_RUN:false}
     create-physical-tables: ${EMALL_MIGRATION_CREATE_PHYSICAL_TABLES:false}
     default-table-shard-count: ${EMALL_TABLE_SHARD_COUNT:64}
+    outbox-table-shard-count: ${EMALL_OUTBOX_TABLE_SHARD_COUNT:64}
     cell-id: ${EMALL_CELL_ID:cell-a}
     canary-shard-count: ${EMALL_MIGRATION_CANARY_SHARD_COUNT:1}
     batch-size: ${EMALL_MIGRATION_BATCH_SIZE:4}

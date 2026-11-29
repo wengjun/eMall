@@ -100,15 +100,14 @@ spec:
           image: {{ $.Values.migration.waiterImage | quote }}
           imagePullPolicy: IfNotPresent
           command:
-            - sh
-            - -ec
-            - >-
-              kubectl --server=https://kubernetes.default.svc
-              --token="$(cat /var/run/secrets/emall/token)"
-              --certificate-authority=/var/run/secrets/emall/ca.crt
-              --namespace={{ $.Release.Namespace }} wait --for=condition=complete
-              job/{{ printf "%s-migration-%s" .name (replace "." "-" $.Values.migration.imageTag) | trunc 63 | trimSuffix "-" }}
-              --timeout={{ $.Values.migration.activeDeadlineSeconds }}s
+            - /bin/kubectl
+          args:
+            - wait
+            - --namespace={{ $.Release.Namespace }}
+            - --cache-dir=/tmp/discovery
+            - --for=condition=complete
+            - job/{{ include "emall.migrationJobName" (dict "service" . "root" $) }}
+            - --timeout={{ $.Values.migration.activeDeadlineSeconds }}s
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -124,8 +123,10 @@ spec:
               memory: 128Mi
           volumeMounts:
             - name: migration-api
-              mountPath: /var/run/secrets/emall
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+            - name: migration-cache
+              mountPath: /tmp
       {{- end }}
       containers:
         - name: {{ .name }}
@@ -248,12 +249,14 @@ spec:
           emptyDir:
             sizeLimit: 1Gi
         {{- if and $.Values.migration.enabled (ne .database false) }}
+        - name: migration-cache
+          emptyDir:
+            sizeLimit: 32Mi
         - name: migration-api
           projected:
             defaultMode: 0440
             sources:
               - serviceAccountToken:
-                  audience: https://kubernetes.default.svc
                   expirationSeconds: 3600
                   path: token
               - configMap:

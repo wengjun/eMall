@@ -1,20 +1,26 @@
-{{- if .Values.migration.enabled }}
-{{- range .Values.services }}
-{{- if ne .database false }}
-{{- $tag := replace "." "-" $.Values.migration.imageTag }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ printf "%s-migration-%s" .name $tag | trunc 63 | trimSuffix "-" }}
-  labels:
-    {{- include "emall.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ .name }}-migration
-  annotations:
-    emall.io/operator: {{ $.Values.migration.operator | quote }}
-    emall.io/failure-domain: {{ .name | quote }}
-    emall.io/recovery-policy: flyway-idempotent-rerun
-    emall.io/schema-phase: {{ $.Values.migration.phase | lower | quote }}
+{{- define "emall.migrationJobSpec" }}
+{{- $ := .root }}
+{{- with .service }}
+{{- $sharded := default false .sharding }}
+{{- $count := ternary (int $.Values.global.env.EMALL_DB_SHARD_COUNT) 1 $sharded }}
+{{- $shards := ternary $.Values.migration.shardedShards "0" $sharded }}
+{{- $selected := splitList "," $shards }}
+{{- if ne (len $selected) $count }}
+{{- fail (printf "%s migration gate requires all %d physical shards" .name $count) }}
+{{- end }}
+{{- $service := .name }}
+{{- $seen := dict }}
+{{- range $selected }}
+{{- if or (ne . (toString (atoi .))) (ge (atoi .) $count) (lt (atoi .) 0) (hasKey $seen .) }}
+{{- fail (printf "%s migration gate has invalid or duplicate shard %s" $service .) }}
+{{- end }}
+{{- $_ := set $seen . true }}
+{{- end }}
+{{- $env := mergeOverwrite (deepCopy $.Values.global.env) (default dict .env) }}
+{{- $dbPrefix := printf "emall_%s" .name }}
+{{- if and $sharded (ne (default $dbPrefix (index $env (printf "EMALL_%s_DB_SHARD_PREFIX" (upper .name)))) $dbPrefix) }}
+{{- fail (printf "%s migration gate requires the service-scoped database prefix %s" .name $dbPrefix) }}
+{{- end }}
 spec:
   backoffLimit: {{ $.Values.migration.backoffLimit }}
   activeDeadlineSeconds: {{ $.Values.migration.activeDeadlineSeconds }}
@@ -52,7 +58,15 @@ spec:
             - name: EMALL_MIGRATION_REGION
               value: {{ $.Values.migration.region | quote }}
             - name: EMALL_MIGRATION_SHARDS
-              value: {{ ternary $.Values.migration.shardedShards "0" (default false .sharding) | quote }}
+              value: {{ $shards | quote }}
+            - name: EMALL_MIGRATION_DATABASE_SHARD_COUNT
+              value: {{ $count | quote }}
+            - name: EMALL_TABLE_SHARD_COUNT
+              value: {{ default "64" $env.EMALL_TABLE_SHARD_COUNT | quote }}
+            - name: EMALL_OUTBOX_TABLE_SHARD_COUNT
+              value: {{ default "64" $env.EMALL_OUTBOX_TABLE_SHARD_COUNT | quote }}
+            - name: EMALL_CELL_ID
+              value: {{ default "cell-a" $env.EMALL_CELL_ID | quote }}
             - name: EMALL_MIGRATION_JDBC_URL_TEMPLATE
               value: {{ printf "jdbc:mysql://%s:%v/{database}?%s" $.Values.database.host $.Values.database.port $.Values.database.jdbcParameters | quote }}
             - name: EMALL_MIGRATION_LOCATIONS
@@ -93,6 +107,31 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+{{- end }}
+{{- end }}
+
+{{- define "emall.migrationJobName" }}
+{{- printf "%s-migration-%s" .service.name (include "emall.migrationJobSpec" . | sha256sum | trunc 24) }}
+{{- end }}
+
+{{- if .Values.migration.enabled }}
+{{- range .Values.services }}
+{{- if ne .database false }}
+{{- $context := dict "service" . "root" $ }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "emall.migrationJobName" $context }}
+  labels:
+    {{- include "emall.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}-migration
+  annotations:
+    emall.io/operator: {{ $.Values.migration.operator | quote }}
+    emall.io/failure-domain: {{ .name | quote }}
+    emall.io/recovery-policy: flyway-idempotent-rerun
+    emall.io/schema-phase: {{ $.Values.migration.phase | lower | quote }}
+{{ include "emall.migrationJobSpec" $context | trim }}
 {{- end }}
 {{- end }}
 {{- end }}

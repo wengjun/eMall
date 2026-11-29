@@ -101,7 +101,7 @@ migration:
   pauseBetweenBatches: 30s
   activeDeadlineSeconds: 3600
   backoffLimit: 0
-  waiterImage: registry.k8s.io/kubectl:v1.30.14
+  waiterImage: registry.k8s.io/kubectl:v1.32.2@sha256:b48ea9c7a5306ad509987009af385561476e4a4c4c75de99bd4b4efbe4d66332
   createPhysicalTables: true
   phase: EXPAND
   allowDestructiveChanges: false

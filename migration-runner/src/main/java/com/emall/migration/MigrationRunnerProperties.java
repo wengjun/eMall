@@ -18,6 +18,7 @@ public class MigrationRunnerProperties {
     private String service = "";
     private String region = "default";
     private List<Integer> shards = new ArrayList<>(List.of(0));
+    private int databaseShardCount;
     private String jdbcUrlTemplate = "";
     private String username = "";
     private String password = "";
@@ -29,6 +30,7 @@ public class MigrationRunnerProperties {
     private boolean dryRun;
     private boolean createPhysicalTables;
     private int defaultTableShardCount = 64;
+    private int outboxTableShardCount = 64;
     private String cellId = "cell-a";
     private int canaryShardCount = 1;
     private int batchSize = 4;
@@ -43,11 +45,9 @@ public class MigrationRunnerProperties {
     public List<MigrationTarget> expandTargets() {
         String normalizedService = normalizeService();
         List<Integer> normalizedShards = normalizeShards();
-        boolean suffixedDatabase =
-                normalizedShards.size() > 1 || normalizedShards.stream().anyMatch(shard -> shard > 0);
         List<MigrationTarget> targets = new ArrayList<>(normalizedShards.size());
         for (Integer shard : normalizedShards) {
-            targets.add(target(normalizedService, shard, suffixedDatabase));
+            targets.add(target(normalizedService, shard));
         }
         return List.copyOf(targets);
     }
@@ -56,12 +56,12 @@ public class MigrationRunnerProperties {
         return MigrationBatchPlanner.plan(expandTargets(), canaryShardCount, batchSize);
     }
 
-    private MigrationTarget target(String normalizedService, int shard, boolean suffixedDatabase) {
+    private MigrationTarget target(String normalizedService, int shard) {
         String shardText = "%02d".formatted(shard);
         String databasePrefix = "emall_%s".formatted(normalizedService.replace('-', '_'));
-        String database = suffixedDatabase ? databasePrefix + '_' + shardText : databasePrefix;
+        String database = databaseShardCount > 1 ? databasePrefix + '_' + shardText : databasePrefix;
         String jdbcUrl = replaceTokens(jdbcUrlTemplate, normalizedService, shardText, database);
-        validateDatabaseScope(jdbcUrl, databasePrefix);
+        validateDatabaseScope(jdbcUrl, database);
         if (!dryRun && (!StringUtils.hasText(username) || !StringUtils.hasText(password))) {
             throw new IllegalStateException("service-scoped migration username and password must be configured");
         }
@@ -93,13 +93,19 @@ public class MigrationRunnerProperties {
     }
 
     private List<Integer> normalizeShards() {
+        if (databaseShardCount <= 0) {
+            throw new IllegalStateException("emall.migration.database-shard-count must specify the physical topology");
+        }
         if (shards == null || shards.isEmpty()) {
             throw new IllegalStateException("emall.migration.shards must contain at least one shard");
         }
-        if (shards.stream().anyMatch(shard -> shard == null || shard < 0)) {
-            throw new IllegalStateException("emall.migration.shards must contain non-negative shard indexes");
+        if (shards.stream().anyMatch(shard -> shard == null || shard < 0 || shard >= databaseShardCount)) {
+            throw new IllegalStateException("emall.migration.shards contains an index outside the physical topology");
         }
         List<Integer> normalized = shards.stream().distinct().sorted().toList();
+        if (normalized.size() != shards.size()) {
+            throw new IllegalStateException("emall.migration.shards must not contain duplicate indexes");
+        }
         if (canaryShardCount <= 0 || canaryShardCount > normalized.size()) {
             throw new IllegalStateException(
                     "emall.migration.canary-shard-count must be between one and the shard count");
@@ -116,7 +122,7 @@ public class MigrationRunnerProperties {
         return normalized;
     }
 
-    private void validateDatabaseScope(String jdbcUrl, String databasePrefix) {
+    private void validateDatabaseScope(String jdbcUrl, String expectedDatabase) {
         if (jdbcUrl.toLowerCase().contains("createdatabaseifnotexist=true")) {
             throw new IllegalStateException("migration jobs cannot create databases");
         }
@@ -125,10 +131,8 @@ public class MigrationRunnerProperties {
         int queryStart = pathStart < 0 ? -1 : jdbcUrl.indexOf('?', pathStart + 1);
         String database =
                 pathStart < 0 ? "" : jdbcUrl.substring(pathStart + 1, queryStart < 0 ? jdbcUrl.length() : queryStart);
-        boolean serviceDatabase = database.equals(databasePrefix)
-                || database.matches(java.util.regex.Pattern.quote(databasePrefix) + "_[0-9]+");
-        if (!serviceDatabase) {
-            throw new IllegalStateException("migration JDBC URL escapes service database boundary: " + database);
+        if (!database.equals(expectedDatabase)) {
+            throw new IllegalStateException("migration JDBC URL must target the planned database: " + expectedDatabase);
         }
     }
 
@@ -147,7 +151,8 @@ public class MigrationRunnerProperties {
     }
 
     private PhysicalTableRule rule(String table) {
-        return new PhysicalTableRule(table, table, defaultTableShardCount, cellId);
+        int count = table.equals("outbox_event") ? outboxTableShardCount : defaultTableShardCount;
+        return new PhysicalTableRule(table, table, count, cellId);
     }
 
     private String replaceTokens(String value, String normalizedService, String shard, String database) {

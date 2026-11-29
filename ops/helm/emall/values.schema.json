@@ -60,7 +60,7 @@
                 "batchTimeout": {"type": "string", "minLength": 2},
                 "activeDeadlineSeconds": {"type": "integer", "minimum": 60},
                 "backoffLimit": {"type": "integer", "minimum": 0, "maximum": 3},
-                "waiterImage": {"type": "string", "minLength": 1, "pattern": ":[^:]+$"},
+                "waiterImage": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"},
                 "phase": {"enum": ["EXPAND", "CONTRACT"]},
                 "allowDestructiveChanges": {"type": "boolean"},
                 "externalSecrets": {

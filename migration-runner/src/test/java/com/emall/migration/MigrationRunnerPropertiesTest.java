@@ -12,6 +12,7 @@ class MigrationRunnerPropertiesTest {
     void expandsOnlyOneServiceAndPlansCanaryBeforeBoundedBatches() {
         MigrationRunnerProperties properties = validProperties("order");
         properties.setRegion("cn-east");
+        properties.setDatabaseShardCount(8);
         properties.setShards(List.of(7, 0, 3, 2, 1, 6, 5, 4));
         properties.setCanaryShardCount(1);
         properties.setBatchSize(3);
@@ -46,7 +47,39 @@ class MigrationRunnerPropertiesTest {
         properties.setJdbcUrlTemplate("jdbc:mysql://mysql:3306/emall_payment?serverTimezone=UTC");
 
         assertThatThrownBy(properties::expandTargets).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("escapes service database boundary");
+                .hasMessageContaining("planned database: emall_order");
+    }
+
+    @Test
+    void shardZeroCanaryUsesTheFullTopologyEvenWhenItRunsAlone() {
+        MigrationRunnerProperties properties = validProperties("order");
+        properties.setDatabaseShardCount(16);
+        assertThat(properties.expandTargets()).singleElement().satisfies(target -> {
+            assertThat(target.database()).isEqualTo("emall_order_00");
+            assertThat(target.jdbcUrl()).contains("/emall_order_00?");
+        });
+        properties.setJdbcUrlTemplate("jdbc:mysql://mysql/emall_order_01");
+        assertThatThrownBy(properties::expandTargets).hasMessageContaining("planned database: emall_order_00");
+        properties.setShards(List.of(0, 0));
+        assertThatThrownBy(properties::expandTargets).hasMessageContaining("duplicate indexes");
+        properties.setShards(List.of(16));
+        assertThatThrownBy(properties::expandTargets).hasMessageContaining("outside the physical topology");
+        properties.setDatabaseShardCount(0);
+        assertThatThrownBy(properties::expandTargets).hasMessageContaining("database-shard-count");
+    }
+
+    @Test
+    void usesTheOutboxLayoutIndependentlyOfBusinessTableCounts() {
+        for (String service : List.of("order", "product")) {
+            MigrationRunnerProperties properties = validProperties(service);
+            properties.setDefaultTableShardCount(8);
+            properties.setOutboxTableShardCount(32);
+            var rules = properties.expandTargets().get(0).physicalTables();
+            assertThat(rules).filteredOn(rule -> rule.sourceTable().equals("outbox_event")).singleElement()
+                    .satisfies(rule -> assertThat(rule.tableShardCount()).isEqualTo(32));
+            assertThat(rules).filteredOn(rule -> !rule.sourceTable().equals("outbox_event")).isNotEmpty()
+                    .allSatisfy(rule -> assertThat(rule.tableShardCount()).isEqualTo(8));
+        }
     }
 
     @Test
@@ -89,6 +122,7 @@ class MigrationRunnerPropertiesTest {
     private MigrationRunnerProperties validProperties(String service) {
         MigrationRunnerProperties properties = new MigrationRunnerProperties();
         properties.setService(service);
+        properties.setDatabaseShardCount(1);
         properties.setJdbcUrlTemplate("jdbc:mysql://mysql:3306/{database}?serverTimezone=UTC");
         properties.setUsername(service.replace('-', '_') + "_migration");
         properties.setPassword("secret");

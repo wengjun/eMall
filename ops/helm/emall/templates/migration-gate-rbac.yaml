@@ -1,5 +1,4 @@
 {{- if .Values.migration.enabled }}
-{{- $tag := replace "." "-" .Values.migration.imageTag }}
 {{- range .Values.services }}
 {{- if ne .database false }}
 ---
@@ -16,9 +15,10 @@ rules:
     resources:
       - jobs
     resourceNames:
-      - {{ printf "%s-migration-%s" .name $tag | trunc 63 | trimSuffix "-" }}
+      - {{ include "emall.migrationJobName" (dict "service" . "root" $) }}
     verbs:
       - get
+      - list
       - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1

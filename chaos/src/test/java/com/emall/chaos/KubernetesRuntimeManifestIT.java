@@ -140,9 +140,9 @@ class KubernetesRuntimeManifestIT {
         assertThat(runtimeSecret).doesNotContain("EMALL_MIGRATION_DB_USERNAME")
                 .doesNotContain("EMALL_MIGRATION_DB_PASSWORD").doesNotContain("key: emall/migration");
         assertThat(gate).contains("resourceNames:").contains("{{ .name }}-migration-gate").contains("- get")
-                .contains("- watch").doesNotContain("- list");
+                .contains("- watch").contains("- list");
         assertThat(rollout).contains("wait-for-schema-migration").contains("kubectl")
-                .contains("job/{{ printf \"%s-migration-%s\"").contains("serviceAccountToken:");
+                .contains("job/{{ include \"emall.migrationJobName\"").contains("serviceAccountToken:");
         for (String service : MIGRATION_RUNNER_SERVICES) {
             assertThat(REPOSITORY_ROOT.resolve(service).resolve("src/main/resources/db/migration"))
                     .as("migration directory for %s", service).isDirectory();
@@ -226,7 +226,8 @@ class KubernetesRuntimeManifestIT {
         assertThat(rolloutNames).containsExactlyInAnyOrderElementsOf(ONLINE_SERVICES);
         assertThat(migrationJobNames).hasSize(MIGRATION_RUNNER_SERVICES.size());
         for (String service : MIGRATION_RUNNER_SERVICES) {
-            assertThat(migrationJobNames).contains(service + "-migration-0-1-0");
+            assertThat(migrationJobNames).filteredOn(name -> name.startsWith(service + "-migration-")).singleElement()
+                    .asString().matches(service + "-migration-[0-9a-f]{24}");
         }
         assertThat(kindCounts).containsEntry("Rollout", ONLINE_SERVICES.size())
                 .containsEntry("Service", ONLINE_SERVICES.size())
@@ -251,6 +252,83 @@ class KubernetesRuntimeManifestIT {
         var shared = render("--set", "database.witnessSecretName=emall-runtime-secret");
         assertThat(shared.exitCode()).isNotZero();
         assertThat(shared.output()).contains("must not be the shared runtime secret");
+    }
+
+    @Test
+    void migrationGateUsesRuntimeTopologyAndRejectsIncompleteShardCoverage() throws Exception {
+        var partial = render("--set-string", "migration.shardedShards=0");
+        assertThat(partial.exitCode()).isNotZero();
+        assertThat(partial.output()).contains("requires all 8 physical shards");
+        var duplicate = render("--set-string", "migration.shardedShards=0\\,1\\,2\\,3\\,4\\,5\\,6\\,6");
+        assertThat(duplicate.exitCode()).isNotZero();
+        assertThat(duplicate.output()).contains("invalid or duplicate shard");
+        var full = render("--set-string", "global.env.EMALL_OUTBOX_TABLE_SHARD_COUNT=32");
+        assertThat(full.exitCode()).as(full.output()).isZero();
+        var counts = new LinkedHashMap<String, String>();
+        for (Object value : yaml().loadAll(full.output())) {
+            if (value instanceof Map<?, ?> job && "Job".equals(job.get("kind"))) {
+                var labels = (Map<?, ?>) ((Map<?, ?>) job.get("metadata")).get("labels");
+                counts.put(labels.get("app.kubernetes.io/component").toString(), job.toString());
+            }
+        }
+        assertThat(counts.get("order-migration")).contains("EMALL_MIGRATION_DATABASE_SHARD_COUNT, value=8",
+                "EMALL_OUTBOX_TABLE_SHARD_COUNT, value=32");
+        assertThat(counts.get("risk-migration")).contains("EMALL_MIGRATION_DATABASE_SHARD_COUNT, value=1");
+    }
+
+    @Test
+    void onlyTheInitContainerCanObserveTheExactMigrationSpec() throws Exception {
+        var original = checkedGateNames("--set-string", "migration.imageTag=v1.2");
+        assertThat(checkedGateNames("--set-string", "migration.imageTag=v1.2")).isEqualTo(original);
+        var formerlyAliased = checkedGateNames("--set-string", "migration.imageTag=v1-2");
+        var topology = checkedGateNames("--set-string", "migration.imageTag=v1.2", "--set-string",
+                "global.env.EMALL_OUTBOX_TABLE_SHARD_COUNT=32");
+        for (String service : MIGRATION_RUNNER_SERVICES) {
+            assertThat(formerlyAliased.get(service)).isNotEqualTo(original.get(service));
+            assertThat(topology.get(service)).isNotEqualTo(original.get(service));
+        }
+        assertThat(render("--set-string", "migration.waiterImage=registry.example/kubectl:tag").exitCode()).isNotZero();
+    }
+
+    private Map<String, String> checkedGateNames(String... values) throws Exception {
+        var result = render(values);
+        assertThat(result.exitCode()).as(result.output()).isZero();
+        var objects = new LinkedHashMap<String, Map<?, ?>>();
+        for (Object doc : yaml().loadAll(result.output())) {
+            if (doc instanceof Map<?, ?> object) {
+                objects.put(object.get("kind") + "/" + ((Map<?, ?>) object.get("metadata")).get("name"), object);
+            }
+        }
+        var names = new LinkedHashMap<String, String>();
+        for (String svc : MIGRATION_RUNNER_SERVICES) {
+            var rules = mapList(objects.get("Role/" + svc + "-migration-gate").get("rules"));
+            assertThat(rules).hasSize(1);
+            var rule = rules.get(0);
+            var name = ((List<?>) rule.get("resourceNames")).get(0).toString();
+            assertThat(rule).isEqualTo(Map.of("apiGroups", List.of("batch"), "resources", List.of("jobs"),
+                    "resourceNames", List.of(name), "verbs", List.of("get", "list", "watch")));
+            assertThat(objects).containsKey("Job/" + name);
+            var rollout = (Map<?, ?>) objects.get("Rollout/" + svc).get("spec");
+            var pod = (Map<?, ?>) ((Map<?, ?>) rollout.get("template")).get("spec");
+            assertThat(pod.get("serviceAccountName")).isEqualTo(svc);
+            assertThat(pod.get("automountServiceAccountToken")).isEqualTo(false);
+            var gate = mapList(pod.get("initContainers")).get(0);
+            assertThat(gate.get("command")).isEqualTo(List.of("/bin/kubectl"));
+            assertThat(gate.get("args")).isEqualTo(List.of("wait", "--namespace=emall", "--cache-dir=/tmp/discovery",
+                    "--for=condition=complete", "job/" + name, "--timeout=3600s"));
+            assertThat(mapList(gate.get("volumeMounts"))).contains(Map.of("name", "migration-api", "mountPath",
+                    "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly", true));
+            for (var container : mapList(pod.get("containers"))) {
+                assertThat(mapList(container.get("volumeMounts"))).extracting(m -> m.get("name"))
+                        .doesNotContain("migration-api", "migration-cache");
+            }
+            var projection = (Map<?, ?>) mapList(pod.get("volumes")).stream()
+                    .filter(v -> "migration-api".equals(v.get("name"))).findFirst().orElseThrow().get("projected");
+            assertThat(mapList(projection.get("sources")))
+                    .contains(Map.of("serviceAccountToken", Map.of("path", "token", "expirationSeconds", 3600)));
+            names.put(svc, name);
+        }
+        return names;
     }
 
     private Render render(String... overrides) throws Exception {
