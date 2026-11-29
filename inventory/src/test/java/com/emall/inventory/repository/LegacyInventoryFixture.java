@@ -11,6 +11,16 @@ class LegacyInventoryFixture {
     static final long SKU = 9830;
 
     @Bean
+    InventoryReadCheckpoint inventoryReadCheckpoint() {
+        return new InventoryReadCheckpoint();
+    }
+
+    @Bean
+    com.baomidou.mybatisplus.extension.plugins.inner.DynamicTableNameInnerInterceptor shardTables() {
+        return new com.emall.common.sharding.ShardRoutingAutoConfiguration().shardDynamicTableNameInnerInterceptor();
+    }
+
+    @Bean
     FlywayMigrationStrategy populatedInventoryMigration() {
         return migrations -> {
             var config = migrations.getConfiguration();

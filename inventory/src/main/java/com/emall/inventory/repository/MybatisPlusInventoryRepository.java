@@ -57,6 +57,11 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
     }
 
     @Override
+    public Optional<InventoryItem> findStockView(long skuId) {
+        return Optional.ofNullable(itemMapper.stockView(skuId)).map(InventoryItemMapper.StockView::item);
+    }
+
+    @Override
     public Optional<InventoryItem> findItemForUpdate(long skuId) {
         return Optional
                 .ofNullable(itemMapper

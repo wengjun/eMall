@@ -51,6 +51,20 @@ public class InMemoryInventoryRepository implements InventoryRepository {
     }
 
     @Override
+    public Optional<InventoryItem> findStockView(long skuId) {
+        return findItem(skuId).map(item -> {
+            if (item.mode() == InventoryMode.SINGLE_ROW) {
+                return item;
+            }
+            var summary = summarizeBuckets(skuId);
+            if (summary.bucketCount() == 0) {
+                throw new IllegalStateException("bucketed inventory has no buckets for skuId=" + skuId);
+            }
+            return item.aggregate(summary);
+        });
+    }
+
+    @Override
     public Optional<InventoryItem> findItemForUpdate(long skuId) {
         return findItem(skuId);
     }

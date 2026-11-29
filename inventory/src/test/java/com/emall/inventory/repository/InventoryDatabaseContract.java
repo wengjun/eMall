@@ -52,6 +52,49 @@ abstract class InventoryDatabaseContract {
     private InventoryService inventoryService;
     @Autowired
     private JdbcTemplate db;
+    @Autowired
+    private InventoryReadCheckpoint checkpoint;
+
+    @Test
+    void stockQueryDoesNotCombineOldBaseCountersWithNewBucketCounters() throws Exception {
+        executor = Executors.newSingleThreadExecutor();
+        verifySnapshot(9804, true);
+        verifySnapshot(9805, false);
+    }
+
+    private void verifySnapshot(long sku, boolean splitRead) throws Exception {
+        inventoryService.addStock("snapshot-seed", sku, 16);
+        inventoryService.reserve("snapshot-base-" + sku, sku, 4);
+        inventoryService.initializeBuckets(sku, 2);
+        assertThat(inventoryService.reserve("snapshot-bucket-" + sku, sku, 3).bucketNo()).isNotNull();
+        var sampled = new CountDownLatch(1);
+        var writer = executor.submit(() -> {
+            assertThat(sampled.await(10, TimeUnit.SECONDS)).isTrue();
+            inventoryService.release("snapshot-base-" + sku);
+            inventoryService.confirm("snapshot-bucket-" + sku);
+            return null;
+        });
+        checkpoint.afterFirstItemRead.set(() -> {
+            sampled.countDown();
+            writer.get(10, TimeUnit.SECONDS);
+            return null;
+        });
+        try {
+            var before = splitRead
+                    ? inventoryRepository.findItem(sku).orElseThrow()
+                            .aggregate(inventoryRepository.summarizeBuckets(sku))
+                    : inventoryService.get(sku);
+            assertThat(sampled.getCount()).isZero();
+            assertThat(List.of(before.reserved(), before.sold()))
+                    .isEqualTo(splitRead ? List.of(4L, 3L) : List.of(7L, 0L));
+        } finally {
+            checkpoint.afterFirstItemRead.remove();
+            sampled.countDown();
+        }
+        var after = inventoryService.get(sku);
+        assertThat(List.of(after.reserved(), after.sold())).containsExactly(0L, 3L);
+    }
+
     @Test
     void concurrentCutoverAndRestocksReconcileWithReplayedReservations() throws Exception {
         long sku = 9801;
@@ -191,6 +234,36 @@ abstract class InventoryDatabaseContract {
         assertThat(inventoryService.get(sku).total()).isEqualTo(7);
         assertThat(inventoryService.addStock("first-left", sku, 3).total()).isEqualTo(7);
         assertThat(inventoryRepository.findStockLedger(sku, 8)).hasSize(2);
+    }
+
+    @Test
+    void stockMutationsAndJoinedSnapshotUseTheSelectedPhysicalTables() {
+        long sku = 9806;
+        var tables = java.util.Map.of("inventory_item", "inventory_item_17", "inventory_bucket", "inventory_bucket_17",
+                "inventory_reservation", "inventory_reservation_17");
+        inventoryService.addStock("logical-seed", sku, 99);
+        tables.forEach((logical, physical) -> db.execute("CREATE TABLE " + physical + " LIKE " + logical));
+        var placement = new com.emall.common.sharding.ShardRoutingDecision("inventory_item", sku, 17, "cell-a",
+                "emall_inventory", 0, tables);
+        try (var ignored = com.emall.common.sharding.ShardContext.use(placement)) {
+            inventoryService.addStock("physical-seed", sku, 12);
+            inventoryService.initializeBuckets(sku, 2);
+            var reserved = inventoryService.reserve("physical-hold", sku, 3);
+            assertThat(reserved.bucketNo()).isNotNull();
+            inventoryService.confirm(reserved.requestId());
+            var view = inventoryService.get(sku);
+            assertThat(List.of(view.total(), view.sold(), view.available())).containsExactly(12L, 3L, 9L);
+        }
+        assertThat(inventoryService.get(sku).available()).isEqualTo(99);
+        assertThat(db.queryForObject("SELECT SUM(sold) FROM inventory_bucket_17 WHERE sku_id=?", Long.class, sku))
+                .isEqualTo(3L);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM inventory_reservation WHERE sku_id=?", Long.class, sku))
+                .isZero();
+    }
+
+    private long reservationUnits(long sku, String status) {
+        return db.queryForObject("SELECT SUM(quantity) FROM inventory_reservation WHERE sku_id=? AND status=?",
+                Long.class, sku, status);
     }
 
     private void race(List<Runnable> work) throws Exception {

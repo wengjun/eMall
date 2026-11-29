@@ -16,6 +16,8 @@ public interface InventoryRepository {
 
     Optional<InventoryItem> findItem(long skuId);
 
+    Optional<InventoryItem> findStockView(long skuId);
+
     Optional<InventoryItem> findItemForUpdate(long skuId);
 
     InventoryItem ensureItem(long skuId);

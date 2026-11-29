@@ -407,15 +407,8 @@ public class InventoryService {
     }
 
     private InventoryItem getInShard(long skuId) {
-        InventoryItem item = requireItem(skuId);
-        if (item.mode() != InventoryMode.BUCKETED) {
-            return item;
-        }
-        var summary = inventoryRepository.summarizeBuckets(skuId);
-        if (summary.bucketCount() == 0) {
-            throw new IllegalStateException("bucketed inventory has no buckets for skuId=" + skuId);
-        }
-        return item.aggregate(summary);
+        return inventoryRepository.findStockView(skuId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "inventory item not found"));
     }
 
     private InventoryItem requireItem(long skuId) {
