@@ -22,12 +22,13 @@ class OrderFailureEventConsumerTest {
 
     @Test
     void shouldReleaseInventoryReservationOnceForDuplicatedOrderCancelledEvent() throws Exception {
+        org.mockito.Mockito.when(inventoryService.reservationSku("reservation-001")).thenReturn(30001L);
         String message = message();
 
         consumer.onOrderEvent(message);
         consumer.onOrderEvent(message);
 
-        verify(inventoryService, times(1)).release("reservation-001");
+        verify(inventoryService, times(1)).releaseInCurrentShard("reservation-001", 30001L);
     }
 
     private String message() throws Exception {
@@ -38,5 +39,15 @@ class OrderFailureEventConsumerTest {
                 .create("order-event-90001", "Order", "90001", EventTypes.ORDER_CANCELLED, "order", "1.0.0", payload)
                 .withAggregateVersion(1);
         return objectMapper.writeValueAsString(event);
+    }
+
+    @Test
+    void rejectsMismatchedEventSkuBeforeRecordingTheMessage() throws Exception {
+        org.mockito.Mockito.when(inventoryService.reservationSku("reservation-001")).thenReturn(7L, 30001L);
+        var event = message();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> consumer.onOrderEvent(event))
+                .isInstanceOf(com.emall.common.exception.BusinessException.class).hasMessageContaining("SKU");
+        consumer.onOrderEvent(event);
+        verify(inventoryService).releaseInCurrentShard("reservation-001", 30001L);
     }
 }

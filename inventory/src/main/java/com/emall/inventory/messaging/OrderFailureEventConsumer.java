@@ -9,7 +9,7 @@ import com.emall.common.messaging.InMemoryAggregateVersionGuard;
 import com.emall.common.messaging.MessageConsumerTemplate;
 import com.emall.common.messaging.ProcessedMessageRepository;
 import com.emall.common.metrics.BusinessMetrics;
-import com.emall.common.sharding.ShardRouteIndex;
+import com.emall.common.region.OwnershipGuard;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.inventory.service.InventoryService;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -26,13 +26,13 @@ public class OrderFailureEventConsumer {
     private final MessageConsumerTemplate consumerTemplate;
     private final ObjectMapper objectMapper;
     private final ShardRoutingOperations shardRoutingOperations;
-    private final ShardRouteIndex shardRouteIndex;
+    private final OwnershipGuard ownership;
 
     public OrderFailureEventConsumer(ObjectMapper objectMapper, InventoryService inventoryService,
             BusinessMetrics businessMetrics, ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.order-failure-consumer-max-attempts:4}") int maxAttempts) {
         this(objectMapper, inventoryService, businessMetrics, processedMessageRepository, maxAttempts, null,
-                ShardRoutingOperations.noop(), ShardRouteIndex.local(), new InMemoryAggregateVersionGuard());
+                ShardRoutingOperations.noop(), OwnershipGuard.noop(), new InMemoryAggregateVersionGuard());
     }
 
     @Autowired
@@ -40,11 +40,11 @@ public class OrderFailureEventConsumer {
             BusinessMetrics businessMetrics, ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.order-failure-consumer-max-attempts:4}") int maxAttempts,
             PlatformTransactionManager transactionManager, ShardRoutingOperations shardRoutingOperations,
-            ShardRouteIndex shardRouteIndex, AggregateVersionGuard aggregateVersionGuard) {
+            OwnershipGuard ownership, AggregateVersionGuard aggregateVersionGuard) {
         this.inventoryService = inventoryService;
         this.objectMapper = objectMapper;
         this.shardRoutingOperations = shardRoutingOperations;
-        this.shardRouteIndex = shardRouteIndex;
+        this.ownership = ownership;
         this.consumerTemplate = new MessageConsumerTemplate(objectMapper, processedMessageRepository, businessMetrics,
                 maxAttempts, "inventory-order-failure-consumer", transactionManager, aggregateVersionGuard);
     }
@@ -54,24 +54,27 @@ public class OrderFailureEventConsumer {
     public void onOrderEvent(String message) throws JsonProcessingException {
         OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
         if (!EventTypes.ORDER_CANCELLED.equals(event.eventType())) {
-            consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, this::releaseReservation);
+            consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, ignored -> {
+            });
             return;
         }
         EventContractRegistry.validate(event);
-        String reservationId = OrderEventPayload.from(event).inventoryReservationId();
+        var payload = OrderEventPayload.from(event);
+        String reservationId = payload.inventoryReservationId();
         if (reservationId.isBlank()) {
-            consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, this::releaseReservation);
+            consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, ignored -> {
+            });
             return;
         }
-        long skuId = shardRouteIndex.resolveRequired("inventory-reservation", reservationId, reservationId.hashCode());
-        shardRoutingOperations.execute("processed_message", skuId,
-                () -> consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, this::releaseReservation));
-    }
-
-    private void releaseReservation(OutboxEvent event) {
-        String reservationId = OrderEventPayload.from(event).inventoryReservationId();
-        if (!reservationId.isBlank()) {
-            inventoryService.release(reservationId);
+        long skuId = inventoryService.reservationSku(reservationId);
+        if (payload.skuId() > 0 && payload.skuId() != skuId) {
+            throw new com.emall.common.exception.BusinessException(com.emall.common.api.ErrorCode.CONFLICT,
+                    "order cancellation SKU does not match reservation route");
         }
+        shardRoutingOperations.execute("processed_message", skuId, () -> {
+            ownership.checkWrite("inventory", skuId);
+            return consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED,
+                    ignored -> inventoryService.releaseInCurrentShard(reservationId, skuId));
+        });
     }
 }
