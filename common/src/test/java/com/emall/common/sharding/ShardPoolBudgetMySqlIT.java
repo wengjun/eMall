@@ -7,9 +7,16 @@ import com.emall.testsupport.MySqlContractDatabase;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -24,6 +31,131 @@ class ShardPoolBudgetMySqlIT {
 
     @RegisterExtension
     static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
+
+    @Test
+    void allPoolsLoseTheDatabaseAndRecoverWithoutExceedingTheApplicationSessionBudget() throws Exception {
+        var db = MYSQL.dataSource();
+        // This extension owns the disposable database. Never change an externally
+        // supplied server.
+        try (var admin = DriverManager.getConnection(db.getUrl(), "root", db.getPassword());
+                var primary = replica(db);
+                var secondary = replica(db);
+                var surge = replica(db);
+                var sql = admin.createStatement()) {
+            var replicas = List.of(primary, secondary, surge);
+            var workers = Executors.newFixedThreadPool(6);
+            var release = new CountDownLatch(1);
+            try {
+                var previous = new HashSet<Long>();
+                try (var a = primary.getConnection();
+                        var b = secondary.getConnection();
+                        var c = surge.getConnection()) {
+                    for (var open : List.of(a, b, c)) {
+                        previous.add(id(open));
+                    }
+                    assertThat(previous).hasSize(3);
+                    sql.execute("SET GLOBAL offline_mode = ON");
+                    for (var open : List.of(a, b, c)) {
+                        assertThatThrownBy(() -> id(open)).isInstanceOf(SQLException.class);
+                    }
+                }
+                var unavailable = new ArrayList<Future<Boolean>>();
+                var start = new CountDownLatch(1);
+                long beforeFailure = status(admin, "Connections");
+                for (int i = 0; i < 6; i++) {
+                    var pool = replicas.get(i % replicas.size());
+                    unavailable.add(workers.submit(() -> {
+                        start.await();
+                        try {
+                            borrow(pool);
+                            return false;
+                        } catch (SQLException expected) {
+                            return true;
+                        }
+                    }));
+                }
+                start.countDown();
+                for (var attempt : unavailable) {
+                    assertThat(attempt.get(8, TimeUnit.SECONDS)).as("Offline borrow rejected").isTrue();
+                }
+                long failedAttempts = status(admin, "Connections") - beforeFailure;
+                assertThat(failedAttempts).isPositive();
+                assertThat(applicationSessions(admin, db.getUsername())).isZero();
+
+                var acquired = new CountDownLatch(6);
+                var lastAcquisition = new java.util.concurrent.atomic.AtomicLong();
+                var recovered = new ArrayList<Future<Long>>();
+                long beforeRecovery = status(admin, "Connections");
+                long restoredAt = System.nanoTime();
+                sql.execute("SET GLOBAL offline_mode = OFF");
+                for (int i = 0; i < 6; i++) {
+                    var pool = replicas.get(i % replicas.size());
+                    recovered.add(workers.submit(() -> {
+                        try (var open = pool.getConnection()) {
+                            long session = id(open);
+                            lastAcquisition.accumulateAndGet(System.nanoTime(), Math::max);
+                            acquired.countDown();
+                            if (!release.await(15, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("Recovery assertion did not finish");
+                            }
+                            return session;
+                        }
+                    }));
+                }
+                long established = beforeRecovery;
+                long peakWindow = 0;
+                for (int second = 0; second < 8; second++) {
+                    TimeUnit.SECONDS.sleep(1);
+                    long attempts = status(admin, "Connections");
+                    peakWindow = Math.max(peakWindow, attempts - established);
+                    established = attempts;
+                    if (acquired.getCount() == 0) {
+                        break;
+                    }
+                }
+                assertThat(acquired.getCount()).as("All three pools recover without restart").isZero();
+                long recoveryMillis = TimeUnit.NANOSECONDS.toMillis(lastAcquisition.get() - restoredAt);
+                assertThat(applicationSessions(admin, db.getUsername())).as("Six held business sessions").isEqualTo(6);
+                assertThatThrownBy(() -> borrow(primary)).as("No seventh slot").isInstanceOf(SQLException.class);
+                assertThat(applicationSessions(admin, db.getUsername())).as("No overflow session").isEqualTo(6);
+                release.countDown();
+                var newSessions = new HashSet<Long>();
+                for (var request : recovered) {
+                    newSessions.add(request.get(5, TimeUnit.SECONDS));
+                }
+                assertThat(newSessions).hasSize(6).doesNotContainAnyElementsOf(previous);
+                org.slf4j.LoggerFactory.getLogger(getClass())
+                        .info("MySQL offline drill: {} offline attempts, {} recovery attempts, peak {} per sample, "
+                                + "six slots ready in {} ms", failedAttempts, established - beforeRecovery, peakWindow,
+                                recoveryMillis);
+            } finally {
+                release.countDown();
+                workers.shutdownNow();
+                sql.execute("SET GLOBAL offline_mode = OFF");
+            }
+        }
+    }
+
+    private long status(Connection admin, String name) throws SQLException {
+        try (var query = admin.prepareStatement(
+                "SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME=?")) {
+            query.setString(1, name);
+            try (var result = query.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                return result.getLong(1);
+            }
+        }
+    }
+
+    private long applicationSessions(Connection admin, String user) throws SQLException {
+        try (var query = admin.prepareStatement("SELECT COUNT(*) FROM information_schema.processlist WHERE user=?")) {
+            query.setString(1, user);
+            try (var result = query.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                return result.getLong(1);
+            }
+        }
+    }
 
     @Test
     void overlapAndConnectionLossRespectThePlannedBudgetAndIdleSessionsAreReclaimed() throws Exception {
