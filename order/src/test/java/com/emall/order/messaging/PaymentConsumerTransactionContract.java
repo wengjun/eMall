@@ -86,7 +86,7 @@ abstract class PaymentConsumerTransactionContract {
     private final InventoryClient inventory = mock(InventoryClient.class);
     private final ShardRoutingOperations routing = ShardRoutingOperations.noop();
     private final AtomicBoolean unavailable = new AtomicBoolean();
-    private final Clock recoveryClock = Clock.fixed(Instant.now().plusSeconds(60), java.time.ZoneOffset.UTC);
+    private final Clock recoveryClock = Clock.offset(Clock.systemUTC(), Duration.ofSeconds(60));
     private JdbcTemplate jdbc;
     private DataSourceTransactionManager transactionManager;
     private MybatisPlusOrderRepository orders;
@@ -154,14 +154,22 @@ abstract class PaymentConsumerTransactionContract {
         consumer(service).onPaymentEvent(payload);
     }
 
-    final void verifyCrashRecovery(String payload, boolean committed) throws Exception {
+    final void verifyStateAfterCrash(boolean committed) {
         assertThat(currentOrder().status()).isEqualTo(committed ? OrderStatus.PENDING_RETRY : OrderStatus.CREATED);
         for (String table : List.of("processed_message", "consumed_aggregate_version", "order_payment_confirmation")) {
             assertThat(count(table)).as(table).isEqualTo(committed ? 1 : 0);
         }
         assertThat(count("outbox_event")).isZero();
-        consumer(service).onPaymentEvent(payload);
-        consumer(newService()).onPaymentEvent(payload);
+    }
+
+    final PaymentEventConsumer replacementConsumer() {
+        return consumer(newService());
+    }
+
+    final void verifyCompensationResult() {
+        for (String table : List.of("processed_message", "consumed_aggregate_version", "order_payment_confirmation")) {
+            assertThat(count(table)).as(table).isOne();
+        }
         assertThat(messageStatus()).isEqualTo("PROCESSED");
         assertThat(runRecovery(newService())).isOne();
         assertThat(runRecovery(newService())).isZero();

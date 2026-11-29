@@ -18,7 +18,8 @@
 - `common`：MySQL 事务、Kafka Outbox/DLT、Redis 原语、Snowflake worker 租约、分片路由与路由索引。
 - `order`：支付消费意图与消费记录原子提交、失败回滚、重启补偿、下游事务边界、支付取消竞争、订单与 Outbox 原子更新。
   `PaymentEventConsumerTransactionIT` 在 H2 上运行；`PaymentEventConsumerMySqlIT` 使用 MySQL 8.4 和生产 Flyway
-  迁移运行同一组事务契约。前者不依赖 Docker，但不能替代后者及真实 Kafka、RPC、分片部署验证。
+  迁移运行同一组事务契约。后者还可启动真实 Kafka，在 MySQL 提交前后各终止一次独立消费者进程，
+  核对同组接管、位点和支付绑定。库存 RPC 为替身；H2 不验证 Kafka 接管。
 - `smoke`：带真实身份令牌的下单支付闭环、补偿恢复、对账、可观测、网关路由、幂等和内部操作安全。
 - `chaos`：混沌清单、Kubernetes 清单、Docker Compose 拓扑、可观测配置、安全和灰度清单。
 - 订单、支付、身份、库存、商品等核心模块使用行为测试验证权限边界、资金安全、Saga、资源回收和并发限制；
@@ -93,6 +94,11 @@ mvn -Pall-modules -pl user -am "-DskipITs=false" "-Dit.test=NativeDeletionBroker
 
 测试在临时目录启动 MySQL 和独立的 Kafka JVM，只监听本机；未指定两者路径时原生用例跳过。核对 Failsafe 中
 `NativeDeletionBrokerIT` 的两项实际通过、无跳过。Docker 强制模式仍运行 `DeletionBrokerIT`，不以原生结果替代。
+
+同一命令将 `-pl user` 改成 `-pl order`、测试名改成 `PaymentEventConsumerMySqlIT`，即可执行支付消费崩溃专项。
+核对两个 `brokerRedeliversAfterAbruptExit` 用例均未跳过。Kafka 不可用但 MySQL 可用时，普通模式仍运行纯数据库用例；
+强制 Docker 模式要求两个容器均可启动。订单新消费组从最早**仍保留**的支付消息开始，已有有效位点则从位点继续。
+若位点已落后于保留窗口，不能靠重置位点找回已删除的支付消息，须核对渠道账单、支付记录和订单。
 
 Docker 未安装、未启动或当前进程无法连接 daemon 时，非强制模式的 Testcontainers 测试可能被跳过。此时
 `mvn verify -DskipITs=false`

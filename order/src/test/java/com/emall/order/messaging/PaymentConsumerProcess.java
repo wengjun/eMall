@@ -27,7 +27,7 @@ final class PaymentConsumerProcess extends PaymentConsumerTransactionContract {
         fixture.attachPersistence();
         Path work = Path.of(args[0]);
         boolean committed = Boolean.parseBoolean(args[1]);
-        fixture.consumeWithReceiptHook(Files.readString(work.resolve("event.json")),
+        Runnable hook =
                 () -> TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                     @Override
                     public void beforeCommit(boolean readOnly) {
@@ -42,7 +42,20 @@ final class PaymentConsumerProcess extends PaymentConsumerTransactionContract {
                             checkpoint(work);
                         }
                     }
-                }));
+                });
+        if (args.length == 2) {
+            fixture.consumeWithReceiptHook(Files.readString(work.resolve("event.json")), hook);
+        } else {
+            try (var listener = PaymentBrokerListener.start(args[2], args[3], args[4], record -> {
+                try {
+                    fixture.consumeWithReceiptHook(record.value(), hook);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            })) {
+                new CountDownLatch(1).await(120, TimeUnit.SECONDS);
+            }
+        }
         throw new AssertionError("Listener returned without a process crash");
     }
 
