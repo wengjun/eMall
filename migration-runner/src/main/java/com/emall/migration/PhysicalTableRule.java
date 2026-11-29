@@ -12,4 +12,8 @@ public record PhysicalTableRule(String sourceTable, String tablePrefix, int tabl
             throw new IllegalArgumentException("tableShardCount must be positive");
         }
     }
+
+    String tableName(int index) {
+        return tableShardCount == 1 ? tablePrefix : "%s_%02d".formatted(tablePrefix, index);
+    }
 }

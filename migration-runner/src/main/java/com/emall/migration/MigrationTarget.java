@@ -6,5 +6,5 @@ public record MigrationTarget(String service, String region, int shard, String d
         String username, String password, List<String> locations, String historyTable, String operator, String batchId,
         boolean baselineOnMigrate, boolean dryRun, boolean createPhysicalTables, List<PhysicalTableRule> physicalTables,
         MigrationPhase phase, boolean allowDestructiveChanges, String minimumCompatibleVersion,
-        String approvalReference) {
+        String approvalReference, boolean inventoryV9WritersDrained) {
 }

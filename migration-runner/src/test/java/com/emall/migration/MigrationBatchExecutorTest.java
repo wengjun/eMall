@@ -41,6 +41,6 @@ class MigrationBatchExecutorTest {
         String database = "emall_order_%02d".formatted(shard);
         return new MigrationTarget("order", "default", shard, database, "jdbc:mysql://mysql:3306/" + database,
                 "order_migration", "secret", List.of("filesystem:/app/migrations"), "flyway_schema_history", "test",
-                "batch", false, true, false, List.of(), MigrationPhase.EXPAND, false, "", "");
+                "batch", false, true, false, List.of(), MigrationPhase.EXPAND, false, "", "", false);
     }
 }

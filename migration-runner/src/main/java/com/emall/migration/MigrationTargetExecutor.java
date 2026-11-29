@@ -50,12 +50,15 @@ public class MigrationTargetExecutor {
                 DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password());
                 Statement statement = connection.createStatement()) {
             statement.execute("SET SESSION lock_wait_timeout = 10");
+            if (target.inventoryV9WritersDrained()) {
+                log.info("Starting offline inventory conversion database={} approval={}", target.database(),
+                        target.approvalReference());
+                InventoryV9Upgrade.run(connection, target.physicalTables());
+            }
             for (PhysicalTableRule rule : target.physicalTables()) {
                 var schema = PhysicalTableSchema.inspect(connection, rule.sourceTable());
                 for (int index = 0; index < rule.tableShardCount(); index++) {
-                    String tableName = rule.tableShardCount() == 1
-                            ? rule.tablePrefix()
-                            : "%s_%02d".formatted(rule.tablePrefix(), index);
+                    String tableName = rule.tableName(index);
                     if (rule.sourceTable().equals(tableName)) {
                         if (schema.columns().isEmpty()) {
                             throw new SQLException("missing logical table " + tableName);

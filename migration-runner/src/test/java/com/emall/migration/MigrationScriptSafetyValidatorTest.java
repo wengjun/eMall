@@ -47,6 +47,7 @@ class MigrationScriptSafetyValidatorTest {
             String approval) {
         return new MigrationTarget("user", "default", 0, "emall_user", "jdbc:mysql://mysql:3306/emall_user",
                 "user_migration", "secret", List.of("filesystem:" + migrationDirectory), "flyway_schema_history",
-                "test", "batch-1", false, false, false, List.of(), phase, allowDestructive, minimumVersion, approval);
+                "test", "batch-1", false, false, false, List.of(), phase, allowDestructive, minimumVersion, approval,
+                false);
     }
 }

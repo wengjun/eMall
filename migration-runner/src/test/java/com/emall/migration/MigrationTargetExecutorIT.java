@@ -232,6 +232,11 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void interruptedLegacyInventoryShardUpgradePreservesOpeningBalances() throws Exception {
+        LegacyInventoryShardContract.exercise(url, user, password);
+    }
+
+    @Test
     void addsExpirationSchedulingToPopulatedReservationShardsWithoutChangingDeadlines() throws Exception {
         try (var admin = DriverManager.getConnection(url, "root", password); var sql = admin.createStatement()) {
             sql.execute("CREATE DATABASE emall_inventory_05");
@@ -379,7 +384,7 @@ class MigrationTargetExecutorIT {
                 createPhysicalTables
                         ? List.of(new PhysicalTableRule("user_account", "user_account", 2, "cell-a"))
                         : List.of(),
-                MigrationPhase.EXPAND, false, "", "");
+                MigrationPhase.EXPAND, false, "", "", false);
     }
 
     private boolean tableExists(String tableName) throws SQLException {

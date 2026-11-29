@@ -41,9 +41,15 @@ public class MigrationRunnerProperties {
     private boolean allowDestructiveChanges;
     private String minimumCompatibleVersion = "";
     private String approvalReference = "";
+    private boolean inventoryV9WritersDrained;
 
     public List<MigrationTarget> expandTargets() {
         String normalizedService = normalizeService();
+        if (inventoryV9WritersDrained && (!normalizedService.equals("inventory") || !createPhysicalTables
+                || defaultTableShardCount < 2 || !StringUtils.hasText(approvalReference))) {
+            throw new IllegalStateException(
+                    "offline V9 conversion requires inventory physical tables and an approval reference");
+        }
         List<Integer> normalizedShards = normalizeShards();
         List<MigrationTarget> targets = new ArrayList<>(normalizedShards.size());
         for (Integer shard : normalizedShards) {
@@ -74,7 +80,7 @@ public class MigrationRunnerProperties {
         return new MigrationTarget(normalizedService, region.trim(), shard, database, jdbcUrl, username, password,
                 resolvedLocations, historyTable, operator, batchId, baselineOnMigrate, dryRun, createPhysicalTables,
                 defaultPhysicalTables(normalizedService), phase, allowDestructiveChanges, minimumCompatibleVersion,
-                approvalReference);
+                approvalReference, inventoryV9WritersDrained);
     }
 
     private String normalizeService() {

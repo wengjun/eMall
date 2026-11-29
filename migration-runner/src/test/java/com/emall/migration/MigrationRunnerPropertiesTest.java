@@ -112,6 +112,25 @@ class MigrationRunnerPropertiesTest {
     }
 
     @Test
+    void requiresExplicitOfflineInventoryScopeAndAnApproval() {
+        var plan = validProperties("inventory");
+        assertThat(plan.expandTargets().get(0).inventoryV9WritersDrained()).isFalse();
+        plan.setInventoryV9WritersDrained(true);
+        plan.setCreatePhysicalTables(true);
+        assertThatThrownBy(plan::expandTargets).hasMessageContaining("approval reference");
+        plan.setApprovalReference("change-81");
+        assertThat(plan.expandTargets().get(0).inventoryV9WritersDrained()).isTrue();
+        plan.setDefaultTableShardCount(1);
+        assertThatThrownBy(plan::expandTargets).hasMessageContaining("physical tables");
+        plan.setDefaultTableShardCount(2);
+        plan.setCreatePhysicalTables(false);
+        assertThatThrownBy(plan::expandTargets).hasMessageContaining("physical tables");
+        plan.setCreatePhysicalTables(true);
+        plan.setService("order");
+        assertThatThrownBy(plan::expandTargets).hasMessageContaining("requires inventory");
+    }
+
+    @Test
     void validatesBatchSafetyLimits() {
         MigrationRunnerProperties properties = validProperties("order");
         properties.setBatchTimeout(Duration.ZERO);
