@@ -144,7 +144,7 @@ public class OrderService {
             Order order = orderRepository.findByRequestId(requestId)
                     .map(existing -> validateIdempotentCreate(existing, userId, skuId, quantity, safeContext))
                     .orElseGet(() -> {
-                        shardRouteIndex.reserveOwner("order-request", requestId, userId);
+                        shardRouteIndex.claimRetainedOwner("order-request", requestId, userId);
                         return orderCreateWorkflow.create(requestId, userId, skuId, quantity, safeContext,
                                 safeTrustContext);
                     });

@@ -79,6 +79,11 @@ public class ShardRouteIndex {
                 .map(route -> OptionalLong.of(route.shardKey())).orElseGet(OptionalLong::empty);
     }
 
+    public void claimRetainedOwner(String namespace, String lookupKey, long shardKey) {
+        Duration retention = properties.requiredWriteRetention(namespace);
+        confirmWriteOwner(namespace, lookupKey, shardKey, clock.instant().plus(retention));
+    }
+
     public long ownerBeforeMutation(String namespace, String lookupKey, java.util.function.LongSupplier localFallback) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("mutable route lookup must precede the business transaction");
@@ -93,12 +98,34 @@ public class ShardRouteIndex {
         return localFallback.getAsLong();
     }
 
-    public void reserveOwner(String namespace, String lookupKey, long shardKey) {
+    public void publishActiveCommittedUnique(String namespace, String lookupKey, long shardKey, Instant createdAt) {
+        Duration retention = properties.retentionFor(namespace);
+        confirmWriteOwner(namespace, lookupKey, shardKey, retention == null ? null : createdAt.plus(retention));
+    }
+
+    private void confirmWriteOwner(String namespace, String lookupKey, long shardKey, Instant expiry) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("request ownership must be claimed before the local transaction");
+        }
+        requireWriteWindow(expiry);
         var coordinates = coordinates(namespace, lookupKey);
-        var current =
-                directory.resolve(namespace, coordinates.lookupHash()).filter(route -> !route.expired(clock.instant()));
-        requireOwner(current.orElseGet(() -> directory.reserveIfAbsent(namespace, coordinates.lookupHash(), shardKey,
-                clock.instant().plus(PENDING_ROUTE_TTL))), shardKey);
+        var record = directory.bind(namespace, coordinates.lookupHash(), shardKey, expiry, true);
+        if (record == null || !namespace.equals(record.namespace())
+                || !coordinates.lookupHash().equals(record.lookupHash()) || record.shardKey() != shardKey
+                || (record.expiresAt() == null) != (expiry == null)) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE,
+                    "directory did not confirm the requested owner");
+        }
+        cache(coordinates.cacheKey(), record);
+        requireWriteWindow(record.expiresAt());
+    }
+
+    private void requireWriteWindow(Instant expiry) {
+        if (expiry != null
+                && !expiry.isAfter(clock.instant().plus(ShardRouteDirectoryProperties.MINIMUM_WRITE_WINDOW))) {
+            throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE,
+                    "insufficient request ownership window for a write");
+        }
     }
 
     public void bindUniqueTransactional(String namespace, String lookupKey, long shardKey) {

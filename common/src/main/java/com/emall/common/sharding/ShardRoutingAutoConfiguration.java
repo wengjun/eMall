@@ -92,7 +92,9 @@ public class ShardRoutingAutoConfiguration {
     @ConditionalOnMissingBean
     public ShardRouteIndex shardRouteIndex(ShardRoutingProperties properties,
             ObjectProvider<StringRedisTemplate> redisTemplateProvider, ShardRouteDirectory directory,
-            ShardRouteDirectoryProperties directoryProperties, ObjectProvider<BusinessMetrics> metricsProvider) {
+            ShardRouteDirectoryProperties directoryProperties, ObjectProvider<BusinessMetrics> metricsProvider,
+            Environment environment) {
+        directoryProperties.validateWriter(environment.getProperty("spring.application.name", ""));
         return new ShardRouteIndex(redisTemplateProvider.getIfAvailable(), properties.isEnabled(), directory,
                 directoryProperties, Clock.systemUTC(), metricsProvider.getIfAvailable(BusinessMetrics::noop));
     }
