@@ -82,6 +82,18 @@ docker compose -p emall-loss-it -f compose.yml -f ops/test/reservation-response-
 
 ## 本地限制
 
+用户注销的容器和原生测试共用 `DeletionBrokerContract`。没有 Docker 时，可将 Kafka 3.7.1 二进制发行包和 MySQL 8.4.4 解压到本地目录，
+校验发行包摘要后执行（以下是 PowerShell）。路径指向发行包根目录，不是数据目录或已有服务的地址：
+
+```powershell
+mvn -Pall-modules -pl user -am "-DskipITs=false" "-Dit.test=NativeDeletionBrokerIT" `
+  "-Dfailsafe.failIfNoSpecifiedTests=false" "-Demall.mysql.home=D:\tools\mysql-8.4.4-winx64" `
+  "-Demall.kafka.home=D:\tools\kafka_2.13-3.7.1" verify
+```
+
+测试在临时目录启动 MySQL 和独立的 Kafka JVM，只监听本机；未指定两者路径时原生用例跳过。核对 Failsafe 中
+`NativeDeletionBrokerIT` 的两项实际通过、无跳过。Docker 强制模式仍运行 `DeletionBrokerIT`，不以原生结果替代。
+
 Docker 未安装、未启动或当前进程无法连接 daemon 时，非强制模式的 Testcontainers 测试可能被跳过。此时
 `mvn verify -DskipITs=false`
 仍然可以通过，但不能说明真实 MySQL、Redis、Kafka 集成路径已经执行；发布门禁必须以具备 Docker 的 CI 结果为准。
