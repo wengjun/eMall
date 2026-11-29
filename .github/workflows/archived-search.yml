@@ -1,0 +1,32 @@
+name: Archived search acceptance
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  million-document-search:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify the pinned search implementation against Elasticsearch with IK
+        run: bash ops/acceptance/archived-search/run-container.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: archived-search-evidence
+          path: |
+            target/archived-search-*/image-id
+            target/archived-search-*/node.json
+            target/archived-search-*/node.log
+            target/archived-search-*/maven.log
+            target/archived-search-*/source/search/target/failsafe-reports/

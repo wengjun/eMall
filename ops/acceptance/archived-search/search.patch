@@ -1,0 +1,115 @@
+--- a/search/src/main/java/com/emall/search/repository/ElasticsearchVersionedDocumentWriter.java
++++ b/search/src/main/java/com/emall/search/repository/ElasticsearchVersionedDocumentWriter.java
+@@ -6,20 +6,27 @@
+ import com.emall.common.api.ErrorCode;
+ import com.emall.common.exception.BusinessException;
+ import com.emall.search.domain.SearchDocument;
++import com.fasterxml.jackson.databind.ObjectMapper;
+ import java.io.IOException;
++import org.elasticsearch.client.ResponseException;
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++import org.springframework.data.elasticsearch.core.convert.ElasticsearchConverter;
+ import org.springframework.stereotype.Component;
+
+ @Component
+ @ConditionalOnProperty(name = "emall.search.engine", havingValue = "elasticsearch")
+ class ElasticsearchVersionedDocumentWriter {
++    private static final ObjectMapper ERRORS = new ObjectMapper();
++    private static final int ERROR_BODY_LIMIT = 16_384;
+     private final ElasticsearchClient client;
++    private final ElasticsearchConverter converter;
+     private final String writeAlias;
+
+-    ElasticsearchVersionedDocumentWriter(ElasticsearchClient client,
++    ElasticsearchVersionedDocumentWriter(ElasticsearchClient client, ElasticsearchConverter converter,
+             @Value("${emall.search.elasticsearch.write-alias}") String writeAlias) {
+         this.client = client;
++        this.converter = converter;
+         this.writeAlias = writeAlias;
+     }
+
+@@ -28,17 +35,38 @@
+             throw new BusinessException(ErrorCode.BAD_REQUEST, "search document version must be positive");
+         }
+         try {
+-            client.index(request -> request.index(writeAlias).id(String.valueOf(document.skuId()))
+-                    .document(ElasticsearchSearchDocument.from(document)).version(document.version())
+-                    .versionType(VersionType.External));
++            var source = converter.mapObject(ElasticsearchSearchDocument.from(document));
++            client.index(request -> request.index(writeAlias).requireAlias(true).id(String.valueOf(document.skuId()))
++                    .document(source).version(document.version()).versionType(VersionType.External));
+             return WriteResult.APPLIED;
+         } catch (ElasticsearchException exception) {
+-            if (exception.status() == 409) {
++            if (exception.status() == 409 && "version_conflict_engine_exception".equals(exception.error().type())) {
+                 return WriteResult.REJECTED_STALE;
+             }
+             throw exception;
+         } catch (IOException exception) {
++            if (exception instanceof ResponseException response && isVersionConflict(response)) {
++                return WriteResult.REJECTED_STALE;
++            }
+             throw new IllegalStateException("Failed to write the search document", exception);
++        }
++    }
++
++    static boolean isVersionConflict(ResponseException failure) {
++        var response = failure.getResponse();
++        if (response.getStatusLine().getStatusCode() != 409 || response.getEntity() == null) {
++            return false;
++        }
++        try (var input = response.getEntity().getContent()) {
++            byte[] body = input.readNBytes(ERROR_BODY_LIMIT + 1);
++            if (body.length > ERROR_BODY_LIMIT) {
++                return false;
++            }
++            var error = ERRORS.readTree(body);
++            return error != null && "version_conflict_engine_exception".equals(error.at("/error/type").asText());
++        } catch (IOException invalidBody) {
++            failure.addSuppressed(invalidBody);
++            return false;
+         }
+     }
+
+--- a/search/src/main/java/com/emall/search/repository/ElasticsearchSearchDocument.java
++++ b/search/src/main/java/com/emall/search/repository/ElasticsearchSearchDocument.java
+@@ -10,7 +10,8 @@
+ import org.springframework.data.elasticsearch.annotations.FieldType;
+ import lombok.Getter;
+
+-@Document(indexName = "${emall.search.elasticsearch.write-alias}", createIndex = false)
++@Document(indexName = "#{@environment.getRequiredProperty('emall.search.elasticsearch.write-alias')}",
++        createIndex = false)
+ @Getter
+ public class ElasticsearchSearchDocument {
+     @Id
+--- a/search/src/main/java/com/emall/search/service/SearchIndexLifecycleService.java
++++ b/search/src/main/java/com/emall/search/service/SearchIndexLifecycleService.java
+@@ -8,6 +8,7 @@
+ import java.util.regex.Pattern;
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++import org.springframework.data.elasticsearch.annotations.Document;
+ import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
+ import org.springframework.data.elasticsearch.core.IndexOperations;
+ import org.springframework.data.elasticsearch.core.index.AliasAction;
+@@ -69,6 +70,7 @@
+         ReindexRequest request =
+                 ReindexRequest.builder(IndexCoordinates.of(readAlias), IndexCoordinates.of(targetIndex))
+                         .withConflicts(ReindexRequest.Conflicts.ABORT).withRequestsPerSecond(requestsPerSecond)
++                        .withDestVersionType(Document.VersionType.EXTERNAL)
+                         .withRefresh(true).withSlices(8).build();
+         ReindexResponse response = operations.reindex(request);
+         if (response.isTimedOut() || response.getVersionConflicts() > 0 || !response.getFailures().isEmpty()) {
+--- a/search/src/test/java/com/emall/search/service/SearchIndexLifecycleServiceTest.java
++++ b/search/src/test/java/com/emall/search/service/SearchIndexLifecycleServiceTest.java
+@@ -69,6 +69,8 @@
+         ArgumentCaptor<ReindexRequest> requestCaptor = ArgumentCaptor.forClass(ReindexRequest.class);
+         verify(operations).reindex(requestCaptor.capture());
+         assertThat(requestCaptor.getValue().getRequestsPerSecond()).isEqualTo(1_000);
++        assertThat(requestCaptor.getValue().getDest().getVersionType())
++                .isEqualTo(org.springframework.data.elasticsearch.annotations.Document.VersionType.EXTERNAL);
+     }
+
+     @Test
