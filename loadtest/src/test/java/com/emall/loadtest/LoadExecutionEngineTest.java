@@ -10,6 +10,33 @@ import org.junit.jupiter.api.Test;
 
 class LoadExecutionEngineTest {
     @Test
+    void drainsMoreThan65534OutstandingRequestsWithoutLosingCompletions() throws Exception {
+        int limit = 65_536;
+        var env = LoadTestOptionsTest.environment();
+        env.put("EMALL_LOAD_RATE", "1000000000");
+        env.put("EMALL_LOAD_DURATION_MS", "4000");
+        env.put("EMALL_LOAD_MAX_INFLIGHT", Integer.toString(limit));
+        env.put("EMALL_LOAD_BACKPRESSURE_TIMEOUT_MS", "5");
+        var gate = new CompletableFuture<RequestResult>();
+        var metrics = new StreamingLoadMetrics();
+        var engine = new LoadExecutionEngine(LoadTestOptions.from(new String[0], env), (seq, stage) -> gate, metrics);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var run = executor.submit(engine::execute);
+            org.awaitility.Awaitility.await().atMost(12, TimeUnit.SECONDS)
+                    .until(() -> run.isDone() || metrics.snapshot().backpressureRejected() > 0);
+            gate.complete(new RequestResult(true, 1L, 200, ""));
+            var report = run.get(12, TimeUnit.SECONDS).metrics();
+            assertThat(report.peakInflight()).isEqualTo(limit);
+            assertThat(report.success()).isEqualTo(report.attempted() - report.backpressureRejected());
+            assertThat(report.failed()).isZero();
+        } finally {
+            gate.completeExceptionally(new IllegalStateException("test finished"));
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void shouldBoundInflightRequestsAndRejectExcessWorkWithoutRetainingFutures() throws Exception {
         Map<String, String> environment = LoadTestOptionsTest.environment();
         environment.put("EMALL_LOAD_RATE", "1000");

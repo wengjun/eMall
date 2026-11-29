@@ -14,7 +14,8 @@
 - `worker`：按 `workerIndex/workerCount` 拆分全局 QPS 和请求序号，可在不同机器或 Kubernetes Pod 运行。
 - `coordinator`：读取共享目录中的 worker JSON，合并 HdrHistogram，并生成容量报告和证据套件结论。
 
-worker 使用 `Semaphore` 限制真实在途 HTTP 请求，使用 `Phaser` 等待已发送请求结束。请求完成后立即释放许可，不保存
+worker 使用 `Semaphore` 限制在途业务操作。停止发压后，调度线程取回全部许可，确认所有已派发操作的结果均已记录。
+一个业务操作可能包含多个 HTTP 请求，因此 worker 峰值不是网关在途请求数。每次操作结束就释放许可，不保存
 全量 `CompletableFuture`、结果或延迟列表。延迟通过 HdrHistogram `Recorder` 流式记录，因此进程内存由在途上限和
 固定精度直方图决定，不随请求总量或浸泡时间线性增长。
 

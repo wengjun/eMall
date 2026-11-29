@@ -3,7 +3,6 @@ package com.emall.loadtest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Phaser;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
@@ -24,7 +23,6 @@ final class LoadExecutionEngine {
 
     WorkerReport execute() throws InterruptedException {
         Semaphore inflightPermits = new Semaphore(options.maxInflight());
-        Phaser completions = new Phaser(1);
         SystemResourceSampler resourceSampler = new SystemResourceSampler();
         Instant startedAt = Instant.now();
         long startedNanos = System.nanoTime();
@@ -64,47 +62,45 @@ final class LoadExecutionEngine {
 
             localSequence++;
             long globalSequence = options.worker().globalSequence(localSequence);
-            submit(globalSequence, stage, inflightPermits, completions);
+            submit(globalSequence, stage, inflightPermits);
             nextDispatchNanos = Math.max(nextDispatchNanos + intervalNanos, System.nanoTime());
         }
 
-        completions.arriveAndAwaitAdvance();
+        // Only this thread admits work. Owning every permit means all completion
+        // callbacks have recorded their results.
+        inflightPermits.acquireUninterruptibly(options.maxInflight());
         Instant finishedAt = Instant.now();
         Duration elapsed = Duration.ofNanos(System.nanoTime() - startedNanos);
         return WorkerReportFactory.create(options, metrics.snapshot(), resourceSampler.finish(), startedAt, finishedAt,
                 elapsed);
     }
 
-    private void submit(long globalSequence, LoadPattern.StageDefinition stage, Semaphore inflightPermits,
-            Phaser completions) {
+    private void submit(long globalSequence, LoadPattern.StageDefinition stage, Semaphore inflightPermits) {
         long startedNanos = System.nanoTime();
-        completions.register();
         metrics.requestStarted();
         try {
             CompletionStage<RequestResult> request = dispatcher.dispatch(globalSequence, stage);
             if (request == null) {
                 complete(stage.name(), RequestResult.failed(elapsedMicros(startedNanos), "null-completion-stage"),
-                        inflightPermits, completions);
+                        inflightPermits);
                 return;
             }
             request.whenComplete((result, error) -> {
                 RequestResult completed = error == null && result != null
                         ? result
                         : RequestResult.failed(elapsedMicros(startedNanos), errorKind(error));
-                complete(stage.name(), completed, inflightPermits, completions);
+                complete(stage.name(), completed, inflightPermits);
             });
         } catch (RuntimeException ex) {
-            complete(stage.name(), RequestResult.failed(elapsedMicros(startedNanos), errorKind(ex)), inflightPermits,
-                    completions);
+            complete(stage.name(), RequestResult.failed(elapsedMicros(startedNanos), errorKind(ex)), inflightPermits);
         }
     }
 
-    private void complete(String stageName, RequestResult result, Semaphore inflightPermits, Phaser completions) {
+    private void complete(String stageName, RequestResult result, Semaphore inflightPermits) {
         try {
             metrics.recordCompletion(stageName, result);
         } finally {
             inflightPermits.release();
-            completions.arriveAndDeregister();
         }
     }
 
