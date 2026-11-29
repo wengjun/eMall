@@ -13,6 +13,7 @@ import com.emall.common.idempotency.InMemoryIdempotencyRepository;
 import com.emall.common.metrics.BusinessMetricNames;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.outbox.OutboxRepository;
+import com.emall.common.persistence.LocalWriteTransaction;
 import com.emall.common.region.OwnershipGuard;
 import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.common.sharding.ShardRoutingOperations;
@@ -52,11 +53,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class PaymentService {
@@ -75,16 +79,23 @@ public class PaymentService {
     private final IdentityAccessGuard identityAccessGuard;
     private final RiskGuard riskGuard;
     private final IdempotencyService idempotencyService;
-    private TransactionTemplate localTransaction;
+    private LocalWriteTransaction localTransaction;
 
-    @Autowired(required = false)
-    void configureLocalTransaction(PlatformTransactionManager manager) {
-        localTransaction = new TransactionTemplate(manager);
-        localTransaction.setTimeout(5);
+    @Autowired
+    void configureLocalTransaction(@Nullable PlatformTransactionManager manager, @Nullable MeterRegistry metrics,
+            @Value("${emall.payment.local-transaction-timeout-seconds:5}") int seconds,
+            @Value("${emall.storage:jdbc}") String storage) {
+        localTransaction = LocalWriteTransaction.forStorage(storage, manager, metrics, "payment", seconds);
     }
 
     private <T> T locally(Supplier<T> action) {
-        return localTransaction == null ? action.get() : localTransaction.execute(status -> action.get());
+        return localTransaction == null ? action.get() : localTransaction.execute(action);
+    }
+
+    private void requireDetached() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("payment orchestration must run outside a database transaction");
+        }
     }
 
     public PaymentService(PaymentRepository paymentRepository, PaymentSettlementRepository settlementRepository,
@@ -267,31 +278,31 @@ public class PaymentService {
         return succeeded;
     }
 
-    @Transactional
     public PaymentOrder refund(long paymentId) {
         return refund(paymentId, null);
     }
 
-    @Transactional
     public PaymentOrder refund(long paymentId, ClientTrustContext trustContext) {
+        requireDetached();
         IdempotencyKey key = IdempotencyKey.of("payment", String.valueOf(paymentId), "refund-" + paymentId, "refund");
         String requestDigest = idempotencyService.digest("paymentId=" + paymentId);
-        return shardRoutingOperations.execute("payment_order", paymentRouteKey(paymentId),
-                () -> IdempotencyExecutor.execute(idempotencyService, key, "PaymentRefund", String.valueOf(paymentId),
-                        requestDigest, () -> refundInShard(paymentId, trustContext), ignored -> get(paymentId),
-                        payment -> idempotencyService
-                                .digest("paymentId=" + payment.paymentId() + ",status=" + payment.status())));
+        return shardRoutingOperations.execute("payment_order", paymentRouteKey(paymentId), () -> {
+            authorizeRefund(currentPayment(paymentId), trustContext);
+            PaymentOrder result = locally(() -> IdempotencyExecutor.execute(idempotencyService, key, "PaymentRefund",
+                    String.valueOf(paymentId), requestDigest, () -> enqueueRefund(currentPayment(paymentId)),
+                    ignored -> currentPayment(paymentId),
+                    payment -> idempotencyService.digest("paymentId=" + paymentId + ",status=" + payment.status())));
+            return result;
+        });
     }
 
-    private PaymentOrder refundInShard(long paymentId, ClientTrustContext trustContext) {
-        PaymentOrder payment = currentPayment(paymentId);
+    private void authorizeRefund(PaymentOrder payment, ClientTrustContext trustContext) {
         ownershipGuard.checkWrite("payment", payment.orderId());
         ClientTrustContext safeTrustContext = normalizeTrustContext(trustContext, payment.userId(), payment.channel());
         identityAccessGuard.requireAccess(safeTrustContext, payment.userId(), "payment:refund",
                 "user:" + payment.userId());
         riskGuard.check(new RiskEvaluationRequest(RiskScene.REFUND, safeTrustContext.subjectId(payment.userId()),
                 safeTrustContext.deviceId(), safeTrustContext.sourceIp(), payment.amount(), 1));
-        return enqueueRefund(payment);
     }
 
     private PaymentOrder enqueueRefund(PaymentOrder payment) {

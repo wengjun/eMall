@@ -1,21 +1,20 @@
 package com.emall.payment.service;
 
+import com.emall.testsupport.MySqlContractDatabase;
+import java.nio.file.Path;
 import javax.sql.DataSource;
-import org.flywaydb.core.Flyway;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.containers.MySQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 
-@Testcontainers(disabledWithoutDocker = true)
 class PaymentIntentMySqlIT extends PaymentIntentDatabaseContract {
-    @Container
-    private static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4");
+    @TempDir
+    static Path work;
+
+    @RegisterExtension
+    static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, true);
 
     @Override
     protected DataSource database() {
-        var db = new DriverManagerDataSource(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
-        return db;
+        return MYSQL.dataSource();
     }
 }

@@ -13,11 +13,21 @@ import static org.mockito.Mockito.when;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.emall.common.id.SnowflakeIdGenerator;
+import com.emall.common.idempotency.IdempotencyService;
+import com.emall.common.idempotency.InMemoryIdempotencyRepository;
+import com.emall.common.metrics.BusinessMetrics;
+import com.emall.common.region.OwnershipGuard;
+import com.emall.common.sharding.ShardRouteIndex;
+import com.emall.common.sharding.ShardRoutingOperations;
+import com.emall.common.trust.IdentityAccessGuard;
+import com.emall.common.trust.RiskGuard;
 import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.payment.channel.ChannelOperationStatus;
 import com.emall.payment.channel.ChannelPaymentResult;
 import com.emall.payment.channel.PaymentChannelClient;
 import com.emall.payment.domain.PaymentStatus;
+import com.emall.payment.domain.PaymentChannelStatement;
+import com.emall.payment.domain.StatementType;
 import com.emall.payment.domain.PaymentLedgerEntry;
 import com.emall.payment.domain.LedgerDirection;
 import com.emall.payment.domain.PaymentRefundOrder;
@@ -27,10 +37,11 @@ import com.emall.payment.repository.PaymentLedgerEntryMapper;
 import com.emall.payment.repository.PaymentRefundOrderMapper;
 import com.emall.payment.integration.OrderClient;
 import com.emall.payment.repository.InMemoryOutboxRepository;
-import com.emall.payment.repository.InMemoryPaymentSettlementRepository;
 import com.emall.payment.repository.MybatisPlusPaymentRepository;
 import com.emall.payment.repository.PaymentOrderMapper;
 import com.emall.payment.repository.PaymentRouteMapper;
+import com.emall.payment.repository.PaymentChannelStatementMapper;
+import com.emall.payment.repository.PaymentReconciliationRecordMapper;
 import com.emall.payment.security.PaymentCallbackReplayGuard;
 import com.emall.payment.security.PaymentCallbackVerifier;
 import java.math.BigDecimal;
@@ -95,12 +106,16 @@ abstract class PaymentIntentDatabaseContract {
         var config = new MybatisConfiguration();
         config.addMapper(PaymentLedgerEntryMapper.class);
         config.addMapper(PaymentRefundOrderMapper.class);
+        config.addMapper(PaymentChannelStatementMapper.class);
+        config.addMapper(PaymentReconciliationRecordMapper.class);
         var factory = new MybatisSqlSessionFactoryBean();
         factory.setConfiguration(config);
         factory.setDataSource(db);
         var session = new SqlSessionTemplate(factory.getObject());
         return new MybatisPlusPaymentSettlementRepository(session.getMapper(PaymentRefundOrderMapper.class),
-                session.getMapper(PaymentLedgerEntryMapper.class), null, null);
+                session.getMapper(PaymentLedgerEntryMapper.class),
+                session.getMapper(PaymentChannelStatementMapper.class),
+                session.getMapper(PaymentReconciliationRecordMapper.class));
     }
 
     @Test
@@ -156,6 +171,52 @@ abstract class PaymentIntentDatabaseContract {
     }
 
     private PaymentService service(DataSource db, PaymentChannelClient channel, OrderClient orders) throws Exception {
+        return service(db, channel, orders, IdentityAccessGuard.noop(), RiskGuard.noop());
+    }
+
+    @Test
+    void refundAuthorizesOutsideTheTransactionEvenOnReplay() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var identity = mock(IdentityAccessGuard.class);
+        var risk = mock(RiskGuard.class);
+        var service = service(db, mock(PaymentChannelClient.class), mock(OrderClient.class), identity, risk);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(db));
+        tx.executeWithoutResult(status -> assertThatThrownBy(() -> service.refund(721))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("outside a database transaction"));
+        when(identity.requireAccess(any(), anyLong(), anyString(), anyString())).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return null;
+        }).thenThrow(new IllegalStateException("access revoked"));
+        when(risk.check(any())).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return null;
+        });
+        sql.update("""
+                INSERT INTO payment_order (payment_id, request_id, order_id, user_id, amount, channel,
+                    status, order_confirmed, created_at, updated_at)
+                VALUES (721, 'refund-boundary', 722, 723, 2.00, 'test', 'SUCCEEDED', true, NOW(), NOW())
+                """);
+        try {
+            assertThat(service.refund(721).status()).isEqualTo(PaymentStatus.REFUNDING);
+            assertThatThrownBy(() -> service.refund(721)).hasMessageContaining("access revoked");
+            assertThat(
+                    sql.queryForObject("SELECT COUNT(*) FROM payment_refund_order WHERE payment_id=721", Integer.class))
+                    .isOne();
+            verify(risk).check(any());
+        } finally {
+            sql.update("DELETE FROM payment_refund_order WHERE payment_id=721");
+            sql.update("DELETE FROM payment_order WHERE payment_id=721");
+        }
+    }
+
+    private PaymentService service(DataSource db, PaymentChannelClient channel, OrderClient orders,
+            IdentityAccessGuard identity, RiskGuard risk) throws Exception {
+        return service(db, channel, orders, identity, risk, ShardRouteIndex.local());
+    }
+
+    private PaymentService service(DataSource db, PaymentChannelClient channel, OrderClient orders,
+            IdentityAccessGuard identity, RiskGuard risk, ShardRouteIndex routes) throws Exception {
         var configuration = new MybatisConfiguration();
         configuration.addMapper(PaymentOrderMapper.class);
         configuration.addMapper(PaymentRouteMapper.class);
@@ -165,10 +226,13 @@ abstract class PaymentIntentDatabaseContract {
         var session = new SqlSessionTemplate(factory.getObject());
         var repository = new MybatisPlusPaymentRepository(session.getMapper(PaymentOrderMapper.class),
                 session.getMapper(PaymentRouteMapper.class));
-        var service = new PaymentService(repository, new InMemoryPaymentSettlementRepository(),
-                new InMemoryOutboxRepository(), new SnowflakeIdGenerator(1), orders,
-                mock(PaymentCallbackVerifier.class), mock(PaymentCallbackReplayGuard.class), channel);
-        service.configureLocalTransaction(new DataSourceTransactionManager(db));
+        var idempotency = new IdempotencyService(new InMemoryIdempotencyRepository(), java.time.Clock.systemUTC(),
+                java.time.Duration.ofSeconds(30), java.time.Duration.ofDays(1));
+        var service = new PaymentService(repository, settlement(db), new InMemoryOutboxRepository(),
+                new SnowflakeIdGenerator(1), orders, mock(PaymentCallbackVerifier.class),
+                mock(PaymentCallbackReplayGuard.class), channel, ShardRoutingOperations.noop(), OwnershipGuard.noop(),
+                BusinessMetrics.noop(), identity, risk, idempotency, routes);
+        service.configureLocalTransaction(new DataSourceTransactionManager(db), null, 5, "jdbc");
         return service;
     }
 }
