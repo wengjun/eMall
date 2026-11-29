@@ -29,8 +29,14 @@ import org.springframework.web.client.RestClient;
 @AutoConfiguration
 @AutoConfigureBefore(DataSourceAutoConfiguration.class)
 @EnableConfigurationProperties({ShardRoutingProperties.class, ShardDataSourceProperties.class,
-        ShardRouteDirectoryProperties.class})
+        ShardRouteDirectoryProperties.class, DirectoryHttpLimits.class})
 public class ShardRoutingAutoConfiguration {
+    @Bean
+    @org.springframework.context.annotation.Lazy
+    DirectoryHttpTransport directoryHttpTransport(DirectoryHttpLimits limits, ObjectProvider<MeterRegistry> registry) {
+        return new DirectoryHttpTransport(limits, registry.getIfAvailable());
+    }
+
     @Bean
     @ConditionalOnMissingBean
     public VirtualShardPlacementProvider virtualShardPlacementProvider(ShardRoutingProperties properties,
@@ -65,7 +71,8 @@ public class ShardRoutingAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public ShardRouteDirectory shardRouteDirectory(ShardRouteDirectoryProperties properties,
-            ObjectProvider<RestClient.Builder> builderProvider, Environment environment) {
+            ObjectProvider<RestClient.Builder> builderProvider, Environment environment,
+            ObjectProvider<DirectoryHttpTransport> transports) {
         if (StringUtils.hasText(properties.getEndpoint())) {
             RestClient.Builder builder = builderProvider.getIfAvailable();
             if (builder == null) {
@@ -74,7 +81,9 @@ public class ShardRoutingAutoConfiguration {
             String internalKey = StringUtils.hasText(properties.getInternalOperationKey())
                     ? properties.getInternalOperationKey()
                     : environment.getProperty("emall.internal.operations-token", "");
-            return new HttpShardRouteDirectory(builder, properties.getEndpoint(), internalKey);
+            var transport = transports.getObject();
+            return new HttpShardRouteDirectory(transport.point(builder), transport.maintenance(builder),
+                    properties.getEndpoint(), internalKey);
         }
         return new InMemoryShardRouteDirectory();
     }

@@ -79,6 +79,20 @@ public class ShardRouteIndex {
                 .map(route -> OptionalLong.of(route.shardKey())).orElseGet(OptionalLong::empty);
     }
 
+    public long ownerBeforeMutation(String namespace, String lookupKey, java.util.function.LongSupplier localFallback) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("mutable route lookup must precede the business transaction");
+        }
+        var owner = authoritativeOwner(namespace, lookupKey);
+        if (owner.isPresent()) {
+            return owner.getAsLong();
+        }
+        if (distributedRequired) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "required global shard route does not exist");
+        }
+        return localFallback.getAsLong();
+    }
+
     public void reserveOwner(String namespace, String lookupKey, long shardKey) {
         var coordinates = coordinates(namespace, lookupKey);
         var current =
@@ -307,7 +321,7 @@ public class ShardRouteIndex {
         if (namespace == null || namespace.isBlank() || lookupKey == null || lookupKey.isBlank()) {
             throw new IllegalArgumentException("route namespace and lookup key must not be blank");
         }
-        String lookupHash = sha256(lookupKey);
+        String lookupHash = lookupHash(lookupKey);
         return new RouteCoordinates(namespace, lookupHash, cacheKey(namespace, lookupHash));
     }
 
@@ -315,7 +329,7 @@ public class ShardRouteIndex {
         return KEY_PREFIX + namespace + ':' + lookupHash;
     }
 
-    private String sha256(String value) {
+    public static String lookupHash(String value) {
         try {
             return HexFormat.of()
                     .formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));

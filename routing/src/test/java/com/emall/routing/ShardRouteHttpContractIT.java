@@ -23,6 +23,31 @@ class ShardRouteHttpContractIT {
     @LocalServerPort
     private int port;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.jdbc.core.JdbcTemplate sql;
+
+    @Test
+    void missingDirectoryTableCannotMasqueradeAsAnUnclaimedCoordinate() {
+        var directory =
+                new HttpShardRouteDirectory(RestClient.builder(), "http://localhost:" + port, "route-contract-token");
+        String hash = "e".repeat(64);
+        var original = directory.bind("order-request", hash, 41, null, true);
+        sql.execute("ALTER TABLE global_shard_route RENAME TO unavailable_route");
+        try {
+            assertThatThrownBy(() -> directory.resolve("order-request", hash)).isInstanceOfSatisfying(
+                    BusinessException.class,
+                    ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));
+            assertThatThrownBy(() -> directory.bind("order-request", hash, 42, null, true)).isInstanceOfSatisfying(
+                    BusinessException.class,
+                    ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));
+        } finally {
+            sql.execute("ALTER TABLE unavailable_route RENAME TO global_shard_route");
+        }
+        assertThat(directory.resolve("order-request", hash)).contains(original);
+        assertThatThrownBy(() -> directory.bind("order-request", hash, 42, null, true)).isInstanceOfSatisfying(
+                BusinessException.class, ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+    }
+
     @Test
     void reservesAndPromotesThroughTheRealEndpointAndRejectsStaleRevisions() {
         String url = "http://localhost:" + port;

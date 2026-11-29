@@ -22,9 +22,22 @@ class HttpShardRouteDirectoryTest {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         HttpShardRouteDirectory directory = new HttpShardRouteDirectory(builder, "http://routing:8117", "token");
-        server.expect(requestTo("http://routing:8117/internal/shard-routes/order-id/" + HASH))
-                .andExpect(header("X-Internal-Token", "token")).andRespond(withStatus(HttpStatus.NOT_FOUND));
+        String path = "http://routing:8117/internal/shard-routes/order-id/" + HASH + "/owner";
+        server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.NOT_FOUND));
+        server.expect(requestTo(path))
+                .andRespond(withStatus(HttpStatus.OK).contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .body("{\"success\":true,\"data\":{\"namespace\":\"other\",\"lookupHash\":\"" + HASH
+                                + "\",\"outcome\":\"ABSENT\"}}"));
+        server.expect(requestTo(path)).andExpect(header("X-Internal-Token", "token"))
+                .andRespond(withStatus(HttpStatus.OK).contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .body("{\"success\":true,\"data\":{\"namespace\":\"order-id\",\"lookupHash\":\"" + HASH
+                                + "\",\"outcome\":\"ABSENT\"}}"));
 
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> directory.resolve("order-id", HASH)).isInstanceOfSatisfying(
+                    BusinessException.class,
+                    ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));
+        }
         assertThat(directory.resolve("order-id", HASH)).isEmpty();
         server.verify();
     }
@@ -48,7 +61,7 @@ class HttpShardRouteDirectoryTest {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         HttpShardRouteDirectory directory = new HttpShardRouteDirectory(builder, "http://routing:8117", "token");
-        server.expect(requestTo("http://routing:8117/internal/shard-routes/order-id/" + HASH))
+        server.expect(requestTo("http://routing:8117/internal/shard-routes/order-id/" + HASH + "/owner"))
                 .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
 
         assertThatThrownBy(() -> directory.resolve("order-id", HASH)).isInstanceOfSatisfying(BusinessException.class,

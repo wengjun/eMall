@@ -8,6 +8,7 @@ import com.emall.common.sharding.ShardRouteCacheRebuildResult;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutePage;
 import com.emall.common.sharding.ShardRouteRecord;
+import com.emall.common.sharding.ShardOwnerLookup;
 import com.emall.common.sharding.HttpShardRouteDirectory.ChangeExpiryRequest;
 import java.time.Instant;
 import org.springframework.beans.factory.annotation.Value;
@@ -42,6 +43,16 @@ public class ShardRouteController {
         authorize(token);
         return ApiResponse.ok(service.resolve(namespace, lookupHash)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "shard route not found")));
+    }
+
+    @GetMapping("/{namespace}/{lookupHash}/owner")
+    public ApiResponse<ShardOwnerLookup> owner(@PathVariable String namespace, @PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token) {
+        authorize(token);
+        var route = service.resolve(namespace, lookupHash);
+        return ApiResponse.ok(new ShardOwnerLookup(namespace, lookupHash,
+                route.isPresent() ? ShardOwnerLookup.Outcome.PRESENT : ShardOwnerLookup.Outcome.ABSENT,
+                route.orElse(null)));
     }
 
     @PutMapping("/{namespace}/{lookupHash}")

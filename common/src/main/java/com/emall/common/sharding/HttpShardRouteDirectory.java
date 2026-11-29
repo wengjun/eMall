@@ -10,27 +10,34 @@ import org.springframework.web.client.RestClient;
 public class HttpShardRouteDirectory implements ShardRouteDirectory {
     private static final String INTERNAL_TOKEN_HEADER = "X-Internal-Token";
     private final RestClient client;
+    private final RestClient maintenance;
 
     public HttpShardRouteDirectory(RestClient.Builder builder, String endpoint, String internalOperationKey) {
+        this(builder, builder, endpoint, internalOperationKey);
+    }
+
+    HttpShardRouteDirectory(RestClient.Builder builder, RestClient.Builder background, String endpoint,
+            String internalOperationKey) {
         if (endpoint == null || endpoint.isBlank()) {
             throw new IllegalArgumentException("route directory endpoint must not be blank");
         }
         this.client =
                 builder.clone().baseUrl(endpoint).defaultHeader(INTERNAL_TOKEN_HEADER, internalOperationKey).build();
+        this.maintenance =
+                background.clone().baseUrl(endpoint).defaultHeader(INTERNAL_TOKEN_HEADER, internalOperationKey).build();
     }
 
     @Override
     public Optional<ShardRouteRecord> resolve(String namespace, String lookupHash) {
         try {
-            RouteResponse response =
-                    client.get().uri("/internal/shard-routes/{namespace}/{lookupHash}", namespace, lookupHash)
-                            .retrieve().body(RouteResponse.class);
-            if (response == null || !response.success() || response.data() == null) {
+            var response =
+                    client.get().uri("/internal/shard-routes/{namespace}/{lookupHash}/owner", namespace, lookupHash)
+                            .retrieve().body(LookupResponse.class);
+            var lookup = response == null || !response.success() ? null : response.data();
+            if (lookup == null || !namespace.equals(lookup.namespace()) || !lookupHash.equals(lookup.lookupHash())) {
                 throw new IllegalStateException("route directory returned an invalid lookup");
             }
-            return Optional.of(response.data());
-        } catch (HttpClientErrorException.NotFound ex) {
-            return Optional.empty();
+            return Optional.ofNullable(lookup.route());
         } catch (HttpClientErrorException.BadRequest ex) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "persistent shard route request is invalid");
         } catch (RuntimeException ex) {
@@ -45,10 +52,7 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
             RouteResponse response = client.put()
                     .uri("/internal/shard-routes/{namespace}/{lookupHash}", namespace, lookupHash)
                     .body(new BindRouteRequest(shardKey, expiresAt, unique)).retrieve().body(RouteResponse.class);
-            if (response == null || response.data() == null) {
-                throw new IllegalStateException("route directory returned an empty binding");
-            }
-            return response.data();
+            return confirmed(response, namespace, lookupHash, shardKey, expiresAt);
         } catch (HttpClientErrorException.Conflict ex) {
             throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
         } catch (HttpClientErrorException.BadRequest ex) {
@@ -64,10 +68,7 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
             var response =
                     client.post().uri("/internal/shard-routes/{namespace}/{hash}/reservation", namespace, lookupHash)
                             .body(new BindRouteRequest(shardKey, expiresAt, true)).retrieve().body(RouteResponse.class);
-            if (response == null || !response.success() || response.data() == null) {
-                throw new IllegalStateException("route directory returned an invalid reservation");
-            }
-            return response.data();
+            return confirmed(response, namespace, lookupHash, shardKey, expiresAt);
         } catch (HttpClientErrorException.Conflict ex) {
             throw new BusinessException(ErrorCode.CONFLICT, "global route changed before reservation");
         } catch (RuntimeException ex) {
@@ -82,10 +83,12 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
                     .uri("/internal/shard-routes/{namespace}/{lookupHash}/expiry", expected.namespace(),
                             expected.lookupHash())
                     .body(new ChangeExpiryRequest(expected, expiresAt)).retrieve().body(RouteResponse.class);
-            if (response == null || !response.success() || response.data() == null) {
+            var record =
+                    confirmed(response, expected.namespace(), expected.lookupHash(), expected.shardKey(), expiresAt);
+            if (record.version() != Math.incrementExact(expected.version())) {
                 throw new IllegalStateException("route directory returned an invalid revision");
             }
-            return Optional.of(response.data());
+            return Optional.of(record);
         } catch (HttpClientErrorException.Conflict ex) {
             return Optional.empty();
         } catch (RuntimeException ex) {
@@ -104,7 +107,10 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
                 }
                 return uri.build(namespace, lookupHash);
             }).retrieve().body(BooleanResponse.class);
-            return response != null && Boolean.TRUE.equals(response.data());
+            if (response == null || !response.success() || response.data() == null) {
+                throw new IllegalStateException("conditional removal was not acknowledged");
+            }
+            return response.data();
         } catch (HttpClientErrorException.Conflict ex) {
             throw new BusinessException(ErrorCode.CONFLICT, "global route changed before it could be removed");
         } catch (HttpClientErrorException.BadRequest ex) {
@@ -117,17 +123,36 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
     @Override
     public ShardRoutePage scan(String cursor, int limit) {
         try {
-            PageResponse response = client.get().uri(builder -> {
+            PageResponse response = maintenance.get().uri(builder -> {
                 var uri = builder.path("/internal/shard-routes").queryParam("limit", limit);
                 if (cursor != null && !cursor.isBlank()) {
                     uri.queryParam("cursor", cursor);
                 }
                 return uri.build();
             }).retrieve().body(PageResponse.class);
-            return response == null || response.data() == null ? new ShardRoutePage(null, null) : response.data();
+            if (response == null || !response.success() || response.data() == null) {
+                throw new IllegalStateException("directory scan was not acknowledged");
+            }
+            return response.data();
         } catch (RuntimeException ex) {
             throw unavailable(ex);
         }
+    }
+
+    private ShardRouteRecord confirmed(RouteResponse response, String namespace, String hash, long owner,
+            Instant expiry) {
+        var record = response == null || !response.success() ? null : response.data();
+        Instant normalized = expiry == null ? null : expiry.truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        if (record == null || !namespace.equals(record.namespace()) || !hash.equals(record.lookupHash())
+                || record.shardKey() != owner || record.version() < 1 || record.createdAt() == null
+                || record.updatedAt() == null || !java.util.Objects.equals(normalized, record.expiresAt())) {
+            throw new IllegalStateException("route directory did not confirm the requested binding");
+        }
+        return record;
+    }
+
+    private record LookupResponse(boolean success, String code, String message, ShardOwnerLookup data,
+            Instant timestamp) {
     }
 
     private BusinessException unavailable(RuntimeException cause) {

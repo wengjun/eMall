@@ -1,6 +1,7 @@
 package com.emall.common.sharding;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -8,6 +9,7 @@ import static org.mockito.Mockito.when;
 import com.emall.common.metrics.BusinessMetricNames;
 import com.emall.common.metrics.BusinessMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -25,6 +27,27 @@ class ShardRouteIndexTest {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.clearSynchronization();
         }
+    }
+
+    @Test
+    void mutationCannotTrustAStaleRedisHintOrGuessAnOwnerAfterAuthoritativeAbsence() {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        when(values.get(org.mockito.ArgumentMatchers.anyString())).thenReturn("999");
+        var directory = new InMemoryShardRouteDirectory();
+        var index = new ShardRouteIndex(redis, true, directory, new ShardRouteDirectoryProperties(), Clock.systemUTC());
+        var fallback = (java.util.function.LongSupplier) () -> {
+            throw new AssertionError("unscoped read");
+        };
+        var request = "inventory-reservation";
+        assertThat(index.resolve(request, "r")).hasValue(999);
+        assertThatThrownBy(() -> index.ownerBeforeMutation(request, "r", fallback)).isInstanceOfSatisfying(
+                com.emall.common.exception.BusinessException.class,
+                ex -> assertThat(ex.errorCode()).isEqualTo(com.emall.common.api.ErrorCode.NOT_FOUND));
+        index.bindUnique(request, "r", 71);
+        assertThat(index.ownerBeforeMutation(request, "r", fallback)).isEqualTo(71);
     }
 
     @Test
