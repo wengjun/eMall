@@ -27,6 +27,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
     @Autowired
     VirtualShardMigrationService migrations;
+    @Autowired
+    VirtualShardVersionWitness witness;
     @TempDir
     static Path directoryWork;
     @TempDir
@@ -49,7 +51,37 @@ class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
     @BeforeAll
     static void initialize() {
         var db = WITNESS.dataSource();
-        WitnessFixture.initialize(db.getUrl(), db.getUsername(), db.getPassword(), "lost", "rewound", "race", "outage");
+        WitnessFixture.initialize(db.getUrl(), db.getUsername(), db.getPassword(), "lost", "rewound", "race", "outage",
+                "read-only-witness");
+    }
+
+    @Test
+    void readableButFencedWitnessCannotIssuePermitsOrRepairEvidence() throws Exception {
+        String ns = "read-only-witness";
+        var base = witness.baseline(ns, 17);
+        var target = new PhysicalShardPlacement("emall_order_08", 8, "remote", "cell-b",
+                java.util.Map.of("orders", "orders_00"));
+        var head = migrations.start(ns, 17, base, target, 1L, "planned-cutover");
+        var local = WITNESS.dataSource();
+        try (var admin = local.getConnection("root", local.getPassword()); var stmt = admin.createStatement()) {
+            stmt.execute("SET GLOBAL super_read_only=ON");
+            try {
+                assertThat(new JdbcTemplate(local).queryForObject(
+                        "SELECT mapping_version FROM shard_witness_head WHERE namespace=? AND virtual_shard=17",
+                        Long.class, ns)).isEqualTo(head.mappingVersion());
+                assertUnavailable(ns);
+                assertThatThrownBy(() -> witness.baseline(ns, 17)).isInstanceOf(BusinessException.class);
+                assertThatThrownBy(() -> witness.recovery(ns, 17, head.mappingVersion()))
+                        .isInstanceOf(BusinessException.class);
+            } finally {
+                stmt.execute("SET GLOBAL read_only=OFF");
+            }
+        }
+        assertThat(witness.baseline(ns, 17)).isEqualTo(base);
+        assertThat(witness.recovery(ns, 17, head.mappingVersion()).getMappingVersion())
+                .isEqualTo(head.mappingVersion());
+        assertThat(client(WitnessFixture.properties(), Duration.ofSeconds(5)).resolve(ns, 17, ShardAccessMode.WRITE))
+                .isEqualTo(head);
     }
 
     @Test

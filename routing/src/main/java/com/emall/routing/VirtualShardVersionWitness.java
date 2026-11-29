@@ -30,12 +30,14 @@ final class VirtualShardVersionWitness {
     private final HikariDataSource pool;
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
+    private final String writerPredicate;
 
     VirtualShardVersionWitness(@Value("${emall.routing.witness.url:}") String url,
             @Value("${emall.routing.witness.username:}") String username,
             @Value("${emall.routing.witness.password:}") String password,
             @Value("${spring.datasource.url:}") String directoryUrl, ObjectMapper json) {
         this.json = json;
+        writerPredicate = url.startsWith("jdbc:h2:") ? "" : " AND NOT (@@GLOBAL.read_only OR @@GLOBAL.super_read_only)";
         if (url.isBlank()) {
             pool = null;
             jdbc = null;
@@ -79,7 +81,8 @@ final class VirtualShardVersionWitness {
         requireConfigured();
         Map<Integer, VirtualShardPlacement> expected = new HashMap<>();
         placements.forEach(p -> expected.put(p.virtualShard(), p));
-        String sql = HEAD + (shard == null ? "" : " AND h.virtual_shard = ?") + " WHERE n.namespace = ?";
+        String sql =
+                HEAD + (shard == null ? "" : " AND h.virtual_shard = ?") + " WHERE n.namespace = ?" + writerPredicate;
         Object[] args = shard == null ? new Object[]{namespace} : new Object[]{shard, namespace};
         try {
             String fingerprint = jdbc.query(sql, rs -> {
@@ -140,7 +143,7 @@ final class VirtualShardVersionWitness {
         try {
             var value = jdbc.queryForObject(
                     "SELECT recovery_json FROM shard_witness_head"
-                            + " WHERE namespace=? AND virtual_shard=? AND mapping_version=?",
+                            + " WHERE namespace=? AND virtual_shard=? AND mapping_version=?" + writerPredicate,
                     String.class, namespace, shard, version);
             return json.readValue(value, VirtualShardMigrationEntity.class);
         } catch (JsonProcessingException | DataAccessException ex) {
@@ -162,7 +165,8 @@ final class VirtualShardVersionWitness {
     PhysicalShardPlacement baseline(String namespace, int shard) {
         requireConfigured();
         try {
-            return jdbc.queryForObject("SELECT layout_json,layout_sha256 FROM shard_witness_layout WHERE namespace=?",
+            return jdbc.queryForObject(
+                    "SELECT layout_json,layout_sha256 FROM shard_witness_layout WHERE namespace=?" + writerPredicate,
                     (row, index) -> {
                         try {
                             var layout = json.readValue(row.getString(1), ShardBaseLayout.class);
