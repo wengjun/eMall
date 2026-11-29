@@ -11,9 +11,9 @@
 - Outbox 待发布数量、失败数量、重试数量。
 - MQ 消费延迟和死信数量。
 - 熔断状态、限流命中数、降级次数。
-- P8 控制面指标，例如隔离单元数量、阻塞的 readiness gate、运行中的灰度、关键安全信号。
+- 分片路由目录错误率、P99 延迟和 Redis 故障引起的路由缓存未命中。
 
-Prometheus 规则位于 `ops/prometheus`，Grafana 看板位于 `ops/grafana`。
+告警表达式见 [Prometheus 规则](../ops/prometheus/rules/emall-alerts.yml)，服务概览见 [Grafana 看板](../ops/grafana/dashboards/emall-overview.json)。
 
 ## 日志
 
@@ -25,33 +25,30 @@ Prometheus 规则位于 `ops/prometheus`，Grafana 看板位于 `ops/grafana`。
 - 内部运维操作记录操作人、trace ID、请求参数摘要和结果。
 - 不在日志中输出明文手机号、密钥、令牌和支付敏感信息。
 
-本地和生产候选日志平台采用 ELK：
-
-- Elasticsearch 保存结构化应用日志索引。
-- Logstash 负责接收、解析和补充日志字段。
-- Kibana 负责按 `traceId`、`requestId`、`orderId`、`userId` 和错误码检索。
-- 应用继续输出 JSON 日志，交易链路不直接依赖日志平台可用性。
+本地可直接看服务日志；接入 ELK 的环境可用 Kibana 按服务名和业务标识检索。默认 Compose 不包含日志平台。
 
 ## 链路追踪
 
-Servlet 服务会透传 `X-Trace-Id`，内部 HTTP 调用也应继续传递该字段。服务可以通过 OpenTelemetry OTLP
-导出 trace。
+同步下单从网关进入订单服务，再访问商品报价和库存预占。可从 HTTP 响应的 `X-Trace-Id` 入手关联日志。默认 Compose 关闭 tracing；验证 OTLP 导出需要启用追踪并配置可达的收集器。
 
-重点关注链路：
+### 支付成功，订单为什么还未确认
 
-- 下单：网关 -> 订单；订单先向商品取价，再向库存预占。
-- 支付：支付渠道 -> 支付 -> 订单 -> 库存确认。
-- 商品同步：商品 -> Outbox -> Kafka -> 搜索。
-- 补偿：内部运维 -> 订单/库存/支付 -> Outbox。
+支付服务既可直接通知订单，也会发布支付成功事件。直接通知可能已先完成，不能把缺少某个异步 span 当作订单失败。排查异步路径时按以下顺序定位：
+
+| 要区分的情况 | 核对什么 |
+| --- | --- |
+| 已收款，事件是否已发布？ | 用渠道交易号、支付号和订单号核对支付状态、资金流水与支付 Outbox 的发布状态。没有第二次渠道回调不代表没有收款。 |
+| 已发布，订单消费者处理了吗？ | 先看订单消费组积压和死信，再用事件 ID 在订单所属分片查 `processed_message`，用订单号查 `order_payment_confirmation`。位点推进不能证明某笔订单已支付。见[支付事件消费者](../order/src/main/java/com/emall/order/messaging/PaymentEventConsumer.java)。 |
+| 确认意图已保存，库存确认了吗？ | 对待重试订单核对重试原因、原库存预占号和库存状态。[订单补偿任务](../order/src/main/java/com/emall/order/job/OrderCompensationJob.java)推进未决确认；对正常成交的订单，应看到库存已确认、订单为 `PAID`，而不只是任务运行成功。 |
 
 ## Trace 验证
 
 验证目标：
 
 - 网关响应必须包含 `X-Trace-Id`。
-- 服务之间的内部调用必须透传同一个 trace ID。
-- 错误日志、业务日志和指标标签应能关联到同一请求。
-- 补偿和重试任务要生成或继承可追踪的 trace ID。
+- 验证同步 HTTP 调用时，在上下游日志中核对请求标识；启用 OTLP 后再核对 span 的父子关系。
+- Kafka 重投和定时补偿不一定延续原 HTTP trace；用事件 ID、支付号、订单号把不同执行轮次串起来。
+- 告警指标按服务、渠道、结果等有限维度聚合。不要把 trace ID、订单号或用户 ID 作为 Prometheus 标签；单笔交易应到日志、trace 和业务记录中查。
 
 ## 生产扩展
 
