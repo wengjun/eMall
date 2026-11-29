@@ -36,8 +36,9 @@ class SecretAndServiceMeshSecurityIT {
                 .contains("name: emall-default-deny").contains("emall.io/gateway-reachable: \"true\"")
                 .contains("emall.io/rpc-provider: \"true\"").contains("ports:").contains("- \"20880\"")
                 .contains("/sa/gateway").contains("/sa/order").contains("/sa/payment");
-        assertThat(serviceMesh).contains("name: allow-order-to-product-quotes", "/api/products/{*}/quote",
-                "methods: [\"GET\"]").doesNotContain("/api/products/*");
+        assertThat(serviceMesh)
+                .contains("name: allow-order-to-product-quotes", "/api/products/{*}/quote", "methods: [\"GET\"]")
+                .doesNotContain("/api/products/*");
         assertThat(networkPolicy).contains("name: emall-default-deny-ingress")
                 .contains("name: allow-public-ingress-to-gateway").contains("name: allow-gateway-to-{{ .name }}")
                 .contains("name: allow-order-to-rpc-providers").contains("name: allow-payment-to-order-rpc")
