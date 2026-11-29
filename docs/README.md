@@ -17,6 +17,7 @@
 - [国内生产扩展说明](domestic-stack.md#生产扩展基线)：分库分表、多级缓存、Redis Cluster 和 Helm 部署基线。
 - [模块清单](modules.md)：所有 Maven 模块、职责分组和构建 profile。
 - [生产检查清单](production-checklist.md)：上线前需要检查的核心事项。
+- [架构问题验收索引](architecture-review-issues.md)：原有 13 个 P0/P1 问题在当前交易核心版的复验状态。
 
 ## 构建和验证
 

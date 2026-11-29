@@ -19,7 +19,11 @@
    同一个物理表内的虚拟分片共享扫描边界；涉及冻结的源表、目标表暂停整表扫描，其他表应继续推进。
 
 升级路由协议时先滚动更新所有 `routing` 实例，确认内网预占接口及带版本的有效期更新接口均可用，再更新业务端。
-新业务端不能在旧端点缺失时降级为无条件绑定。原有路由在重试期间保留原有效期；新预占过期后不能再提升为正式绑定。
+新业务端不能在旧端点缺失时降级为无条件绑定。手机号等仍走临时预占协议的键，过期后不能再提升为正式绑定。
+
+订单请求号、库存预占号和支付请求号现在按业务保留期确认唯一归属，不再依赖 10 分钟临时预占。升级时先排空旧写入者和补偿任务，
+核对未发布的旧临时键与主库行，再启用新写入者；不要让新旧协议在同一批键上竞争。保留期必须覆盖最长离线、重放和人工对账窗口，
+并监控各节点时钟偏差。同一归属可以重试，其他归属必须拒绝；业务回滚或目录调用超时都不能直接释放该键。
 
 **路由目录跨库中断：** 目录已有绑定不代表业务主库已经提交。运行
 `mvn -pl common "-DskipITs=false" "-Dit.test=ShardRouteCrashWindowIT" verify` 可对比子进程在业务提交前后退出的结果。
@@ -122,6 +126,27 @@
   支付取消同时读取旧状态后的竞争、订单与 Outbox 原子提交、外层事务误用。
 - [ ] 在 Docker 环境执行同一组 MySQL 契约和生产 Flyway 迁移，保留未跳过的报告。
 - [ ] 在真实 Kafka、RPC 和分片部署下验证重投、节点退出与补偿恢复；确认事务时长及连接占用预算。
+
+对库存和支付分别检查 `emall.inventory.local-transaction-timeout-seconds` 和
+`emall.payment.local-transaction-timeout-seconds`（默认 5 秒）。这个预算用于本地 SQL，不是外部 HTTP 超时。
+事务 P99 可用 `histogram_quantile(0.99, sum by (le, component) (rate(emall_local_write_transaction_duration_seconds_bucket[5m])))`；
+结合 Hikari 等待连接数、实际持有时间和数据库锁等待定位瓶颈，不能用事务直方图推算百万并发。
+目录恢复后观察最老的初始化支付、待提交或处理中的退款以及未对账渠道单，核实积压年龄持续下降。
+支付、退款和渠道账单的 ID 路由默认不过期。若配置了有限保留期，临近或超过有效期的存量工作必须先核查渠道和本地记录；
+自动补偿不得跳过路由确认、重新起算保留期或盲目重提扣款。
+
+**渠道账单补偿升级：** 先在每个支付库执行 V15 并检查每张物理账单表均有
+`idx_statement_due(reconciled, review_required, next_attempt_at, statement_id)`；历史未对账单应立即可领。
+切换时排空旧版调度实例再启用新任务，旧版扫描不识别退避和待核查状态。新 Worker 按数据库时间领取，
+在外部调用前递增领取版本并推迟下次执行。故障重启不会把已领取的单立刻放回队首。退避从 30 秒起并带抖动，最长 30 分钟。
+目录失联等基础设施故障继续自动重试；领取达到 12 次且本次为参数、归属冲突或对象不存在等业务错误时才转人工核查。
+
+对待核查新增计数 `emall_payment_statement_review` 告警；以分片主库的持久状态为准，按索引分批取
+`WHERE reconciled=FALSE AND review_required=TRUE ORDER BY next_attempt_at, statement_id LIMIT 100`。
+核对渠道原单、支付 ID、路由和资金流水，修复根因后通过内网
+`POST /internal/operations/payments/review-statement?statementId=...&paymentId=...` 复核，在生产启用审批。
+成功后核对已保存的对账结论和操作审计；未匹配的对账结论不等于资金差异已经解决。禁止把待核查标志手工改成已对账。
+按原渠道幂等键查实际扣款或退款结果，并与本地资金流水核对；目录存在、HTTP 返回成功或积压数下降均不能单独证明资金正确。
 
 H2 验证入口为
 [PaymentEventConsumerTransactionIT](../order/src/test/java/com/emall/order/messaging/PaymentEventConsumerTransactionIT.java)，
