@@ -14,6 +14,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Keep published event schemas immutable
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" == "0000000000000000000000000000000000000000" ]]; then
+            BASE=$(git hash-object -t tree --stdin </dev/null)
+          fi
+          git diff --exit-code --no-ext-diff --no-renames --diff-filter=MDT --name-status \
+            "$BASE" HEAD -- ':(glob)common/src/main/resources/contracts/events/**/*.schema.json'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

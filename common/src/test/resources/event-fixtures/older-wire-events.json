@@ -1,0 +1,32 @@
+[
+    {
+        "eventId": "wire-product-v1",
+        "aggregateType": "Product",
+        "aggregateId": "30001",
+        "eventType": "product.changed",
+        "schemaVersion": 1,
+        "aggregateVersion": 12,
+        "producer": "product",
+        "producerVersion": "1.0.0",
+        "occurredAt": "2026-07-15T08:00:01Z",
+        "payload": {"skuId": 30001, "title": "Phone", "category": "mobile", "price": 3999.99, "saleable": true}
+    },
+    {
+        "eventId": "wire-profile-deletion-v2",
+        "aggregateType": "UserProfile",
+        "aggregateId": "10001",
+        "eventType": "user.profile.deletion-completed",
+        "schemaVersion": 2,
+        "aggregateVersion": 7,
+        "producer": "user",
+        "producerVersion": "1.0.0",
+        "occurredAt": "2026-07-15T08:00:02Z",
+        "payload": {
+            "accountId": 10001,
+            "bindingHash": "test-binding",
+            "status": "CLOSED",
+            "identityEventVersion": 6,
+            "routeReleaseConfirmed": true
+        }
+    }
+]

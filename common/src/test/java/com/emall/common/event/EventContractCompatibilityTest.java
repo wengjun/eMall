@@ -6,6 +6,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.networknt.schema.JsonSchema;
+import com.networknt.schema.JsonSchemaFactory;
+import com.networknt.schema.SchemaValidatorsConfig;
+import com.networknt.schema.SpecVersion;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Iterator;
@@ -17,43 +22,46 @@ import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import java.util.stream.Stream;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
+@SpringJUnitConfig(JacksonAutoConfiguration.class)
 class EventContractCompatibilityTest {
     private static final String CONTRACT_ROOT = "contracts/events/";
-    private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+    @Autowired
+    private ObjectMapper objectMapper;
+    private static final Map<String, String> SCHEMAS =
+            Map.ofEntries(Map.entry(EventTypes.ORDER_CREATED, "order-event-v1.schema.json"),
+                    Map.entry(EventTypes.ORDER_PAID, "order-event-v1.schema.json"),
+                    Map.entry(EventTypes.ORDER_CANCELLED, "order-event-v1.schema.json"),
+                    Map.entry(EventTypes.INVENTORY_RESERVED, "inventory-reservation-v1.schema.json"),
+                    Map.entry(EventTypes.INVENTORY_CONFIRMED, "inventory-reservation-v1.schema.json"),
+                    Map.entry(EventTypes.INVENTORY_RELEASED, "inventory-reservation-v1.schema.json"),
+                    Map.entry(EventTypes.PAYMENT_SUCCEEDED, "payment-v1.schema.json"),
+                    Map.entry(EventTypes.PAYMENT_REFUNDED, "payment-v1.schema.json"),
+                    Map.entry(EventTypes.PRODUCT_CHANGED, "product-changed-v2.schema.json"),
+                    Map.entry(EventTypes.FLASH_SALE_ORDER_QUEUED, "flash-sale-order-queued-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_REGISTERED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_ACTIVATED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_SUSPENDED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_RESTORED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_CLOSED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_DELETION_REQUESTED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_DELETED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.ACCOUNT_RECONCILIATION_REQUESTED, "account-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.USER_PROFILE_READY, "user-profile-lifecycle-v1.schema.json"),
+                    Map.entry(EventTypes.USER_PROFILE_DELETION_COMPLETED, "user-profile-deletion-v3.schema.json"),
+                    Map.entry(EventTypes.USER_PROFILE_RECONCILED, "user-profile-lifecycle-v1.schema.json"));
 
     @Test
-    void shouldPackageSchemaForEveryRegisteredEventType() throws Exception {
-        Map<String, String> schemas = Map.ofEntries(Map.entry(EventTypes.ORDER_CREATED, "order-event-v1.schema.json"),
-                Map.entry(EventTypes.ORDER_PAID, "order-event-v1.schema.json"),
-                Map.entry(EventTypes.ORDER_CANCELLED, "order-event-v1.schema.json"),
-                Map.entry(EventTypes.INVENTORY_RESERVED, "inventory-reservation-v1.schema.json"),
-                Map.entry(EventTypes.INVENTORY_CONFIRMED, "inventory-reservation-v1.schema.json"),
-                Map.entry(EventTypes.INVENTORY_RELEASED, "inventory-reservation-v1.schema.json"),
-                Map.entry(EventTypes.PAYMENT_SUCCEEDED, "payment-v1.schema.json"),
-                Map.entry(EventTypes.PAYMENT_REFUNDED, "payment-v1.schema.json"),
-                Map.entry(EventTypes.PRODUCT_CHANGED, "product-changed-v2.schema.json"),
-                Map.entry(EventTypes.FLASH_SALE_ORDER_QUEUED, "flash-sale-order-queued-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_REGISTERED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_ACTIVATED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_SUSPENDED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_RESTORED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_CLOSED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_DELETION_REQUESTED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_DELETED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.ACCOUNT_RECONCILIATION_REQUESTED, "account-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.USER_PROFILE_READY, "user-profile-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.USER_PROFILE_DELETION_COMPLETED, "user-profile-deletion-v3.schema.json"),
-                Map.entry(EventTypes.USER_PROFILE_RECONCILED, "user-profile-lifecycle-v1.schema.json"));
-
-        assertThat(schemas.keySet())
+    void shouldCoverEveryRegisteredEventTypeWithAWireFixture() {
+        assertThat(SCHEMAS.keySet())
                 .containsExactlyInAnyOrderElementsOf(EventContractRegistry.currentSchemaVersions().keySet());
-        for (String schema : schemas.values()) {
-            assertThat(readSchema(schema).path("type").asText()).isEqualTo("object");
-        }
-        assertThat(readSchema("envelope-v1.schema.json").path("required")).hasSize(10);
+        assertThat(coreEvents()).extracting(OutboxEvent::eventType)
+                .containsExactlyInAnyOrderElementsOf(SCHEMAS.keySet());
     }
 
     @Test
@@ -145,13 +153,37 @@ class EventContractCompatibilityTest {
     @TestFactory
     Stream<DynamicTest> everyCoreEventMustRoundTripThroughItsRegisteredContract() {
         return coreEvents().stream().map(event -> dynamicTest(event.eventType(), () -> {
-            OutboxEvent decoded = objectMapper.readValue(objectMapper.writeValueAsString(event), OutboxEvent.class);
+            String wire = objectMapper.writeValueAsString(event);
+            var document = objectMapper.readTree(wire);
+            assertThat(schema("envelope-v1.schema.json").validate(document)).as("envelope: %s", event.eventType())
+                    .isEmpty();
+            assertThat(schema(SCHEMAS.get(event.eventType())).validate(document.required("payload")))
+                    .as("payload: %s v%s", event.eventType(), event.schemaVersion()).isEmpty();
+            OutboxEvent decoded = objectMapper.readValue(wire, OutboxEvent.class);
 
             assertThatCode(() -> EventContractRegistry.validate(decoded)).doesNotThrowAnyException();
             assertThat(decoded.schemaVersion())
                     .isEqualTo(EventContractRegistry.currentSchemaVersions().get(decoded.eventType()));
             assertThat(decoded.aggregateVersion()).isOne();
         }));
+    }
+
+    @Test
+    void validatorRejectsWrongWireTypesMissingFieldsAndForgedDeletionScope() throws Exception {
+        var fixture =
+                coreEvents().stream().filter(e -> EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(e.eventType()))
+                        .findFirst().orElseThrow();
+        var document = (ObjectNode) objectMapper.readTree(objectMapper.writeValueAsString(fixture));
+        var envelope = schema("envelope-v1.schema.json");
+        assertThat(envelope.validate(document.deepCopy().put("occurredAt", "not-an-instant"))).isNotEmpty();
+        assertThat(envelope.validate(document.deepCopy().put("schemaVersion", "3"))).isNotEmpty();
+        document.remove("producerVersion");
+        assertThat(envelope.validate(document)).isNotEmpty();
+        var payload = (ObjectNode) document.required("payload");
+        var deletion = schema(SCHEMAS.get(fixture.eventType()));
+        assertThat(deletion.validate(payload.deepCopy().put("accountId", 0))).isNotEmpty();
+        assertThat(deletion.validate(payload.deepCopy().put("releaseScope", "UNVERIFIED"))).isNotEmpty();
+        assertThat(deletion.validate(payload.deepCopy().put("unexpected", true))).isNotEmpty();
     }
 
     private List<OutboxEvent> coreEvents() {
@@ -210,6 +242,39 @@ class EventContractCompatibilityTest {
                 EventContractCompatibilityTest.class.getClassLoader().getResourceAsStream(CONTRACT_ROOT + name)) {
             assertThat(input).as("packaged event schema %s", name).isNotNull();
             return objectMapper.readTree(input);
+        }
+    }
+
+    private JsonSchema schema(String name) throws Exception {
+        var config = SchemaValidatorsConfig.builder().formatAssertionsEnabled(true).build();
+        return JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012).getSchema(readSchema(name), config);
+    }
+
+    @Test
+    void readsOlderWirePayloadsWithoutGrantingNewDeletionProof() throws Exception {
+        try (var input = getClass().getResourceAsStream("/event-fixtures/older-wire-events.json")) {
+            assertThat(input).isNotNull();
+            var samples = objectMapper.readTree(input);
+            assertThat(samples.size()).isEqualTo(2);
+            JsonNode product = samples.required(0);
+            JsonNode deletion = samples.required(1);
+            var envelope = schema("envelope-v1.schema.json");
+            assertThat(envelope.validate(product)).isEmpty();
+            assertThat(envelope.validate(deletion)).isEmpty();
+            assertThat(schema("product-changed-v1.schema.json").validate(product.required("payload"))).isEmpty();
+            assertThat(schema("user-profile-deletion-v2.schema.json").validate(deletion.required("payload"))).isEmpty();
+            assertThat(schema("user-profile-deletion-v3.schema.json").validate(deletion.required("payload")))
+                    .isNotEmpty();
+            var oldProduct = objectMapper.treeToValue(product, OutboxEvent.class);
+            var oldDeletion = objectMapper.treeToValue(deletion, OutboxEvent.class);
+            EventContractRegistry.validate(oldProduct);
+            EventContractRegistry.validate(oldDeletion);
+            var decoded = ProductChangedEventPayload.from(oldProduct);
+            assertThat(decoded.status()).isEqualTo("UNKNOWN");
+            assertThat(decoded.updatedAt()).isEqualTo(oldProduct.occurredAt());
+            var receipt = UserProfileLifecycleEventPayload.from(oldDeletion);
+            assertThat(receipt.routeReleaseConfirmed()).isTrue();
+            assertThat(receipt.bindingReleaseConfirmed()).isFalse();
         }
     }
 
