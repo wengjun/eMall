@@ -74,10 +74,24 @@ class UserServiceTest {
 
     @Test
     void shouldApplyPrivacyDeleteAndAllowMobileReuse() {
-        UserAccount created = userService.register("13800000003", "alice");
-
-        UserAccount erased = userService.applyPrivacyRequest(created.userId(), "delete");
-        UserAccount reused = userService.register("13800000003", "bob");
+        var repository = new InMemoryUserRepository();
+        var index = ShardRouteIndex.local();
+        var routing = ShardRoutingOperations.noop();
+        var service = new UserService(repository, new SnowflakeIdGenerator(1), routing, OwnershipGuard.noop(), index);
+        UserAccount created = service.register("13800000003", "alice");
+        service.changeStatus(created.userId(), UserStatus.CLOSED);
+        UserAccount erased = service.applyPrivacyRequest(created.userId(), "delete");
+        assertThatThrownBy(() -> service.register("13800000003", "bob")).isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> service.confirmErasedFromIdentity(created.userId()))
+                .hasMessageContaining("lacks a confirmed profile erasure");
+        assertThatThrownBy(() -> repository.create(created)).isInstanceOf(BusinessException.class);
+        try (var coordinator = new com.emall.common.task.PartitionedShardWorkCoordinator(routing,
+                new com.emall.common.task.InMemoryDistributedTaskLock(java.time.Clock.systemUTC(), "test"))) {
+            new MobileReleaseJob(repository, index, coordinator, com.emall.common.metrics.BusinessMetrics.noop())
+                    .recover();
+        }
+        assertThat(service.confirmErasedFromIdentity(created.userId())).isEqualTo(UserStatus.CLOSED);
+        UserAccount reused = service.register("13800000003", "bob");
 
         assertThat(erased.status()).isEqualTo(UserStatus.CLOSED);
         assertThat(erased.mobile()).startsWith("deleted-");

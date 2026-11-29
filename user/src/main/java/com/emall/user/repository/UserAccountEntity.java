@@ -28,6 +28,13 @@ public class UserAccountEntity {
     @TableField("nickname")
     private String nickname;
 
+    private String releaseLookupHash;
+
+    private LocalDateTime releaseDueAt;
+    private Boolean releaseCompleted;
+    private String releaseProof;
+    private String releaseClaimToken;
+
     @TableField("status")
     private String status;
 

@@ -1,7 +1,6 @@
 package com.emall.user.messaging;
 
 import com.emall.common.event.OutboxEvent;
-import com.emall.common.event.AccountLifecycleEventPayload;
 import com.emall.common.messaging.AggregateVersionGuard;
 import com.emall.common.messaging.InMemoryAggregateVersionGuard;
 import com.emall.common.messaging.MessageConsumerTemplate;
@@ -51,7 +50,7 @@ public class IdentityAccountEventConsumer {
         if (!UserLifecycleProjectionService.SUPPORTED_EVENTS.contains(event.eventType())) {
             return;
         }
-        long accountId = AccountLifecycleEventPayload.from(event).accountId();
+        long accountId = Long.parseLong(event.aggregateId());
         shardRoutingOperations.execute("processed_message", accountId, () -> {
             consumerTemplate.consume(event, event.eventType(), projectionService::apply);
             return null;

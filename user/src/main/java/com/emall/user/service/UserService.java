@@ -11,10 +11,6 @@ import com.emall.user.domain.UserAccount;
 import com.emall.user.domain.UserStatus;
 import com.emall.user.repository.UserRepository;
 import java.time.Instant;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Locale;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -89,9 +85,7 @@ public class UserService {
 
     @Transactional
     public UserAccount provisionFromIdentity(long accountId, String mobile, String nickname, String expectedBinding) {
-        if (!bindingHash(mobile).equals(expectedBinding)) {
-            throw new BusinessException(ErrorCode.CONFLICT, "identity binding hash does not match profile subject");
-        }
+        requireSubjectBinding(mobile, expectedBinding);
         UserAccount user = register(accountId, mobile, nickname);
         if (user.status() == UserStatus.FROZEN) {
             return projectStatusFromIdentity(accountId, expectedBinding, UserStatus.NORMAL);
@@ -100,37 +94,81 @@ public class UserService {
     }
 
     @Transactional
+    public UserAccount restrictFromIdentity(long accountId, String mobile, String nickname, String expectedBinding,
+            UserStatus status) {
+        if (status != UserStatus.CLOSED && status != UserStatus.FROZEN) {
+            throw new IllegalArgumentException("a restrictive profile status is required");
+        }
+        requireSubjectBinding(mobile, expectedBinding);
+        return shardRoutingOperations.execute("user_account", accountId, () -> {
+            // A restriction can be the first delivered event. Only missing profiles need
+            // provisioning.
+            var user = userRepository.findById(accountId).orElseGet(() -> register(accountId, mobile, nickname));
+            return projectStatus(user, expectedBinding, status);
+        });
+    }
+
+    private void requireSubjectBinding(String mobile, String expectedBinding) {
+        if (!IdentityProfileBinding.matches(mobile, expectedBinding)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "identity binding hash does not match profile subject");
+        }
+    }
+
+    @Transactional
     public UserAccount projectStatusFromIdentity(long accountId, String expectedBinding, UserStatus status) {
         return shardRoutingOperations.execute("user_account", accountId, () -> {
             UserAccount user = userRepository.findById(accountId)
                     .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "identity profile not found"));
-            verifyBinding(user, expectedBinding);
-            if (user.status() == UserStatus.CLOSED && status != UserStatus.CLOSED) {
-                throw new BusinessException(ErrorCode.CONFLICT, "erased profile cannot be restored");
+            return projectStatus(user, expectedBinding, status);
+        });
+    }
+
+    private UserAccount projectStatus(UserAccount user, String expectedBinding, UserStatus status) {
+        verifyBinding(user, expectedBinding);
+        if (user.status() == UserStatus.CLOSED && status != UserStatus.CLOSED) {
+            throw new BusinessException(ErrorCode.CONFLICT, "closed profile cannot be restored");
+        }
+        if (user.status() == status) {
+            return user;
+        }
+        ownershipGuard.checkWrite("user", user.userId());
+        return userRepository.changeStatus(user.userId(), status);
+    }
+
+    public UserStatus confirmErasedFromIdentity(long accountId) {
+        return shardRoutingOperations.execute("user_account", accountId, () -> {
+            var current = userRepository.findById(accountId);
+            if (current.filter(this::erased).isEmpty() || !userRepository.releaseCompleted(accountId)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "deleted identity lacks a confirmed profile erasure");
             }
-            if (user.status() == status) {
-                return user;
-            }
-            ownershipGuard.checkWrite("user", accountId);
-            return userRepository.save(user.changeStatus(status));
+            return UserStatus.CLOSED;
         });
     }
 
     @Transactional
-    public UserAccount eraseFromIdentity(long accountId, String expectedBinding) {
+    public boolean prepareDeletionAcknowledgement(long accountId, String subject, String expectedBinding) {
+        if (!IdentityProfileBinding.matches(subject, expectedBinding)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "deletion requires the original identity binding");
+        }
         return shardRoutingOperations.execute("user_account", accountId, () -> {
-            UserAccount user = userRepository.findById(accountId).orElse(null);
-            if (user == null) {
-                return null;
+            var current = userRepository.findById(accountId).orElse(null);
+            String lookupHash = ShardRouteIndex.lookupHash(subject);
+            if (current != null && erased(current)
+                    && userRepository.releaseConfirmed(new UserRepository.MobileRelease(accountId, lookupHash))) {
+                return true;
             }
-            if (user.status() == UserStatus.CLOSED && user.mobile().startsWith("deleted-")) {
-                return user;
-            }
-            verifyBinding(user, expectedBinding);
             ownershipGuard.checkWrite("user", accountId);
-            UserAccount erased = userRepository.save(user.erasePersonalData());
-            shardRouteIndex.removeIfOwnedTransactional("user-mobile", user.mobile(), accountId);
-            return erased;
+            if (current != null && !erased(current)) {
+                verifyBinding(current, expectedBinding);
+                userRepository.erase(current, ShardRouteIndex.lookupHash(current.mobile()));
+            } else {
+                Instant now = Instant.now();
+                var tombstone = current == null
+                        ? new UserAccount(accountId, "", "", UserStatus.CLOSED, now, now).erasePersonalData()
+                        : current;
+                userRepository.scheduleErasedRelease(tombstone, lookupHash, current == null);
+            }
+            return false;
         });
     }
 
@@ -159,18 +197,17 @@ public class UserService {
     public UserAccount applyPrivacyRequest(long userId, String requestType) {
         return shardRoutingOperations.execute("user_account", userId, () -> {
             ownershipGuard.checkWrite("user", userId);
-            UserAccount user = get(userId);
             String normalizedType = normalizeRequestType(requestType);
             if ("freeze".equals(normalizedType)) {
-                return userRepository.save(user.changeStatus(UserStatus.FROZEN));
+                return userRepository.changeStatus(userId, UserStatus.FROZEN);
             }
             if ("delete".equals(normalizedType) || "erase".equals(normalizedType)) {
-                if (user.status() == UserStatus.CLOSED) {
+                UserAccount user = userRepository.findById(userId)
+                        .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "user not found"));
+                if (erased(user)) {
                     return user;
                 }
-                UserAccount erased = userRepository.save(user.erasePersonalData());
-                shardRouteIndex.removeIfOwnedTransactional("user-mobile", user.mobile(), userId);
-                return erased;
+                return userRepository.erase(user, ShardRouteIndex.lookupHash(user.mobile()));
             }
             throw new BusinessException(ErrorCode.BAD_REQUEST, "unsupported privacy request type");
         });
@@ -178,6 +215,10 @@ public class UserService {
 
     public UserAccount privacySnapshot(long userId) {
         return get(userId).maskSensitive();
+    }
+
+    private boolean erased(UserAccount user) {
+        return user.status() == UserStatus.CLOSED && user.mobile().equals("deleted-" + user.userId());
     }
 
     private String normalizeRequestType(String requestType) {
@@ -189,21 +230,9 @@ public class UserService {
     }
 
     private void verifyBinding(UserAccount user, String expectedBinding) {
-        if (expectedBinding == null || expectedBinding.isBlank()) {
-            return;
-        }
-        if (!bindingHash(user.mobile()).equals(expectedBinding)) {
+        if (!IdentityProfileBinding.matches(user.mobile(), expectedBinding)) {
             throw new BusinessException(ErrorCode.CONFLICT, "identity and profile bindings do not match");
         }
     }
 
-    private String bindingHash(String mobile) {
-        try {
-            String value = "identity-binding-v1:" + (mobile == null ? "" : mobile.trim().toLowerCase(Locale.ROOT));
-            return HexFormat.of()
-                    .formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 digest is unavailable", exception);
-        }
-    }
 }

@@ -58,6 +58,8 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
             List<String> additions = new ArrayList<>();
             boolean order = source.equals("order_record") || source.equals("order_record_archive");
             verifyExisting(table, "column", columns, current.columns, switch (source) {
+                case "user_account" -> Set.of("release_lookup_hash", "release_due_at", "release_completed",
+                        "release_proof", "release_claim_token");
                 case "order_record", "order_record_archive" -> Set.of("retry_attempts", "next_retry_at");
                 case "idempotency_record", "idempotency_record_archive" -> Set.of("attempt_id");
                 case "order_route_index" -> Set.of("publish_due_at");
@@ -67,6 +69,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 default -> Set.of();
             });
             verifyExisting(table, "index", indexes, current.indexes, switch (source) {
+                case "user_account" -> Set.of("idx_user_release_due");
                 case "order_record" -> Set.of("idx_order_due");
                 case "payment_order" -> Set.of("uk_payment_order_intent");
                 case "order_route_index" -> Set.of("idx_order_route_due");
@@ -89,7 +92,20 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 additions.add("ADD UNIQUE INDEX uk_payment_order_intent "
                         + "((CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END))");
             }
-            if (source.equals("idempotency_record") || source.equals("idempotency_record_archive")) {
+            if (source.equals("user_account")) {
+                addMissing(additions, columns, current.columns, "release_lookup_hash",
+                        "ADD COLUMN release_lookup_hash CHAR(64) NULL");
+                addMissing(additions, columns, current.columns, "release_due_at",
+                        "ADD COLUMN release_due_at TIMESTAMP(6) NULL");
+                addMissing(additions, columns, current.columns, "release_completed",
+                        "ADD COLUMN release_completed BOOLEAN NOT NULL DEFAULT FALSE");
+                addMissing(additions, columns, current.columns, "release_proof",
+                        "ADD COLUMN release_proof VARCHAR(128) NULL");
+                addMissing(additions, columns, current.columns, "release_claim_token",
+                        "ADD COLUMN release_claim_token VARCHAR(36) NULL");
+                addMissing(additions, indexes, current.indexes, "idx_user_release_due",
+                        "ADD INDEX idx_user_release_due (release_due_at, user_id)");
+            } else if (source.equals("idempotency_record") || source.equals("idempotency_record_archive")) {
                 addMissing(additions, columns, current.columns, "attempt_id", "ADD COLUMN attempt_id CHAR(36) NULL");
             } else if (source.equals("order_route_index")) {
                 addMissing(additions, columns, current.columns, "publish_due_at",

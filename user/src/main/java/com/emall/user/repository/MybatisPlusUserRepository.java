@@ -6,11 +6,12 @@ import com.emall.common.crypto.FieldEncryptor;
 import com.emall.user.domain.UserAccount;
 import com.emall.user.domain.UserStatus;
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.List;
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
-import java.util.Optional;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Repository;
@@ -74,17 +75,88 @@ public class MybatisPlusUserRepository implements UserRepository {
     }
 
     @Override
-    public UserAccount save(UserAccount user) {
-        UserAccountEntity entity = toEntity(user);
-        try {
-            userAccountMapper.insert(entity);
-        } catch (DuplicateKeyException ex) {
-            userAccountMapper.update(null, new UpdateWrapper<UserAccountEntity>().set("mobile", entity.getMobile())
-                    .set("mobile_ciphertext", entity.getMobileCiphertext()).set("mobile_hash", entity.getMobileHash())
-                    .set("nickname", entity.getNickname()).set("status", entity.getStatus())
-                    .set("updated_at", entity.getUpdatedAt()).eq("user_id", entity.getUserId()));
+    public UserAccount erase(UserAccount original, String lookupHash) {
+        var erased = original.erasePersonalData();
+        var update = profileUpdate(toEntity(erased))
+                .and(identity -> identity.eq("mobile_hash", fieldEncryptor.lookupHash(original.mobile())).or()
+                        .eq("mobile", original.mobile()))
+                .set("release_lookup_hash", lookupHash).set("release_proof", null).set("release_claim_token", null)
+                .set("release_completed", false).setSql("release_due_at = CURRENT_TIMESTAMP(6)");
+        if (userAccountMapper.update(null, update) != 1) {
+            throw new BusinessException(ErrorCode.CONFLICT, "profile changed during erasure; retry");
         }
-        return user;
+        return erased;
+    }
+
+    private UpdateWrapper<UserAccountEntity> profileUpdate(UserAccountEntity entity) {
+        return new UpdateWrapper<UserAccountEntity>().eq("user_id", entity.getUserId())
+                .set("mobile", entity.getMobile()).set("mobile_ciphertext", entity.getMobileCiphertext())
+                .set("mobile_hash", entity.getMobileHash()).set("nickname", entity.getNickname())
+                .set("status", entity.getStatus()).set("updated_at", entity.getUpdatedAt());
+    }
+
+    @Override
+    public List<MobileRelease> dueReleases(int limit) {
+        return userAccountMapper
+                .selectList(new QueryWrapper<UserAccountEntity>().select("user_id", "release_lookup_hash")
+                        .apply("release_due_at <= CURRENT_TIMESTAMP(6)").orderByAsc("release_due_at", "user_id")
+                        .last("LIMIT " + Math.min(100, Math.max(1, limit))))
+                .stream().map(entity -> new MobileRelease(entity.getUserId(), entity.getReleaseLookupHash())).toList();
+    }
+
+    @Override
+    public Optional<ReleaseClaim> claimRelease(MobileRelease release) {
+        var claim = new ReleaseClaim(release, java.util.UUID.randomUUID());
+        int changed = userAccountMapper.update(null,
+                pending(release).apply("release_due_at <= CURRENT_TIMESTAMP(6)")
+                        .set("release_claim_token", claim.token().toString())
+                        .setSql("release_due_at = TIMESTAMPADD(SECOND, 60, CURRENT_TIMESTAMP(6))"));
+        return changed == 1 ? Optional.of(claim) : Optional.empty();
+    }
+
+    @Override
+    public boolean completeRelease(ReleaseClaim claim) {
+        return userAccountMapper.update(null,
+                pending(claim.release()).eq("release_claim_token", claim.token().toString())
+                        .apply("release_due_at > CURRENT_TIMESTAMP(6)").set("release_lookup_hash", null)
+                        .set("release_due_at", null).set("release_claim_token", null).set("release_completed", true)
+                        .set("release_proof", receipt(claim.release()))) == 1;
+    }
+
+    @Override
+    public boolean releaseCompleted(long userId) {
+        return userAccountMapper.exists(new QueryWrapper<UserAccountEntity>().eq("user_id", userId)
+                .eq("status", UserStatus.CLOSED.name()).eq("release_completed", true).isNotNull("release_proof"));
+    }
+
+    @Override
+    public boolean releaseConfirmed(MobileRelease release) {
+        return userAccountMapper.exists(new QueryWrapper<UserAccountEntity>().eq("user_id", release.userId())
+                .eq("status", UserStatus.CLOSED.name()).eq("release_completed", true)
+                .eq("release_proof", receipt(release)));
+    }
+
+    private String receipt(MobileRelease release) {
+        return fieldEncryptor.lookupHash("user-mobile-release:v1:" + release.userId() + ":" + release.lookupHash());
+    }
+
+    @Override
+    public void scheduleErasedRelease(UserAccount tombstone, String lookupHash, boolean missing) {
+        if (missing) {
+            userAccountMapper.insert(toEntity(tombstone));
+        }
+        userAccountMapper.update(null,
+                new UpdateWrapper<UserAccountEntity>().eq("user_id", tombstone.userId())
+                        .eq("status", UserStatus.CLOSED.name()).isNull("release_lookup_hash")
+                        .and(done -> done.eq("release_completed", false).or().isNull("release_proof").or()
+                                .ne("release_proof", receipt(new MobileRelease(tombstone.userId(), lookupHash))))
+                        .set("release_completed", false).set("release_proof", null).set("release_claim_token", null)
+                        .set("release_lookup_hash", lookupHash).setSql("release_due_at = CURRENT_TIMESTAMP(6)"));
+    }
+
+    private UpdateWrapper<UserAccountEntity> pending(MobileRelease release) {
+        return new UpdateWrapper<UserAccountEntity>().eq("user_id", release.userId())
+                .eq("status", UserStatus.CLOSED.name()).eq("release_lookup_hash", release.lookupHash());
     }
 
     @Override

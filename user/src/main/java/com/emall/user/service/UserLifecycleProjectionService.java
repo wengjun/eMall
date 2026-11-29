@@ -6,7 +6,6 @@ import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.UserProfileLifecycleEventPayload;
 import com.emall.common.id.SnowflakeIdGenerator;
 import com.emall.common.outbox.OutboxRepository;
-import com.emall.user.domain.UserAccount;
 import com.emall.user.domain.UserStatus;
 import java.util.Set;
 import org.springframework.stereotype.Service;
@@ -36,14 +35,39 @@ public class UserLifecycleProjectionService {
             return;
         }
         AccountLifecycleEventPayload payload = AccountLifecycleEventPayload.from(event);
+        if (!"IdentityAccount".equals(event.aggregateType()) || event.aggregateVersion() < 1 || payload.accountId() <= 0
+                || !Long.toString(payload.accountId()).equals(event.aggregateId())) {
+            throw new IllegalArgumentException("identity event does not identify the versioned profile account");
+        }
+        String expectedStatus = switch (event.eventType()) {
+            case EventTypes.ACCOUNT_REGISTERED -> "PENDING_PROFILE";
+            case EventTypes.ACCOUNT_ACTIVATED, EventTypes.ACCOUNT_RESTORED -> "ACTIVE";
+            case EventTypes.ACCOUNT_SUSPENDED -> "SUSPENDED";
+            case EventTypes.ACCOUNT_CLOSED -> "CLOSED";
+            case EventTypes.ACCOUNT_DELETION_REQUESTED -> "DELETION_PENDING";
+            case EventTypes.ACCOUNT_DELETED -> "DELETED";
+            default -> payload.status();
+        };
+        if (!expectedStatus.equals(payload.status())) {
+            throw new IllegalArgumentException("identity event and account status disagree");
+        }
+        boolean deleting = EventTypes.ACCOUNT_DELETION_REQUESTED.equals(event.eventType())
+                || EventTypes.ACCOUNT_RECONCILIATION_REQUESTED.equals(event.eventType())
+                        && "DELETION_PENDING".equals(payload.status());
+        if (deleting) {
+            if (userService.prepareDeletionAcknowledgement(payload.accountId(), payload.subject(),
+                    payload.bindingHash())) {
+                publish(deletionCompleted(UserStatus.CLOSED), payload, event.aggregateVersion());
+            }
+            return;
+        }
         ProjectionResult result = switch (event.eventType()) {
             case EventTypes.ACCOUNT_REGISTERED -> ready(provision(payload));
             case EventTypes.ACCOUNT_ACTIVATED, EventTypes.ACCOUNT_RESTORED ->
                 reconciled(project(payload, UserStatus.NORMAL));
             case EventTypes.ACCOUNT_SUSPENDED -> reconciled(project(payload, UserStatus.FROZEN));
             case EventTypes.ACCOUNT_CLOSED -> reconciled(project(payload, UserStatus.CLOSED));
-            case EventTypes.ACCOUNT_DELETION_REQUESTED -> deletionCompleted(erase(payload));
-            case EventTypes.ACCOUNT_DELETED -> reconciled(erase(payload));
+            case EventTypes.ACCOUNT_DELETED -> reconciled(userService.confirmErasedFromIdentity(payload.accountId()));
             case EventTypes.ACCOUNT_RECONCILIATION_REQUESTED -> reconcile(payload);
             default -> throw new IllegalStateException("unsupported identity lifecycle event: " + event.eventType());
         };
@@ -56,8 +80,7 @@ public class UserLifecycleProjectionService {
             case "ACTIVE" -> reconciled(project(payload, UserStatus.NORMAL));
             case "LOCKED", "SUSPENDED" -> reconciled(project(payload, UserStatus.FROZEN));
             case "CLOSED" -> reconciled(project(payload, UserStatus.CLOSED));
-            case "DELETION_PENDING" -> deletionCompleted(erase(payload));
-            case "DELETED" -> reconciled(erase(payload));
+            case "DELETED" -> reconciled(userService.confirmErasedFromIdentity(payload.accountId()));
             default -> throw new IllegalStateException("unsupported identity status: " + payload.status());
         };
     }
@@ -68,13 +91,12 @@ public class UserLifecycleProjectionService {
     }
 
     private UserStatus project(AccountLifecycleEventPayload payload, UserStatus status) {
+        if (status == UserStatus.CLOSED || status == UserStatus.FROZEN) {
+            return userService.restrictFromIdentity(payload.accountId(), payload.subject(), payload.displayName(),
+                    payload.bindingHash(), status).status();
+        }
         provision(payload);
         return userService.projectStatusFromIdentity(payload.accountId(), payload.bindingHash(), status).status();
-    }
-
-    private UserStatus erase(AccountLifecycleEventPayload payload) {
-        UserAccount erased = userService.eraseFromIdentity(payload.accountId(), payload.bindingHash());
-        return erased == null ? UserStatus.CLOSED : erased.status();
     }
 
     private ProjectionResult ready(UserStatus status) {
@@ -90,8 +112,11 @@ public class UserLifecycleProjectionService {
     }
 
     private void publish(ProjectionResult result, AccountLifecycleEventPayload source, long identityEventVersion) {
-        UserProfileLifecycleEventPayload payload = new UserProfileLifecycleEventPayload(source.accountId(),
-                source.bindingHash(), result.status().name(), identityEventVersion);
+        var payload = EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(result.eventType())
+                ? UserProfileLifecycleEventPayload.afterBindingRelease(source.accountId(), source.bindingHash(),
+                        identityEventVersion)
+                : new UserProfileLifecycleEventPayload(source.accountId(), source.bindingHash(), result.status().name(),
+                        identityEventVersion);
         outboxRepository.save(OutboxEvent.create("user-profile-event-" + idGenerator.nextId(), "UserProfile",
                 Long.toString(source.accountId()), result.eventType(), "user", "1.0.0", payload));
     }
