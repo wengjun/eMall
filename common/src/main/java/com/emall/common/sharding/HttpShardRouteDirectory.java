@@ -121,6 +121,21 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
     }
 
     @Override
+    public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
+        try {
+            var response = maintenance.post()
+                    .uri("/internal/shard-routes/user-mobile/{hash}/release?owner={owner}", lookupHash, erasedUserId)
+                    .retrieve().body(BooleanResponse.class);
+            if (response == null || !response.success() || response.data() == null) {
+                throw new IllegalStateException("mobile release was not acknowledged");
+            }
+            return response.data();
+        } catch (RuntimeException ex) {
+            throw unavailable(ex);
+        }
+    }
+
+    @Override
     public ShardRoutePage scan(String cursor, int limit) {
         try {
             PageResponse response = maintenance.get().uri(builder -> {

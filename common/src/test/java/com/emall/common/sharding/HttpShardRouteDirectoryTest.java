@@ -57,6 +57,23 @@ class HttpShardRouteDirectoryTest {
     }
 
     @Test
+    void releaseRequiresAnExplicitAcknowledgementEvenOnAnOlderServer() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        var directory = new HttpShardRouteDirectory(builder, "http://routing:8117", "token");
+        String path = "http://routing:8117/internal/shard-routes/user-mobile/" + HASH + "/release?owner=42";
+        server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.NOT_FOUND));
+        server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.OK)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).body("{\"success\":true}"));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> directory.releaseErasedMobile(HASH, 42)).isInstanceOfSatisfying(
+                    BusinessException.class,
+                    ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));
+        }
+        server.verify();
+    }
+
+    @Test
     void mapsTransportFailureToDownstreamUnavailable() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();

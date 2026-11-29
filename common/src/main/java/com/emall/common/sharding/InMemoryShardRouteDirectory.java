@@ -31,7 +31,9 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
             return Optional.empty();
         }
         if (route.expired(clock.instant())) {
-            routes.remove(key, route);
+            if (!"user-mobile".equals(namespace)) {
+                routes.remove(key, route);
+            }
             return Optional.empty();
         }
         return Optional.of(route);
@@ -85,6 +87,21 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
         ShardRouteRecord current = routes.get(key);
         boolean versionMatches = expectedVersion == null || current != null && current.version() == expectedVersion;
         return current != null && versionMatches && current.shardKey() == shardKey && routes.remove(key, current);
+    }
+
+    @Override
+    public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
+        var released = new java.util.concurrent.atomic.AtomicBoolean();
+        routes.computeIfPresent(new RouteKey("user-mobile", lookupHash), (key, current) -> {
+            var now = clock.instant();
+            if (current.shardKey() != erasedUserId || current.expired(now)) {
+                return current;
+            }
+            released.set(true);
+            return new ShardRouteRecord(current.namespace(), lookupHash, erasedUserId,
+                    Math.incrementExact(current.version()), current.createdAt(), current.createdAt(), now);
+        });
+        return released.get();
     }
 
     @Override

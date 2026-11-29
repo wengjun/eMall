@@ -394,6 +394,14 @@ public class ShardRouteIndex {
         }
     }
 
+    public void releaseErasedMobile(String lookupHash, long erasedUserId) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("mobile release must run outside the profile transaction");
+        }
+        directory.releaseErasedMobile(lookupHash, erasedUserId);
+        evict(cacheKey("user-mobile", lookupHash));
+    }
+
     private record RouteCoordinates(String namespace, String lookupHash, String cacheKey) {
     }
 }

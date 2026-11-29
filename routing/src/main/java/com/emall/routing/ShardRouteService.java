@@ -136,6 +136,18 @@ public class ShardRouteService implements ShardRouteDirectory {
         return mapper.delete(query) == 1;
     }
 
+    @Transactional
+    @Override
+    public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
+        validate("user-mobile", lookupHash);
+        var now = databaseTime(databasePrecision(clock.instant()));
+        return mapper.update(null,
+                new UpdateWrapper<ShardRouteEntity>()
+                        .setSql("expires_at = created_at, route_version = route_version + 1").set("updated_at", now)
+                        .eq("route_id", routeId("user-mobile", lookupHash)).eq("shard_key", erasedUserId)
+                        .and(active -> active.isNull("expires_at").or().gt("expires_at", now))) == 1;
+    }
+
     @Transactional(readOnly = true)
     @Override
     public ShardRoutePage scan(String cursor, int limit) {

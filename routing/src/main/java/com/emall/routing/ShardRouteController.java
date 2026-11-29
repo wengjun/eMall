@@ -71,6 +71,13 @@ public class ShardRouteController {
         return ApiResponse.ok(service.removeIfOwned(namespace, lookupHash, shardKey, expectedVersion));
     }
 
+    @PostMapping("/user-mobile/{lookupHash}/release")
+    public ApiResponse<Boolean> releaseErasedMobile(@PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token, @RequestParam long owner) {
+        authorize(token);
+        return ApiResponse.ok(service.releaseErasedMobile(lookupHash, owner));
+    }
+
     @PostMapping("/{namespace}/{lookupHash}/reservation")
     public ApiResponse<ShardRouteRecord> reserve(@PathVariable String namespace, @PathVariable String lookupHash,
             @RequestHeader("X-Internal-Token") String token, @RequestBody BindRouteRequest request) {

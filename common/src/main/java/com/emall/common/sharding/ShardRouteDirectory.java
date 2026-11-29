@@ -18,5 +18,7 @@ public interface ShardRouteDirectory {
 
     boolean removeIfOwned(String namespace, String lookupHash, long shardKey, Long expectedVersion);
 
+    boolean releaseErasedMobile(String lookupHash, long erasedUserId);
+
     ShardRoutePage scan(String cursor, int limit);
 }

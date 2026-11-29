@@ -22,7 +22,6 @@ import org.springframework.web.client.RestClient;
 class ShardRouteHttpContractIT {
     @LocalServerPort
     private int port;
-
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.jdbc.core.JdbcTemplate sql;
 
@@ -46,6 +45,23 @@ class ShardRouteHttpContractIT {
         assertThat(directory.resolve("order-request", hash)).contains(original);
         assertThatThrownBy(() -> directory.bind("order-request", hash, 42, null, true)).isInstanceOfSatisfying(
                 BusinessException.class, ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+    }
+
+    @Test
+    void releaseOnlyExpiresTheErasedOwnerAndPreservesTheRevisionAcrossReuse() {
+        String url = "http://localhost:" + port;
+        String hash = "d".repeat(64);
+        var client = new HttpShardRouteDirectory(RestClient.builder(), url, "route-contract-token");
+        var original = client.bind("user-mobile", hash, 21, null, true);
+        var unauthorized = new HttpShardRouteDirectory(RestClient.builder(), url, "invalid");
+        assertThatThrownBy(() -> unauthorized.releaseErasedMobile(hash, 21)).isInstanceOf(BusinessException.class);
+        assertThat(client.resolve("user-mobile", hash)).contains(original);
+        assertThat(client.releaseErasedMobile(hash, 21)).isTrue();
+        assertThat(client.releaseErasedMobile(hash, 21)).isFalse();
+        var next = client.bind("user-mobile", hash, 22, null, true);
+        assertThat(next.version()).isGreaterThan(original.version());
+        assertThat(client.releaseErasedMobile(hash, 21)).isFalse();
+        assertThat(client.resolve("user-mobile", hash)).contains(next);
     }
 
     @Test
