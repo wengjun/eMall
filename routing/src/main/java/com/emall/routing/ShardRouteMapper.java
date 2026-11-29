@@ -17,15 +17,19 @@ public interface ShardRouteMapper extends BaseMapper<ShardRouteEntity> {
             <otherwise>NOT (@@GLOBAL.read_only OR @@GLOBAL.super_read_only)</otherwise></choose> AS writable) role_state
             """;
 
-    @Select("<script>SELECT role_state.writable, r.* FROM " + ROLE + """
+    String OBSERVATION = "<script>SELECT role_state.writable, r.route_id, r.namespace, r.lookup_hash, r.shard_key, "
+            + "r.route_version, r.expires_at, r.created_at, r.updated_at FROM " + ROLE;
+
+    @Select(OBSERVATION + """
             LEFT JOIN global_shard_route r ON role_state.writable = TRUE AND r.route_id = #{id}
             </script>
             """)
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     RouteObservation observe(@Param("id") String id);
 
-    @Select("<script>SELECT role_state.writable, r.* FROM " + ROLE + """
-            LEFT JOIN (SELECT * FROM global_shard_route WHERE (expires_at IS NULL OR expires_at &gt; #{now})
+    @Select(OBSERVATION + """
+            LEFT JOIN (SELECT route_id, namespace, lookup_hash, shard_key, route_version, expires_at, created_at,
+            updated_at FROM global_shard_route WHERE (expires_at IS NULL OR expires_at &gt; #{now})
             <if test="cursor != null and cursor != ''"> AND route_id &gt; #{cursor}</if>
             ORDER BY route_id LIMIT #{limit}) r ON role_state.writable = TRUE ORDER BY r.route_id
             </script>
