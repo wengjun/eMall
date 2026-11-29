@@ -14,6 +14,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class PartitionedShardWorkCoordinator implements AutoCloseable {
     private final ShardRoutingOperations shardRoutingOperations;
@@ -81,36 +82,50 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
     private int executePartition(String taskName, String logicalTable, String key, int shardIndex, Duration leaseTtl,
             ShardPartitionTask task) {
         String lockName = taskName + ".partition-" + key;
-        if (!taskLock.tryLock(lockName, leaseTtl)) {
+        long budget = leaseTtl.toNanos();
+        long started = System.nanoTime();
+        var acquisition = taskLock.tryLock(lockName, leaseTtl);
+        if (acquisition.isEmpty()) {
             businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_BUSY, "task", taskName);
             return 0;
         }
         businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_ACQUIRED, "task", taskName);
-        AtomicBoolean valid = new AtomicBoolean(true);
+        DistributedTaskLock.Lease token = acquisition.orElseThrow();
+        PartitionLease lease = new PartitionLease(lockName, shardIndex, started + budget);
         long heartbeatMillis = Math.max(100L, leaseTtl.toMillis() / 3L);
-        ScheduledFuture<?> heartbeat = heartbeatExecutor.scheduleWithFixedDelay(() -> {
-            try {
-                if (!taskLock.renew(lockName, leaseTtl) && valid.compareAndSet(true, false)) {
-                    businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_LEASE_LOST, "task", taskName);
-                }
-            } catch (RuntimeException exception) {
-                if (valid.compareAndSet(true, false)) {
-                    businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_LEASE_LOST, "task", taskName);
-                }
-            }
-        }, heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> heartbeat = null;
         try {
-            PartitionLease lease = new PartitionLease(lockName, shardIndex, valid);
+            lease.requireValid();
+            heartbeat = heartbeatExecutor.scheduleWithFixedDelay(() -> {
+                long renewalStart = System.nanoTime();
+                try {
+                    if (lease.isValid() && taskLock.renew(token, leaseTtl) && lease.isValid()) {
+                        lease.validUntil.set(renewalStart + budget);
+                        return;
+                    }
+                } catch (RuntimeException ignored) {
+                    // An unacknowledged renewal cannot extend local authority.
+                }
+                if (lease.valid.getAndSet(false)) {
+                    businessMetrics.increment(BusinessMetricNames.TASK_PARTITION_LEASE_LOST, "task", taskName);
+                }
+            }, heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
             int result = logicalTable == null
                     ? task.run(lease)
-                    : shardRoutingOperations.withWritablePhysicalKey(logicalTable, key, () -> task.run(lease), 0);
+                    : shardRoutingOperations.withWritablePhysicalKey(logicalTable, key, () -> {
+                        lease.requireValid();
+                        return task.run(lease);
+                    }, 0);
             lease.requireValid();
             businessMetrics.recordGauge("emall_task_partition_batch_size", result, "task", taskName, "partition",
                     Integer.toString(shardIndex));
             return result;
         } finally {
-            heartbeat.cancel(false);
-            taskLock.unlock(lockName);
+            lease.valid.set(false);
+            if (heartbeat != null) {
+                heartbeat.cancel(false);
+            }
+            taskLock.unlock(token);
         }
     }
 
@@ -158,12 +173,13 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
     public static final class PartitionLease {
         private final String lockName;
         private final int shardIndex;
-        private final AtomicBoolean valid;
+        private final AtomicBoolean valid = new AtomicBoolean(true);
+        private final AtomicLong validUntil;
 
-        private PartitionLease(String lockName, int shardIndex, AtomicBoolean valid) {
+        private PartitionLease(String lockName, int shardIndex, long validUntil) {
             this.lockName = lockName;
             this.shardIndex = shardIndex;
-            this.valid = valid;
+            this.validUntil = new AtomicLong(validUntil);
         }
 
         public int shardIndex() {
@@ -171,7 +187,7 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
         }
 
         public boolean isValid() {
-            return valid.get();
+            return valid.get() && validUntil.get() - System.nanoTime() > 0;
         }
 
         public void requireValid() {

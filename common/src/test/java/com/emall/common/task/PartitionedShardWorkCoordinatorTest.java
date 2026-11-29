@@ -63,6 +63,29 @@ class PartitionedShardWorkCoordinatorTest {
     }
 
     @Test
+    void expiresLocallyEvenWhenTheHeartbeatExecutorIsStalled() throws Exception {
+        var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        var unblock = new java.util.concurrent.CountDownLatch(1);
+        scheduler.submit(() -> {
+            unblock.await();
+            return null;
+        });
+        var lock = new InMemoryDistributedTaskLock(java.time.Clock.systemUTC(), "worker");
+        try (var coordinator = new PartitionedShardWorkCoordinator(new RecordingShardRouting(1), lock, scheduler)) {
+            assertThatThrownBy(
+                    () -> coordinator.executeLogicalPartitions("stalled", 1, 1, Duration.ofMillis(300), lease -> {
+                        sleep(400);
+                        lease.requireValid();
+                        throw new AssertionError("expired worker continued without a renewal");
+                    })).isInstanceOf(TaskLeaseLostException.class);
+            assertThat(lock.tryLock("stalled.partition-0", Duration.ofSeconds(1))).isPresent();
+        } finally {
+            unblock.countDown();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
     void shouldRenewSlowPartitionAndAbortWhenRenewalIsLost() {
         RecordingShardRouting routing = new RecordingShardRouting(1);
         RecordingTaskLock healthyLock = new RecordingTaskLock(true);
@@ -104,19 +127,19 @@ class PartitionedShardWorkCoordinatorTest {
         }
 
         @Override
-        public boolean tryLock(String lockName, Duration ttl) {
+        public java.util.Optional<Lease> tryLock(String lockName, Duration ttl) {
             acquiredNames.add(lockName);
-            return true;
+            return java.util.Optional.of(Lease.create(lockName, "worker"));
         }
 
         @Override
-        public boolean renew(String lockName, Duration ttl) {
+        public boolean renew(Lease lease, Duration ttl) {
             renewals.incrementAndGet();
             return renewalResult;
         }
 
         @Override
-        public void unlock(String lockName) {
+        public void unlock(Lease lease) {
         }
     }
 

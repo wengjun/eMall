@@ -32,7 +32,8 @@ class OrderSagaRecoveryJobTest {
                 eq(Duration.ofSeconds(30)), any()))
                 .thenAnswer(invocation -> invocation
                         .getArgument(4, PartitionedShardWorkCoordinator.ShardPartitionTask.class).run(lease));
-        when(sagaLease.tryLock("order.saga.recover:saga:1", Duration.ofSeconds(30))).thenReturn(true);
+        var token = DistributedTaskLock.Lease.create("order.saga.recover:saga:1", "worker");
+        when(sagaLease.tryLock(token.name(), Duration.ofSeconds(30))).thenReturn(java.util.Optional.of(token));
         OrderSagaRecoveryJob job = new OrderSagaRecoveryJob(stateService, sagaCoordinator, workCoordinator, sagaLease,
                 8, Duration.ofSeconds(30));
 
@@ -40,6 +41,6 @@ class OrderSagaRecoveryJobTest {
         verify(lease, atLeastOnce()).requireValid();
         verify(sagaCoordinator).recover(first);
         verify(sagaCoordinator, never()).recover(second);
-        verify(sagaLease).unlock("order.saga.recover:saga:1");
+        verify(sagaLease).unlock(token);
     }
 }

@@ -53,14 +53,15 @@ public class OrderSagaRecoveryJob {
                     break;
                 }
                 String sagaLock = TASK_NAME + ":saga:" + saga.sagaId();
-                if (sagaLease.tryLock(sagaLock, leaseTtl)) {
+                var acquisition = sagaLease.tryLock(sagaLock, leaseTtl);
+                if (acquisition.isPresent()) {
                     try {
                         lease.requireValid();
                         remaining.decrementAndGet();
                         coordinator.recover(saga);
                         processed++;
                     } finally {
-                        sagaLease.unlock(sagaLock);
+                        sagaLease.unlock(acquisition.orElseThrow());
                     }
                 }
             }

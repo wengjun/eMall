@@ -1,23 +1,32 @@
 package com.emall.common.task;
 
 import java.time.Duration;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.function.IntSupplier;
 
 public interface DistributedTaskLock {
-    boolean tryLock(String lockName, Duration ttl);
+    record Lease(String name, String ownerToken) {
+        public static Lease create(String name, String ownerId) {
+            return new Lease(name, ownerId.substring(0, Math.min(128, ownerId.length())) + ":" + UUID.randomUUID());
+        }
+    }
 
-    boolean renew(String lockName, Duration ttl);
+    Optional<Lease> tryLock(String lockName, Duration ttl);
 
-    void unlock(String lockName);
+    boolean renew(Lease lease, Duration ttl);
+
+    void unlock(Lease lease);
 
     default int executeIfAcquired(String lockName, Duration ttl, IntSupplier task) {
-        if (!tryLock(lockName, ttl)) {
+        var acquired = tryLock(lockName, ttl);
+        if (acquired.isEmpty()) {
             return 0;
         }
         try {
             return task.getAsInt();
         } finally {
-            unlock(lockName);
+            unlock(acquired.orElseThrow());
         }
     }
 }

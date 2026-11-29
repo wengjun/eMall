@@ -25,9 +25,9 @@ public class MybatisPlusTaskLockAutoConfiguration {
     @Bean
     @ConditionalOnBean(SqlSessionTemplate.class)
     @ConditionalOnMissingBean(DistributedTaskLock.class)
-    public DistributedTaskLock mybatisPlusDistributedTaskLock(SqlSessionTemplate sqlSessionTemplate, Clock clock) {
+    public DistributedTaskLock mybatisPlusDistributedTaskLock(SqlSessionTemplate sqlSessionTemplate) {
         registerTaskLockMapper(sqlSessionTemplate);
-        return new MybatisPlusDistributedTaskLock(sqlSessionTemplate.getMapper(ScheduledTaskLockMapper.class), clock,
+        return new MybatisPlusDistributedTaskLock(sqlSessionTemplate.getMapper(ScheduledTaskLockMapper.class),
                 ownerId());
     }
 
