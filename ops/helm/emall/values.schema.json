@@ -19,12 +19,13 @@
                 "shardConnections": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["sharedBudget", "serviceBudget", "podBudget", "poolSize", "headroomPercent"],
+                    "required": ["sharedBudget", "serviceBudget", "podBudget", "poolSize", "unshardedPoolSize", "headroomPercent"],
                     "properties": {
                         "sharedBudget": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                         "serviceBudget": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                         "podBudget": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                         "poolSize": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "unshardedPoolSize": {"type": "integer", "minimum": 1, "maximum": 65535},
                         "headroomPercent": {"type": "integer", "minimum": 0, "maximum": 99}
                     }
                 }

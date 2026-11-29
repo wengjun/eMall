@@ -26,12 +26,16 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $desired := int (default (default $root.serviceDefaults.replicas $tier.replicas) $svc.replicas) -}}
 {{- $peak := $desired -}}
 {{- $connections := 0 -}}
-{{- if $svc.sharding -}}
+{{- if and $svc.sharding (eq $svc.database false) -}}{{ fail "sharded service requires a database" }}{{- end -}}
+{{- if ne $svc.database false -}}
   {{- $cfg := $root.database.shardConnections -}}
   {{- $allowance := int (default $cfg.serviceBudget $svc.shardConnectionBudget) -}}
-  {{- $shards := int $root.global.env.EMALL_DB_SHARD_COUNT -}}
-  {{- if lt $shards 1 -}}{{ fail "EMALL_DB_SHARD_COUNT must be positive" }}{{- end -}}
-  {{- $perPod := mul $shards (int $cfg.poolSize) -}}
+  {{- $perPod := int64 $cfg.unshardedPoolSize -}}
+  {{- if $svc.sharding -}}
+    {{- $shards := int $root.global.env.EMALL_DB_SHARD_COUNT -}}
+    {{- if lt $shards 1 -}}{{ fail "EMALL_DB_SHARD_COUNT must be positive" }}{{- end -}}
+    {{- $perPod = mul $shards (int $cfg.poolSize) -}}
+  {{- end -}}
   {{- if gt $perPod (int64 $cfg.podBudget) -}}{{ fail (printf "%s: pod connection budget exceeded" $svc.name) }}{{- end -}}
   {{- $podLimit := div (mul $allowance (sub 100 $cfg.headroomPercent)) (mul 100 $perPod) -}}
   {{- $surge := toString $root.progressiveDelivery.maxSurge -}}

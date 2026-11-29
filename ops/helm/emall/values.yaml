@@ -78,12 +78,13 @@ database:
   host: mysql
   port: 3306
   jdbcParameters: useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
-  # Reserved only for this release's sharded clients on the shared database endpoint.
+  # Reserved for all application pools on the shared business database endpoint.
   shardConnections:
     sharedBudget: 800
     serviceBudget: 80
     podBudget: 64
     poolSize: 1
+    unshardedPoolSize: 4
     headroomPercent: 20
 
 migration:

@@ -179,6 +179,16 @@ spec:
               value: "true"
             - name: EMALL_SHARDING_DATASOURCE_ENABLED
               value: "true"
+            {{- else if ne .database false }}
+            {{- range $key, $_ := .env }}
+            {{- if has (upper (replace "_" "" $key)) (list "SPRINGDATASOURCEHIKARIMAXIMUMPOOLSIZE" "SPRINGDATASOURCEHIKARIMINIMUMIDLE") }}
+            {{- fail (printf "%s: configure the Hikari pool through database.shardConnections, not service.env" $key) }}
+            {{- end }}
+            {{- end }}
+            - name: SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE
+              value: {{ $.Values.database.shardConnections.unshardedPoolSize | quote }}
+            - name: SPRING_DATASOURCE_HIKARI_MINIMUMIDLE
+              value: "0"
             {{- end }}
             {{- range $name, $value := .env }}
             - name: {{ $name }}

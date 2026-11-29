@@ -240,6 +240,77 @@ class KubernetesRuntimeManifestIT {
                 .containsEntry("HTTPRoute", 2).containsEntry("AnalysisTemplate", 2);
     }
 
+    private record Render(int exitCode, String output) {
+    }
+
+    private Render render(String... overrides) throws Exception {
+        Path helm = helmExecutable();
+        if (helm == null) {
+            if (Boolean.parseBoolean(System.getenv("EMALL_INTEGRATION_REQUIRE_HELM"))) {
+                fail("Helm is required but no executable was found");
+            }
+            Assumptions.abort("Helm executable is not available");
+        }
+        var args = new ArrayList<>(
+                List.of(helm.toString(), "template", "emall", CHART_DIR.toString(), "--namespace", "emall"));
+        args.addAll(List.of(overrides));
+        Path output = Files.createTempFile(Path.of("target"), "helm-rendered-", ".yaml");
+        try {
+            Process process =
+                    new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                fail("Helm rendering timed out");
+            }
+            return new Render(process.exitValue(), Files.readString(output, StandardCharsets.UTF_8));
+        } finally {
+            Files.deleteIfExists(output);
+        }
+    }
+
+    @Test
+    void budgetIncludesUnshardedPoolsAtPeakReplicasDuringRollout() throws Exception {
+        var denied = render("--set", "database.shardConnections.sharedBudget=500");
+        assertThat(denied.exitCode()).isNotZero();
+        assertThat(denied.output()).contains("combined application pools exceed shared database connection budget");
+        var allowed = render("--set", "database.shardConnections.unshardedPoolSize=8");
+        assertThat(allowed.exitCode()).as(allowed.output()).isZero();
+        var ceilings = new LinkedHashMap<String, Integer>();
+        var pools = new LinkedHashMap<String, Integer>();
+        var surge = new LinkedHashMap<String, String>();
+        for (Object doc : yaml().loadAll(allowed.output())) {
+            if (!(doc instanceof Map<?, ?> resource)) {
+                continue;
+            }
+            String name = (String) ((Map<?, ?>) resource.get("metadata")).get("name");
+            if (!Set.of("risk", "identity", "routing").contains(name)) {
+                continue;
+            }
+            Map<?, ?> spec = (Map<?, ?>) resource.get("spec");
+            if ("HorizontalPodAutoscaler".equals(resource.get("kind"))) {
+                ceilings.put(name, (Integer) spec.get("maxReplicas"));
+            } else if ("Rollout".equals(resource.get("kind"))) {
+                var canary = (Map<?, ?>) ((Map<?, ?>) spec.get("strategy")).get("canary");
+                surge.put(name, canary.get("maxSurge").toString());
+                var pod = (Map<?, ?>) ((Map<?, ?>) spec.get("template")).get("spec");
+                var env = mapList(mapList(pod.get("containers")).get(0).get("env")).stream()
+                        .filter(e -> e.containsKey("value"))
+                        .collect(Collectors.toMap(e -> e.get("name").toString(), e -> e.get("value").toString()));
+                pools.put(name, Integer.valueOf(env.get("SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE")));
+                assertThat(env.get("SPRING_DATASOURCE_HIKARI_MINIMUMIDLE")).isEqualTo("0");
+            }
+        }
+        assertThat(pools).containsExactlyInAnyOrderEntriesOf(Map.of("risk", 8, "identity", 8, "routing", 8));
+        pools.forEach((name, size) -> {
+            int max = ceilings.get(name);
+            String extra = surge.get(name);
+            int added = extra.endsWith("%")
+                    ? (max * Integer.parseInt(extra.substring(0, extra.length() - 1)) + 99) / 100
+                    : Integer.parseInt(extra);
+            assertThat((max + added) * size).as(name).isLessThanOrEqualTo(64);
+        });
+    }
+
     private Path helmExecutable() {
         String configured = System.getenv("EMALL_HELM_EXECUTABLE");
         if (configured != null && !configured.isBlank() && Files.isRegularFile(Path.of(configured))) {
