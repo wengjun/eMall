@@ -38,7 +38,8 @@ class AccountLifecycleReconciler {
         this.leaseTtl = leaseTtl;
     }
 
-    @Scheduled(fixedDelayString = "${emall.identity.lifecycle.reconciliation-delay:30s}")
+    @Scheduled(
+            fixedDelayString = "#{@emallScheduleDelays.millis('emall.identity.lifecycle.reconciliation-delay', 30000)}")
     void reconcile() {
         coordinator.executeLogicalPartitions("identity-account-lifecycle-reconciliation", reconciliationPartitions,
                 maxPartitionsPerRun, leaseTtl, lease -> {

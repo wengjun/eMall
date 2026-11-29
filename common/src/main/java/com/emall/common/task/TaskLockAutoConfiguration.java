@@ -10,9 +10,15 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 
 @AutoConfiguration
 public class TaskLockAutoConfiguration {
+    @Bean
+    public ScheduleDelays emallScheduleDelays(Environment environment) {
+        return new ScheduleDelays(environment);
+    }
+
     @Bean
     @ConditionalOnMissingBean
     public Clock systemClock() {

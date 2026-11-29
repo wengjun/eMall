@@ -23,8 +23,8 @@ public class MobileReleaseJob {
         this.metrics = metrics;
     }
 
-    @Scheduled(fixedDelayString = "${emall.user.release-delay:2000}",
-            initialDelayString = "${emall.user.release-delay:2000}")
+    @Scheduled(fixedDelayString = "#{@emallScheduleDelays.millis('emall.user.release-delay', 2000)}",
+            initialDelayString = "#{@emallScheduleDelays.millis('emall.user.release-delay', 2000)}")
     public void recover() {
         coordinator.execute("user.mobile-release", "user_account", 4, Duration.ofSeconds(30), lease -> {
             int completed = 0;

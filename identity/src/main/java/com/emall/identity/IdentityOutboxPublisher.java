@@ -21,7 +21,7 @@ class IdentityOutboxPublisher extends OutboxPublisherSupport {
                 shardRoutingOperations, "outbox_event");
     }
 
-    @Scheduled(fixedDelayString = "${emall.events.outbox-publish-delay:1000}")
+    @Scheduled(fixedDelayString = "#{@emallScheduleDelays.millis('emall.events.outbox-publish-delay', 1000)}")
     void publish() {
         publishScheduledBatch();
     }

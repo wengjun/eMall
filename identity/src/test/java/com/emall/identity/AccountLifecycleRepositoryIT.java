@@ -1,35 +1,39 @@
 package com.emall.identity;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.UserProfileLifecycleEventPayload;
 import com.emall.common.outbox.OutboxEventRecord;
-import java.time.Duration;
+import com.emall.testsupport.MySqlContractDatabase;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.containers.MySQLContainer;
 
 @SpringBootTest(properties = {"emall.storage=jdbc", "spring.flyway.enabled=true",
         "spring.kafka.listener.auto-startup=false", "spring.task.scheduling.enabled=false",
         "emall.events.outbox-publish-delay=1h", "emall.identity.lifecycle.reconciliation-delay=1h"})
-@EnabledIf("dockerIsAvailable")
 class AccountLifecycleRepositoryIT {
     private static final String PASSWORD = "StrongPassword123";
-    private static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4").withDatabaseName("emall_identity")
-            .withUsername("emall").withPassword("emall").withStartupTimeout(Duration.ofMinutes(2));
+    @TempDir
+    static Path work;
+    @RegisterExtension
+    static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
 
     @Autowired
     private AccountLifecycleService lifecycleService;
@@ -46,20 +50,17 @@ class AccountLifecycleRepositoryIT {
     @Autowired
     private IdentityOutboxEventMapper outboxMapper;
 
+    @Autowired
+    private UserProfileEventConsumer consumer;
+
+    @Autowired
+    private ObjectMapper json;
+
     @DynamicPropertySource
     static void databaseProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> mysql().getJdbcUrl());
-        registry.add("spring.datasource.username", () -> mysql().getUsername());
-        registry.add("spring.datasource.password", () -> mysql().getPassword());
-    }
-
-    @AfterAll
-    static void stopMysql() {
-        MYSQL.stop();
-    }
-
-    static boolean dockerIsAvailable() {
-        return DockerIntegrationSupport.isDockerAvailable();
+        registry.add("spring.datasource.url", () -> MYSQL.dataSource().getUrl());
+        registry.add("spring.datasource.username", () -> MYSQL.dataSource().getUsername());
+        registry.add("spring.datasource.password", () -> MYSQL.dataSource().getPassword());
     }
 
     @Test
@@ -131,10 +132,69 @@ class AccountLifecycleRepositoryIT {
         throw lastFailure;
     }
 
-    private static MySQLContainer<?> mysql() {
-        if (!MYSQL.isRunning()) {
-            MYSQL.start();
+    @Test
+    void deletionOnlyCommitsWithItsCurrentProofAndFinalOutboxEvent() throws Exception {
+        var sql = new JdbcTemplate(MYSQL.dataSource());
+        String mobile = "13800000103";
+        long id = lifecycleService.register("mysql-registration-erasure", mobile, "Erase User", PASSWORD).accountId();
+        var pending = lifecycleMapper.selectById(id);
+        String binding = pending.bindingHash();
+        consumer.onProfileEvent(receipt("mysql-erase-ready", 1, EventTypes.USER_PROFILE_READY,
+                new UserProfileLifecycleEventPayload(id, binding, "NORMAL", pending.lastPublishedVersion())));
+        lifecycleService.changeStatus(id, AccountLifecycleAction.DELETE, "customer request");
+        long floor = lifecycleMapper.selectById(id).lastTransitionVersion();
+        consumer.onProfileEvent(receipt("mysql-erase-v2", 2, EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                new UserProfileLifecycleEventPayload(id, binding, "CLOSED", floor, true)));
+        consumer.onProfileEvent(receipt("mysql-erase-old", 3, EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                UserProfileLifecycleEventPayload.afterBindingRelease(id, binding, floor - 1)));
+        assertThat(accountMapper.selectById(id).status()).isEqualTo(IdentityStatus.DELETION_PENDING);
+        assertThat(credentialMapper.selectById(id)).isNotNull();
+        assertThat(lifecycleMapper.selectById(id).lastAcknowledgedVersion()).isLessThan(floor);
+
+        String current = receipt("mysql-erase-current", 4, EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                UserProfileLifecycleEventPayload.afterBindingRelease(id, binding, floor));
+        sql.execute("ALTER TABLE outbox_event ADD CONSTRAINT injection_block_deleted "
+                + "CHECK (event_type <> 'identity.account.deleted')");
+        try {
+            assertThatThrownBy(() -> consumer.onProfileEvent(current))
+                    .hasStackTraceContaining("injection_block_deleted");
+            assertThat(sql.queryForObject("SELECT subject FROM identity_account WHERE account_id=?", String.class, id))
+                    .isEqualTo(mobile);
+            assertThat(accountMapper.selectById(id).status()).isEqualTo(IdentityStatus.DELETION_PENDING);
+            assertThat(credentialMapper.selectById(id)).isNotNull();
+            assertThat(lifecycleMapper.selectById(id).bindingHash()).isEqualTo(binding);
+            assertThat(inboxStatus(sql)).isEqualTo("FAILED");
+            assertThat(profileVersion(sql, id)).isEqualTo(3);
+        } finally {
+            sql.execute("ALTER TABLE outbox_event DROP CHECK injection_block_deleted");
         }
-        return MYSQL;
+        consumer.onProfileEvent(current);
+        consumer.onProfileEvent(current);
+        assertThat(accountMapper.selectById(id).subject()).isEqualTo("deleted-" + id);
+        assertThat(accountMapper.selectById(id).status()).isEqualTo(IdentityStatus.DELETED);
+        assertThat(credentialMapper.selectById(id)).isNull();
+        assertThat(lifecycleMapper.selectById(id).bindingHash()).isEmpty();
+        assertThat(lifecycleMapper.selectById(id).lastAcknowledgedVersion()).isEqualTo(floor);
+        assertThat(inboxStatus(sql)).isEqualTo("PROCESSED");
+        assertThat(profileVersion(sql, id)).isEqualTo(4);
+        assertThat(outboxMapper.selectCount(new QueryWrapper<OutboxEventRecord>().eq("aggregate_id", Long.toString(id))
+                .eq("event_type", EventTypes.ACCOUNT_DELETED))).isOne();
+    }
+
+    private String receipt(String eventId, long version, String type, UserProfileLifecycleEventPayload payload)
+            throws Exception {
+        return json.writeValueAsString(OutboxEvent
+                .create(eventId, "UserProfile", Long.toString(payload.accountId()), type, "user", "1.0.0", payload)
+                .withAggregateVersion(version));
+    }
+
+    private String inboxStatus(JdbcTemplate sql) {
+        return sql.queryForObject("SELECT status FROM processed_message WHERE message_id='mysql-erase-current'",
+                String.class);
+    }
+
+    private long profileVersion(JdbcTemplate sql, long id) {
+        return sql.queryForObject("SELECT aggregate_version FROM consumed_aggregate_version WHERE aggregate_id=?",
+                Long.class, Long.toString(id));
     }
 }

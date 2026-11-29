@@ -35,7 +35,7 @@ public class ControlPlaneReconciler {
         this.owner = instanceId(properties);
     }
 
-    @Scheduled(fixedDelayString = "${emall.control-plane.reconcile-delay:1s}")
+    @Scheduled(fixedDelayString = "#{@emallScheduleDelays.millis('emall.control-plane.reconcile-delay', 1000)}")
     public void reconcileScheduled() {
         reconcileBatch();
     }
