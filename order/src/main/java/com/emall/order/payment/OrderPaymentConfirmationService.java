@@ -39,13 +39,12 @@ public class OrderPaymentConfirmationService {
 
     public boolean confirm(OrderPaymentConfirmationCommand command) {
         validate(command);
-        long routeKey =
-                shardRouteIndex.resolveRequired("order-id", Long.toString(command.orderId()), command.orderId());
+        long routeKey = shardRouteIndex.ownerBeforeMutation("order-id", command.orderId());
         return shardRoutingOperations.execute("order_record", routeKey, () -> confirmInShard(command));
     }
 
     private boolean confirmInShard(OrderPaymentConfirmationCommand command) {
-        Order order = orderService.get(command.orderId());
+        Order order = orderService.findInCurrentShard(command.orderId());
         if (order.payableAmount().compareTo(command.paidAmount()) != 0
                 || !order.currency().equals(command.currency())) {
             return false;

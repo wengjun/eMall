@@ -340,6 +340,70 @@ abstract class PaymentIntentDatabaseContract {
     }
 
     @Test
+    void cachedPaymentHintCannotCreateOrReconcileAStatement() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        long id = 871;
+        long owner = 872;
+        var index = com.emall.testsupport.StaleRouteHint.withCachedOwner(owner + 1);
+        var channel = mock(PaymentChannelClient.class);
+        var payments =
+                service(db, channel, mock(OrderClient.class), IdentityAccessGuard.noop(), RiskGuard.noop(), index);
+        var kind = com.emall.payment.domain.StatementType.PAYMENT;
+        var at = java.time.Instant.now();
+        sql.update("""
+                INSERT INTO payment_order (payment_id, request_id, order_id, user_id, amount, channel, channel_trade_no,
+                    status, order_confirmed, created_at, updated_at)
+                VALUES (871, 'route-audit', 872, 873, 2.00, 'test', 'route-proof', 'SUCCEEDED', true, NOW(), NOW())
+                """);
+        try {
+            assertThat(index.resolveRequired("payment-id", "871", id)).isEqualTo(owner + 1);
+            assertThat(payments.get(id).orderId()).isEqualTo(owner);
+            assertThatThrownBy(
+                    () -> payments.ingestChannelStatement("test", "route-proof", id, new BigDecimal("2"), kind, at))
+                    .hasMessageContaining("global shard route");
+            assertThatThrownBy(() -> payments.refund(id)).hasMessageContaining("global shard route");
+            assertThatThrownBy(() -> payments.callback("route-proof", id, new BigDecimal("2")))
+                    .hasMessageContaining("global shard route");
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_channel_statement WHERE payment_id=871",
+                    Integer.class)).isZero();
+            index.bindUnique("payment-id", "871", owner);
+            var statement = payments.ingestChannelStatement("test", "route-proof", id, new BigDecimal("2"), kind, at);
+            String statementKey = Long.toString(statement.statementId());
+            assertThat(index.authoritativeOwner("payment-statement-id", statementKey)).hasValue(owner);
+            index.removeIfOwned("payment-statement-id", statementKey, owner);
+            assertThatThrownBy(() -> payments.reconcileStatement(statement.statementId()))
+                    .hasMessageContaining("global shard route");
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_reconciliation_record WHERE payment_id=871",
+                    Integer.class)).isZero();
+            index.bindUnique("payment-statement-id", statementKey, owner);
+            payments.reconcileStatement(statement.statementId());
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_reconciliation_record WHERE payment_id=871",
+                    Integer.class)).isOne();
+            payments.refund(id);
+            var refunds = settlement(db);
+            var refund = refunds.findRefundByRequestId("refund-871").orElseThrow();
+            String refundKey = Long.toString(refund.refundId());
+            assertThat(index.authoritativeOwner("payment-refund-id", refundKey)).hasValue(owner);
+            index.removeIfOwned("payment-refund-id", refundKey, owner);
+            assertThatThrownBy(() -> payments.submitRefund(refund.refundId()))
+                    .hasMessageContaining("global shard route");
+            assertThatThrownBy(() -> payments.refreshRefund(refund.refundId()))
+                    .hasMessageContaining("global shard route");
+            index.removeIfOwned("payment-id", Long.toString(id), owner);
+            assertThatThrownBy(() -> payments.resumeRefund(refund)).hasMessageContaining("global shard route");
+            assertThat(index.authoritativeOwner("payment-refund-id", refundKey)).isEmpty();
+            assertThat(refunds.findRefundById(refund.refundId())).contains(refund);
+            org.mockito.Mockito.verifyNoInteractions(channel);
+        } finally {
+            sql.update("DELETE FROM payment_reconciliation_record WHERE payment_id=871");
+            sql.update("DELETE FROM payment_channel_statement WHERE payment_id=871");
+            sql.update("DELETE FROM payment_refund_order WHERE payment_id=871");
+            sql.update("DELETE FROM payment_order WHERE payment_id=871");
+        }
+    }
+
+    @Test
     void committedWorkRepublishesMissingRoutesBeforeAnyChannelEffectOrReconciliation() throws Exception {
         var db = database();
         var sql = new JdbcTemplate(db);
@@ -361,7 +425,7 @@ abstract class PaymentIntentDatabaseContract {
         org.mockito.Mockito.doAnswer(call -> {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             return call.callRealMethod();
-        }).when(routes).resolveRequired(anyString(), anyString(), anyLong());
+        }).when(routes).ownerBeforeMutation(anyString(), anyLong());
         var amount = new BigDecimal("17.00");
         when(orders.paymentSnapshot(9401L)).thenReturn(new OrderPaymentSnapshot(9401, 9402, amount, "CNY", "CREATED"));
         var original = service(db, channel, orders, IdentityAccessGuard.noop(), RiskGuard.noop(), routes);

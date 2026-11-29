@@ -84,6 +84,10 @@ public class ShardRouteIndex {
         confirmWriteOwner(namespace, lookupKey, shardKey, clock.instant().plus(retention));
     }
 
+    public long ownerBeforeMutation(String namespace, long entityId) {
+        return ownerBeforeMutation(namespace, Long.toString(entityId), () -> entityId);
+    }
+
     public long ownerBeforeMutation(String namespace, String lookupKey, java.util.function.LongSupplier localFallback) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("mutable route lookup must precede the business transaction");

@@ -69,7 +69,7 @@ public class PaymentEventConsumer {
             return;
         }
         long orderId = payload.orderId();
-        long userId = shardRouteIndex.resolveRequired("order-id", Long.toString(orderId), orderId);
+        long userId = shardRouteIndex.ownerBeforeMutation("order-id", orderId);
         ownershipGuard.checkWrite("order", userId);
         // Keep routing and ownership lookups outside the local consume transaction.
         shardRoutingOperations.execute("order_record", userId,

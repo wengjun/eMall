@@ -204,9 +204,9 @@ public class PaymentService {
 
     public PaymentOrder get(long paymentId) {
         requireDetached();
-        return shardRoutingOperations.executeRead("payment_order", paymentRouteKey(paymentId),
-                () -> paymentRepository.findById(paymentId)
-                        .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "payment not found")));
+        long hint = shardRouteIndex.resolveRequired("payment-id", Long.toString(paymentId), paymentId);
+        return shardRoutingOperations.executeRead("payment_order", hint, () -> paymentRepository.findById(paymentId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "payment not found")));
     }
 
     public PaymentOrder callback(String channelTradeNo, long paymentId, BigDecimal paidAmount) {
@@ -352,9 +352,10 @@ public class PaymentService {
 
     public PaymentOrder resumeRefund(PaymentRefundOrder refund) {
         requireDetached();
-        PaymentOrder payment = get(refund.paymentId());
-        return shardRoutingOperations.execute("payment_order", payment.orderId(), () -> {
-            ownershipGuard.checkWrite("payment", payment.orderId());
+        long owner = shardRouteIndex.ownerBeforeMutation("payment-id", Long.toString(refund.paymentId()),
+                () -> currentPayment(refund.paymentId()).orderId());
+        return shardRoutingOperations.execute("payment_order", owner, () -> {
+            PaymentOrder payment = refundPaymentInShard(refund.paymentId(), owner);
             publishRefund(refund, payment);
             return refund.status() == PaymentRefundStatus.PROCESSING
                     ? refreshRefundInShard(refund.refundId(), payment.orderId())
@@ -423,8 +424,7 @@ public class PaymentService {
 
     public PaymentReconciliationRecord reconcileStatement(long statementId) {
         requireDetached();
-        long routeKey =
-                shardRouteIndex.resolveRequired("payment-statement-id", Long.toString(statementId), statementId);
+        long routeKey = shardRouteIndex.ownerBeforeMutation("payment-statement-id", statementId);
         return reconcileAt(statementId, routeKey, false);
     }
 
@@ -635,7 +635,7 @@ public class PaymentService {
             PaymentOrder confirmed = payment.confirmOrder();
             return paymentRepository.markOrderConfirmed(payment.paymentId(), PaymentStatus.SUCCEEDED, confirmed)
                     ? confirmed
-                    : get(payment.paymentId());
+                    : currentPayment(payment.paymentId());
         }
         businessMetrics.increment(BusinessMetricNames.PAYMENT_ORDER_CONFIRM_FAILED, "channel", payment.channel());
         OrderPaymentSnapshot snapshot = orderClient.paymentSnapshot(payment.orderId());
@@ -858,11 +858,11 @@ public class PaymentService {
     }
 
     private long paymentRouteKey(long paymentId) {
-        return shardRouteIndex.resolveRequired("payment-id", Long.toString(paymentId), paymentId);
+        return shardRouteIndex.ownerBeforeMutation("payment-id", paymentId);
     }
 
     private long refundRouteKey(long refundId) {
-        return shardRouteIndex.resolveRequired("payment-refund-id", Long.toString(refundId), refundId);
+        return shardRouteIndex.ownerBeforeMutation("payment-refund-id", refundId);
     }
 
     private static IdempotencyService localIdempotencyService() {

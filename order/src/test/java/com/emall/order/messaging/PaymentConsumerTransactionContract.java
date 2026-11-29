@@ -31,6 +31,7 @@ import com.emall.common.messaging.ProcessedMessageRepository;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.outbox.OutboxRepository;
 import com.emall.common.region.OwnershipGuard;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.common.task.InMemoryDistributedTaskLock;
@@ -377,20 +378,27 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     private OrderService newService() {
+        return newService(ShardRouteIndex.local());
+    }
+
+    private OrderService newService(ShardRouteIndex routes) {
         return new OrderService(orders, outbox, new SnowflakeIdGenerator(3), inventory, mock(ProductQuoteClient.class),
                 routing, OwnershipGuard.noop(), BusinessMetrics.noop(), IdentityAccessGuard.noop(), RiskGuard.noop(),
                 new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(), Duration.ofSeconds(30),
                         Duration.ofDays(1)),
-                OrderSubmissionGuard.noop(), ShardRouteIndex.local(), OrderSagaCoordinator.local(orders, inventory),
-                localTransaction);
+                OrderSubmissionGuard.noop(), routes, OrderSagaCoordinator.local(orders, inventory), localTransaction);
     }
 
     private PaymentEventConsumer consumer(OrderService target) {
         ShardRouteIndex routes = mock(ShardRouteIndex.class);
-        when(routes.resolveRequired("order-id", Long.toString(ORDER_ID), ORDER_ID)).thenAnswer(call -> {
+        when(routes.ownerBeforeMutation("order-id", ORDER_ID)).thenAnswer(call -> {
             assertOutsideTransaction();
             return USER_ID;
         });
+        return consumer(target, routes);
+    }
+
+    private PaymentEventConsumer consumer(OrderService target, ShardRouteIndex routes) {
         OwnershipGuard ownership = mock(OwnershipGuard.class);
         when(ownership.checkWrite("order", USER_ID)).thenAnswer(call -> {
             assertOutsideTransaction();
@@ -399,6 +407,36 @@ abstract class PaymentConsumerTransactionContract {
         var confirmation = new OrderPaymentConfirmationService(target, bindings, routing, routes, localTransaction);
         return new PaymentEventConsumer(json, confirmation, BusinessMetrics.noop(), processed, 4, transactionManager,
                 routing, routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
+    }
+
+    @Test
+    void cachedOrderHintCannotAuthorizeMutationsOrAcknowledgePayment() throws Exception {
+        var routes = com.emall.testsupport.StaleRouteHint.withCachedOwner(USER_ID + 1);
+        var ordersWithHint = newService(routes);
+        var listener = consumer(ordersWithHint, routes);
+        var rpc = new OrderPaymentConfirmationService(ordersWithHint, bindings, routing, routes, localTransaction);
+        var command = new com.emall.common.rpc.OrderPaymentConfirmationCommand(ORDER_ID, 989L, new BigDecimal("99.00"),
+                "CNY", "route-proof");
+        assertThat(routes.resolveRequired("order-id", Long.toString(ORDER_ID), ORDER_ID)).isEqualTo(USER_ID + 1);
+        for (var mutation : List.<ThrowingCallable>of(() -> listener.onPaymentEvent(message()),
+                () -> rpc.confirm(command), () -> ordersWithHint.paymentSnapshot(ORDER_ID),
+                () -> ordersWithHint.pay(ORDER_ID), () -> ordersWithHint.cancel(ORDER_ID),
+                () -> ordersWithHint.retryPending(ORDER_ID))) {
+            assertThatThrownBy(mutation).isInstanceOf(BusinessException.class)
+                    .hasMessageContaining("global shard route");
+        }
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
+        for (String table : List.of("processed_message", "consumed_aggregate_version", "order_payment_confirmation",
+                "outbox_event")) {
+            assertThat(count(table)).as(table).isZero();
+        }
+        verify(inventory, never()).confirm(anyString());
+        routes.bindUnique("order-id", Long.toString(ORDER_ID), USER_ID);
+        listener.onPaymentEvent(message());
+        listener.onPaymentEvent(message());
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(count("order_payment_confirmation")).isOne();
+        assertThat(count("processed_message")).isOne();
     }
 
     private void makeRetryDue() {

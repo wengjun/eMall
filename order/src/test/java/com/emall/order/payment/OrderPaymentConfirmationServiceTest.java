@@ -34,7 +34,7 @@ class OrderPaymentConfirmationServiceTest {
     @Test
     void bindsOrderToOneExactPaymentAndTreatsExactRetryAsIdempotent() {
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PAID));
-        when(orderService.get(1001L)).thenReturn(order(OrderStatus.CREATED), order(OrderStatus.PAID));
+        when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED), order(OrderStatus.PAID));
         OrderPaymentConfirmationCommand command = command(2001L, new BigDecimal("99.00"), "trade-1");
 
         assertThat(service.confirm(command)).isTrue();
@@ -46,7 +46,7 @@ class OrderPaymentConfirmationServiceTest {
     @Test
     void rejectsAmountMismatchAndDifferentPaymentRebinding() {
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PAID));
-        when(orderService.get(1001L)).thenReturn(order(OrderStatus.CREATED));
+        when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED));
 
         assertThat(service.confirm(command(2001L, new BigDecimal("98.00"), "trade-1"))).isFalse();
         assertThat(service.confirm(command(2001L, new BigDecimal("99.00"), "trade-1"))).isTrue();
@@ -56,7 +56,7 @@ class OrderPaymentConfirmationServiceTest {
 
     @Test
     void doesNotAcknowledgeAnOrderStillWaitingForInventory() {
-        when(orderService.get(1001L)).thenReturn(order(OrderStatus.CREATED));
+        when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED));
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PENDING_RETRY));
         assertThat(service.confirm(command(2001L, new BigDecimal("99.00"), "trade-1"))).isFalse();
     }
