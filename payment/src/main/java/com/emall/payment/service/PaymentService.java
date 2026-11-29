@@ -59,7 +59,6 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
@@ -156,6 +155,10 @@ public class PaymentService {
 
     public PaymentOrder create(String requestId, long orderId, long userId, BigDecimal amount, String channel,
             ClientTrustContext trustContext) {
+        requireDetached();
+        if (requestId == null || requestId.isBlank() || requestId.length() > 128) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "invalid payment request ID");
+        }
         OrderPaymentSnapshot snapshot = requireMatchingOrder(orderId, userId, amount);
         ClientTrustContext safeTrustContext = normalizeTrustContext(trustContext, userId, channel);
         identityAccessGuard.requireAccess(safeTrustContext, userId, "payment:create", "user:" + userId);
@@ -165,6 +168,8 @@ public class PaymentService {
         String requestDigest = idempotencyService
                 .digest("orderId=" + orderId + ",userId=" + userId + ",amount=" + amount + ",channel=" + channel);
         return shardRoutingOperations.execute("payment_order", orderId, () -> {
+            ownershipGuard.checkWrite("payment", orderId);
+            shardRouteIndex.claimRetainedOwner("payment-request", requestId, orderId);
             IntentSelection intent = locally(() -> IdempotencyExecutor.execute(idempotencyService, key, "Payment",
                     String.valueOf(orderId), requestDigest, () -> selectIntent(requestId, snapshot, channel),
                     ignored -> new IntentSelection(findByRequestId(requestId), false),
@@ -178,10 +183,6 @@ public class PaymentService {
 
     private IntentSelection selectIntent(String requestId, OrderPaymentSnapshot snapshot, String channel) {
         long orderId = snapshot.orderId();
-        ownershipGuard.checkWrite("payment", orderId);
-        if (shardRouteIndex.resolve("payment-request", requestId).orElse(orderId) != orderId) {
-            throw new BusinessException(ErrorCode.CONFLICT, "request ID belongs to another order");
-        }
         return paymentRepository.findByRequestId(requestId).map(existing -> new IntentSelection(
                 validateIdempotentCreate(existing, orderId, snapshot.userId(), snapshot.payableAmount(), channel),
                 false)).orElseGet(() -> {
@@ -201,6 +202,7 @@ public class PaymentService {
     }
 
     public PaymentOrder get(long paymentId) {
+        requireDetached();
         return shardRoutingOperations.executeRead("payment_order", paymentRouteKey(paymentId),
                 () -> paymentRepository.findById(paymentId)
                         .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "payment not found")));
@@ -211,6 +213,7 @@ public class PaymentService {
     }
 
     public PaymentOrder callback(PaymentCallbackCommand command) {
+        requireDetached();
         callbackVerifier.verify(command);
         callbackReplayGuard.claim(command);
         verifyChannelPayment(command.channel(), command.channelTradeNo(), command.paidAmount(), "CNY");
@@ -231,15 +234,17 @@ public class PaymentService {
     }
 
     private PaymentOrder callback(String channel, String channelTradeNo, long paymentId, BigDecimal paidAmount) {
+        requireDetached();
         String ownerId = channel == null ? "legacy" : channel;
         IdempotencyKey key = IdempotencyKey.of("payment-callback", ownerId, channelTradeNo, "callback");
         String requestDigest = idempotencyService.digest("channel=" + channel + ",tradeNo=" + channelTradeNo
                 + ",paymentId=" + paymentId + ",paidAmount=" + paidAmount);
         return shardRoutingOperations.execute("payment_order", paymentRouteKey(paymentId), () -> {
+            ownershipGuard.checkWrite("payment", currentPayment(paymentId).orderId());
             PaymentOrder recorded = locally(() -> IdempotencyExecutor.execute(idempotencyService, key,
                     "PaymentCallback", String.valueOf(paymentId), requestDigest,
-                    () -> callbackInShard(channel, channelTradeNo, paymentId, paidAmount), ignored -> get(paymentId),
-                    payment -> idempotencyService
+                    () -> callbackInShard(channel, channelTradeNo, paymentId, paidAmount),
+                    ignored -> currentPayment(paymentId), payment -> idempotencyService
                             .digest("paymentId=" + payment.paymentId() + ",status=" + payment.status())));
             return recorded.status() == PaymentStatus.SUCCEEDED && !recorded.orderConfirmed()
                     ? retryOrderConfirmationInShard(paymentId)
@@ -249,7 +254,6 @@ public class PaymentService {
 
     private PaymentOrder callbackInShard(String channel, String channelTradeNo, long paymentId, BigDecimal paidAmount) {
         PaymentOrder payment = currentPayment(paymentId);
-        ownershipGuard.checkWrite("payment", payment.orderId());
         paymentRepository.findByChannelAndTradeNo(channel, channelTradeNo).ifPresent(existing -> {
             if (existing.paymentId() != paymentId) {
                 throw new BusinessException(ErrorCode.CONFLICT, "channel trade no already used");
@@ -270,7 +274,7 @@ public class PaymentService {
         }
         PaymentOrder succeeded = payment.succeed(channelTradeNo);
         if (!paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.CREATED, succeeded)) {
-            return get(payment.paymentId());
+            return currentPayment(payment.paymentId());
         }
         appendDoubleEntry(succeeded, "PAYMENT", "payment:" + succeeded.paymentId(), "CHANNEL_CASH", "USER_PAYABLE");
         appendEvent(succeeded, EventTypes.PAYMENT_SUCCEEDED);
@@ -292,6 +296,7 @@ public class PaymentService {
                     String.valueOf(paymentId), requestDigest, () -> enqueueRefund(currentPayment(paymentId)),
                     ignored -> currentPayment(paymentId),
                     payment -> idempotencyService.digest("paymentId=" + paymentId + ",status=" + payment.status())));
+            publishRefundFor(result);
             return result;
         });
     }
@@ -316,12 +321,10 @@ public class PaymentService {
                 settlementRepository.saveRefundIfAbsent(new PaymentRefundOrder(idGenerator.nextId(),
                         payment.paymentId(), "refund-" + payment.paymentId(), payment.channel(), null, payment.amount(),
                         PaymentRefundStatus.CREATED, "full refund", Instant.now(), Instant.now()));
-        shardRouteIndex.bindUniqueTransactional("payment-refund-id", Long.toString(refundOrder.refundId()),
-                payment.orderId());
         PaymentOrder refunding = payment.status() == PaymentStatus.SUCCEEDED ? payment.refunding() : payment;
         if (payment.status() == PaymentStatus.SUCCEEDED
                 && !paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.SUCCEEDED, refunding)) {
-            refunding = get(payment.paymentId());
+            refunding = currentPayment(payment.paymentId());
         }
         if (refundOrder.status() == PaymentRefundStatus.SUCCEEDED) {
             return completeRefund(refunding, refundOrder);
@@ -332,17 +335,46 @@ public class PaymentService {
         return refunding;
     }
 
-    public PaymentOrder submitRefund(long refundId) {
-        return shardRoutingOperations.execute("payment_order", refundRouteKey(refundId),
-                () -> submitRefundInShard(refundId));
+    private void publishRefundFor(PaymentOrder payment) {
+        var refund = settlementRepository.findRefundByRequestId("refund-" + payment.paymentId())
+                .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, "committed refund record is missing"));
+        publishRefund(refund, payment);
     }
 
-    private PaymentOrder submitRefundInShard(long refundId) {
+    private void publishRefund(PaymentRefundOrder refund, PaymentOrder payment) {
+        if (refund.paymentId() != payment.paymentId()) {
+            throw new BusinessException(ErrorCode.CONFLICT, "refund does not belong to the payment");
+        }
+        shardRouteIndex.publishActiveCommittedUnique("payment-refund-id", Long.toString(refund.refundId()),
+                payment.orderId(), refund.createdAt());
+    }
+
+    public PaymentOrder resumeRefund(PaymentRefundOrder refund) {
+        requireDetached();
+        PaymentOrder payment = get(refund.paymentId());
+        return shardRoutingOperations.execute("payment_order", payment.orderId(), () -> {
+            ownershipGuard.checkWrite("payment", payment.orderId());
+            publishRefund(refund, payment);
+            return refund.status() == PaymentRefundStatus.PROCESSING
+                    ? refreshRefundInShard(refund.refundId(), payment.orderId())
+                    : submitRefundInShard(refund.refundId(), payment.orderId());
+        });
+    }
+
+    public PaymentOrder submitRefund(long refundId) {
+        requireDetached();
+        long owner = refundRouteKey(refundId);
+        return shardRoutingOperations.execute("payment_order", owner, () -> submitRefundInShard(refundId, owner));
+    }
+
+    private PaymentOrder submitRefundInShard(long refundId, long owner) {
         PaymentRefundOrder refundOrder = settlementRepository.findRefundById(refundId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "refund order not found"));
-        PaymentOrder payment = get(refundOrder.paymentId());
+        PaymentOrder payment = refundPaymentInShard(refundOrder.paymentId(), owner);
         if (refundOrder.status() != PaymentRefundStatus.CREATED) {
-            return refundOrder.status() == PaymentRefundStatus.PROCESSING ? refreshRefund(refundId) : payment;
+            return refundOrder.status() == PaymentRefundStatus.PROCESSING
+                    ? refreshRefundInShard(refundId, owner)
+                    : payment;
         }
         ChannelRefundResult channelResult = paymentChannelClient.requestRefund(refundOrder.requestId(),
                 refundOrder.refundId(), payment.channel(), payment.channelTradeNo(), payment.amount(), "CNY");
@@ -355,12 +387,17 @@ public class PaymentService {
         return applyRefundResult(refundOrder, channelResult);
     }
 
-    @Transactional
     public PaymentChannelStatement ingestChannelStatement(String channel, String channelTradeNo, long paymentId,
             BigDecimal amount, StatementType statementType, Instant occurredAt) {
-        return shardRoutingOperations.execute("payment_order", paymentRouteKey(paymentId),
-                () -> ingestChannelStatementInShard(channel, channelTradeNo, paymentId, amount, statementType,
-                        occurredAt));
+        requireDetached();
+        long route = paymentRouteKey(paymentId);
+        return shardRoutingOperations.execute("payment_order", route, () -> {
+            ownershipGuard.checkWrite("payment", route);
+            var statement = locally(() -> ingestChannelStatementInShard(channel, channelTradeNo, paymentId, amount,
+                    statementType, occurredAt));
+            publishStatement(statement, route);
+            return statement;
+        });
     }
 
     private PaymentChannelStatement ingestChannelStatementInShard(String channel, String channelTradeNo, long paymentId,
@@ -372,8 +409,10 @@ public class PaymentService {
         PaymentChannelStatement statement =
                 settlementRepository.saveStatementIfAbsent(new PaymentChannelStatement(idGenerator.nextId(), channel,
                         channelTradeNo, paymentId, amount, statementType, occurredAt, false, now));
-        shardRouteIndex.bindUniqueTransactional("payment-statement-id", Long.toString(statement.statementId()),
-                paymentRouteKey(paymentId));
+        if (statement.paymentId() != paymentId || !statement.channel().equals(channel)
+                || statement.amount().compareTo(amount) != 0) {
+            throw new BusinessException(ErrorCode.CONFLICT, "statement conflicts with the existing trade");
+        }
         return statement;
     }
 
@@ -381,27 +420,46 @@ public class PaymentService {
         return settlementRepository.findUnreconciledStatements(Math.max(1, Math.min(limit, 1000)));
     }
 
-    @Transactional
     public PaymentReconciliationRecord reconcileStatement(long statementId) {
+        requireDetached();
         long routeKey =
                 shardRouteIndex.resolveRequired("payment-statement-id", Long.toString(statementId), statementId);
-        return shardRoutingOperations.execute("payment_channel_statement", routeKey,
-                () -> reconcileStatementInShard(statementId));
+        return reconcileAt(statementId, routeKey, false);
+    }
+
+    public PaymentReconciliationRecord reconcilePendingStatement(PaymentChannelStatement statement) {
+        requireDetached();
+        long route = paymentRouteKey(statement.paymentId());
+        return reconcileAt(statement.statementId(), route, true);
+    }
+
+    private void publishStatement(PaymentChannelStatement statement, long route) {
+        shardRouteIndex.publishActiveCommittedUnique("payment-statement-id", Long.toString(statement.statementId()),
+                route, statement.createdAt());
+    }
+
+    private PaymentReconciliationRecord reconcileAt(long statementId, long route, boolean republish) {
+        return shardRoutingOperations.execute("payment_channel_statement", route, () -> {
+            ownershipGuard.checkWrite("payment", route);
+            var current = settlementRepository.findUnreconciledStatementById(statementId)
+                    .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "statement not found"));
+            if (paymentRouteKey(current.paymentId()) != route) {
+                throw new BusinessException(ErrorCode.CONFLICT, "statement and payment have different owners");
+            }
+            if (republish) {
+                publishStatement(current, route);
+            }
+            return locally(() -> reconcileStatementInShard(statementId));
+        });
     }
 
     private PaymentReconciliationRecord reconcileStatementInShard(long statementId) {
         PaymentChannelStatement statement = settlementRepository.findUnreconciledStatementById(statementId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "statement not found"));
-        ownershipGuard.checkWrite("payment", paymentRouteKey(statement.paymentId()));
-        PaymentReconciliationRecord record = buildReconciliationRecord(statement);
-        settlementRepository.saveReconciliationIfAbsent(record);
+        PaymentReconciliationRecord record =
+                settlementRepository.saveReconciliationIfAbsent(buildReconciliationRecord(statement));
         settlementRepository.markStatementReconciled(statement.statementId());
         return record;
-    }
-
-    public int reconcileChannelStatements(int limit) {
-        return findUnreconciledStatements(limit).stream().map(statement -> reconcileStatement(statement.statementId()))
-                .toList().size();
     }
 
     public List<PaymentOrder> findSucceededButUnconfirmed(int limit) {
@@ -435,14 +493,24 @@ public class PaymentService {
     }
 
     public PaymentOrder refreshRefund(long refundId) {
-        return shardRoutingOperations.execute("payment_order", refundRouteKey(refundId),
-                () -> refreshRefundInShard(refundId));
+        requireDetached();
+        long owner = refundRouteKey(refundId);
+        return shardRoutingOperations.execute("payment_order", owner, () -> refreshRefundInShard(refundId, owner));
     }
 
-    private PaymentOrder refreshRefundInShard(long refundId) {
+    private PaymentOrder refundPaymentInShard(long paymentId, long owner) {
+        var payment = currentPayment(paymentId);
+        if (payment.orderId() != owner) {
+            throw new BusinessException(ErrorCode.CONFLICT, "refund and payment have different owners");
+        }
+        ownershipGuard.checkWrite("payment", owner);
+        return payment;
+    }
+
+    private PaymentOrder refreshRefundInShard(long refundId, long owner) {
         PaymentRefundOrder refund = settlementRepository.findRefundById(refundId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "refund order not found"));
-        PaymentOrder payment = get(refund.paymentId());
+        PaymentOrder payment = refundPaymentInShard(refund.paymentId(), owner);
         if (refund.status() == PaymentRefundStatus.SUCCEEDED) {
             return locally(() -> completeRefund(currentPayment(payment.paymentId()), refund));
         }
@@ -486,6 +554,7 @@ public class PaymentService {
     }
 
     public void queryAwaitingChannel(PaymentOrder candidate, Instant cutoff) {
+        requireDetached();
         shardRoutingOperations.execute("payment_order", candidate.orderId(), () -> {
             ownershipGuard.checkWrite("payment", candidate.orderId());
             PaymentOrder payment = currentPayment(candidate.paymentId());
@@ -514,6 +583,7 @@ public class PaymentService {
     }
 
     public PaymentOrder retryOrderConfirmation(long paymentId) {
+        requireDetached();
         long routeKey = paymentRouteKey(paymentId);
         return shardRoutingOperations.execute("payment_order", routeKey, () -> {
             ownershipGuard.checkWrite("payment", routeKey);
@@ -540,7 +610,9 @@ public class PaymentService {
         if (snapshot != null && "CANCELLED".equals(snapshot.status()) && snapshot.orderId() == payment.orderId()
                 && snapshot.userId() == payment.userId() && "CNY".equals(snapshot.currency())
                 && payment.amount().compareTo(snapshot.payableAmount()) == 0) {
-            return locally(() -> enqueueRefund(payment));
+            PaymentOrder refund = locally(() -> enqueueRefund(payment));
+            publishRefundFor(refund);
+            return refund;
         }
         return payment;
     }
@@ -559,8 +631,6 @@ public class PaymentService {
             throw new BusinessException(ErrorCode.CONFLICT, "order or request already has a payment intent");
         }
         paymentRepository.saveRoute(payment.paymentId(), payment.requestId(), payment.orderId(), payment.userId());
-        shardRouteIndex.bindUniqueTransactional("payment-id", Long.toString(payment.paymentId()), payment.orderId());
-        shardRouteIndex.bindUniqueTransactional("payment-request", payment.requestId(), payment.orderId());
         return payment;
     }
 
@@ -569,6 +639,7 @@ public class PaymentService {
     }
 
     public PaymentOrder recoverIntent(PaymentOrder candidate) {
+        requireDetached();
         return shardRoutingOperations.execute("payment_order", candidate.orderId(), () -> {
             ownershipGuard.checkWrite("payment", candidate.orderId());
             paymentRepository.recordRecoveryAttempt(candidate.paymentId(), PaymentStatus.INITIATING);
@@ -580,6 +651,10 @@ public class PaymentService {
         if (intent.status() != PaymentStatus.INITIATING) {
             return intent;
         }
+        // INITIATING remains recoverable until its committed ID is routable and the
+        // channel accepts it.
+        shardRouteIndex.publishActiveCommittedUnique("payment-id", Long.toString(intent.paymentId()), intent.orderId(),
+                intent.createdAt());
         ChannelPaymentResult result = recover
                 ? paymentChannelClient.findByMerchantPaymentId(intent.channel(), intent.paymentId()).orElse(null)
                 : null;
@@ -664,7 +739,7 @@ public class PaymentService {
         if (payment.status() == PaymentStatus.SUCCEEDED) {
             refunding = payment.refunding();
             if (!paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.SUCCEEDED, refunding)) {
-                refunding = get(payment.paymentId());
+                refunding = currentPayment(payment.paymentId());
             }
         }
         if (refunding.status() != PaymentStatus.REFUNDING) {
@@ -672,7 +747,7 @@ public class PaymentService {
         }
         PaymentOrder refunded = refunding.refunded();
         if (!paymentRepository.updateStatus(payment.paymentId(), refunding.status(), refunded)) {
-            return get(payment.paymentId());
+            return currentPayment(payment.paymentId());
         }
         appendDoubleEntry(refunded, "REFUND", "refund:" + succeededRefund.refundId(), "USER_PAYABLE", "CHANNEL_CASH");
         appendEvent(refunded, EventTypes.PAYMENT_REFUNDED);
@@ -687,7 +762,7 @@ public class PaymentService {
         PaymentOrder restored = payment.refundFailed();
         return paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.REFUNDING, restored)
                 ? restored
-                : get(payment.paymentId());
+                : currentPayment(payment.paymentId());
     }
 
     private ClientTrustContext normalizeTrustContext(ClientTrustContext trustContext, long userId, String channel) {

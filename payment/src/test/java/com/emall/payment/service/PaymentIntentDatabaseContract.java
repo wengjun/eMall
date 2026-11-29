@@ -175,6 +175,99 @@ abstract class PaymentIntentDatabaseContract {
     }
 
     @Test
+    void committedWorkRepublishesMissingRoutesBeforeAnyChannelEffectOrReconciliation() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var orders = mock(OrderClient.class);
+        var channel = mock(PaymentChannelClient.class);
+        var routes = org.mockito.Mockito.spy(ShardRouteIndex.local());
+        var unavailable = new java.util.concurrent.atomic.AtomicReference<>("payment-id");
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return call.callRealMethod();
+        }).when(routes).claimRetainedOwner(anyString(), anyString(), anyLong());
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (call.getArgument(0).equals(unavailable.get())) {
+                throw new IllegalStateException("directory unavailable");
+            }
+            return call.callRealMethod();
+        }).when(routes).publishActiveCommittedUnique(anyString(), anyString(), anyLong(), any());
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return call.callRealMethod();
+        }).when(routes).resolveRequired(anyString(), anyString(), anyLong());
+        var amount = new BigDecimal("17.00");
+        when(orders.paymentSnapshot(9401L)).thenReturn(new OrderPaymentSnapshot(9401, 9402, amount, "CNY", "CREATED"));
+        var original = service(db, channel, orders, IdentityAccessGuard.noop(), RiskGuard.noop(), routes);
+        assertThatThrownBy(() -> original.create("witness-payment", 9401, 9402, amount, "test"))
+                .hasMessageContaining("directory unavailable");
+        long id = sql.queryForObject("SELECT payment_id FROM payment_order WHERE order_id=9401", Long.class);
+        try {
+            org.mockito.Mockito.verifyNoInteractions(channel);
+            var restarted = service(db, channel, orders, IdentityAccessGuard.noop(), RiskGuard.noop(), routes);
+            var pending =
+                    restarted.findInitiating(100).stream().filter(p -> p.paymentId() == id).findFirst().orElseThrow();
+            unavailable.set("");
+            when(channel.createPayment("witness-payment", id, 9401, amount, "CNY", "test")).thenAnswer(call -> {
+                assertThat(routes.authoritativeOwner("payment-id", Long.toString(id))).hasValue(9401);
+                return new ChannelPaymentResult("trade-9401", ChannelOperationStatus.PROCESSING, amount, "CNY",
+                        "accepted");
+            });
+            restarted.recoverIntent(pending);
+            when(orders.confirmPayment(9401, id, amount, "CNY", "trade-9401")).thenReturn(true);
+            assertThat(restarted.callback("trade-9401", id, amount).status()).isEqualTo(PaymentStatus.SUCCEEDED);
+            unavailable.set("payment-refund-id");
+            assertThatThrownBy(() -> restarted.refund(id)).hasMessageContaining("directory unavailable");
+            var refund = settlement(db).findRefundByRequestId("refund-" + id).orElseThrow();
+            assertThat(refund.status()).isEqualTo(PaymentRefundStatus.CREATED);
+            unavailable.set("");
+            when(channel.requestRefund(refund.requestId(), refund.refundId(), "test", "trade-9401", amount, "CNY"))
+                    .thenAnswer(call -> {
+                        assertThat(routes.authoritativeOwner("payment-refund-id", Long.toString(refund.refundId())))
+                                .hasValue(9401);
+                        return new com.emall.payment.channel.ChannelRefundResult("refund-trade",
+                                ChannelOperationStatus.SUCCEEDED, "settled");
+                    });
+            assertThat(restarted.resumeRefund(refund).status()).isEqualTo(PaymentStatus.REFUNDED);
+            assertThat(restarted.resumeRefund(refund).status()).isEqualTo(PaymentStatus.REFUNDED);
+            verify(channel).requestRefund(refund.requestId(), refund.refundId(), "test", "trade-9401", amount, "CNY");
+            var at = java.time.Instant.now();
+            var kind = com.emall.payment.domain.StatementType.REFUND;
+            unavailable.set("payment-statement-id");
+            assertThatThrownBy(() -> restarted.ingestChannelStatement("test", "trade-9401", id, amount, kind, at))
+                    .hasMessageContaining("directory unavailable");
+            var statement = settlement(db).findUnreconciledStatements(100).stream().filter(s -> s.paymentId() == id)
+                    .findFirst().orElseThrow();
+            unavailable.set("");
+            var first = restarted.reconcilePendingStatement(statement);
+            assertThat(first.status()).isEqualTo(com.emall.payment.domain.ReconciliationStatus.MATCHED);
+            var settlements = settlement(db);
+            var duplicate = new com.emall.payment.domain.PaymentReconciliationRecord(-77, first.statementId(), id,
+                    first.channelTradeNo(), first.statementType(), first.status(), "retry", first.createdAt());
+            var stored = settlements.saveReconciliationIfAbsent(duplicate);
+            assertThat(stored.recordId()).isEqualTo(first.recordId());
+            assertThat(stored.message()).isEqualTo(first.message());
+            var unrelated = new com.emall.payment.domain.PaymentReconciliationRecord(first.recordId(), -77, id,
+                    first.channelTradeNo(), first.statementType(), first.status(), "collision", first.createdAt());
+            assertThatThrownBy(() -> settlements.saveReconciliationIfAbsent(unrelated))
+                    .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+            assertThat(restarted.ingestChannelStatement("test", "trade-9401", id, amount, kind, at).statementId())
+                    .isEqualTo(statement.statementId());
+            assertThat(
+                    sql.queryForObject("SELECT COUNT(*) FROM payment_ledger_entry WHERE payment_id=?", Long.class, id))
+                    .isEqualTo(4L);
+        } finally {
+            sql.update("DELETE FROM payment_reconciliation_record WHERE payment_id=?", id);
+            sql.update("DELETE FROM payment_channel_statement WHERE payment_id=?", id);
+            sql.update("DELETE FROM payment_ledger_entry WHERE payment_id=?", id);
+            sql.update("DELETE FROM payment_refund_order WHERE payment_id=?", id);
+            sql.update("DELETE FROM payment_route_index WHERE payment_id=?", id);
+            sql.update("DELETE FROM payment_order WHERE payment_id=?", id);
+        }
+    }
+
+    @Test
     void refundAuthorizesOutsideTheTransactionEvenOnReplay() throws Exception {
         var db = database();
         var sql = new JdbcTemplate(db);

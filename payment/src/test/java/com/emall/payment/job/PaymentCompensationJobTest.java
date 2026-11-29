@@ -53,15 +53,17 @@ class PaymentCompensationJobTest {
                         .run(mock(PartitionLease.class)));
         var created = com.emall.payment.domain.PaymentRefundStatus.CREATED;
         var processing = com.emall.payment.domain.PaymentRefundStatus.PROCESSING;
-        when(payments.dueRefunds(eq(created), any(), eq(2)))
-                .thenReturn(List.of(refund(1, created), refund(2, created)));
-        when(payments.dueRefunds(eq(processing), any(), eq(2))).thenReturn(List.of(refund(3, processing)));
+        var first = refund(1, created);
+        var second = refund(2, created);
+        var poll = refund(3, processing);
+        when(payments.dueRefunds(eq(created), any(), eq(2))).thenReturn(List.of(first, second));
+        when(payments.dueRefunds(eq(processing), any(), eq(2))).thenReturn(List.of(poll));
         when(payments.deferDueRefund(any(), any())).thenReturn(true);
-        when(payments.submitRefund(1)).thenThrow(new IllegalStateException("channel timeout"));
+        when(payments.resumeRefund(first)).thenThrow(new IllegalStateException("channel timeout"));
         assertThat(new PaymentCompensationJob(payments, workers, 1, Duration.ofSeconds(30)).processRefunds(4))
                 .isEqualTo(3);
-        verify(payments).submitRefund(2);
-        verify(payments).refreshRefund(3);
+        verify(payments).resumeRefund(second);
+        verify(payments).resumeRefund(poll);
     }
 
     private com.emall.payment.domain.PaymentRefundOrder refund(long id,

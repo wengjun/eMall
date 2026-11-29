@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.payment.domain.PaymentChannelStatement;
 import com.emall.payment.domain.PaymentLedgerEntry;
 import com.emall.payment.domain.PaymentReconciliationRecord;
+import com.emall.payment.domain.ReconciliationStatus;
 import com.emall.payment.domain.PaymentRefundOrder;
 import com.emall.payment.domain.PaymentRefundStatus;
 import com.emall.payment.domain.StatementType;
@@ -127,9 +128,16 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
     public PaymentChannelStatement saveStatementIfAbsent(PaymentChannelStatement statement) {
         try {
             statementMapper.insert(toEntity(statement));
-        } catch (DuplicateKeyException ignored) {
+            return statement;
+        } catch (DuplicateKeyException conflict) {
+            var saved = statementMapper.selectOne(
+                    new QueryWrapper<PaymentChannelStatementEntity>().eq("channel_trade_no", statement.channelTradeNo())
+                            .eq("statement_type", statement.statementType().name()).last("FOR UPDATE"));
+            if (saved == null) {
+                throw conflict;
+            }
+            return toDomain(saved);
         }
-        return statement;
     }
 
     @Override
@@ -150,9 +158,19 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
     public PaymentReconciliationRecord saveReconciliationIfAbsent(PaymentReconciliationRecord record) {
         try {
             reconciliationRecordMapper.insert(toEntity(record));
-        } catch (DuplicateKeyException ignored) {
+            return record;
+        } catch (DuplicateKeyException conflict) {
+            var existing = reconciliationRecordMapper.selectOne(new QueryWrapper<PaymentReconciliationRecordEntity>()
+                    .eq("statement_id", record.statementId()).last("FOR UPDATE"));
+            if (existing == null) {
+                throw conflict;
+            }
+            return new PaymentReconciliationRecord(existing.getRecordId(), existing.getStatementId(),
+                    existing.getPaymentId(), existing.getChannelTradeNo(),
+                    StatementType.valueOf(existing.getStatementType()),
+                    ReconciliationStatus.valueOf(existing.getStatus()), existing.getMessage(),
+                    domainTime(existing.getCreatedAt()));
         }
-        return record;
     }
 
     @Override

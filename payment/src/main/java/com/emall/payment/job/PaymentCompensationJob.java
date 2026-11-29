@@ -138,11 +138,7 @@ public class PaymentCompensationJob {
             }
             attempted++;
             try {
-                if (state == PaymentRefundStatus.PROCESSING) {
-                    paymentService.refreshRefund(refund.refundId());
-                } else {
-                    paymentService.submitRefund(refund.refundId());
-                }
+                paymentService.resumeRefund(refund);
             } catch (RuntimeException ex) {
                 LOG.warn("Refund {} awaiting {} recovery", refund.refundId(), state, ex);
             }
