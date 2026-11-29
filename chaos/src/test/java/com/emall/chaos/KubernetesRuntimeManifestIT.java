@@ -416,6 +416,34 @@ class KubernetesRuntimeManifestIT {
         });
     }
 
+    @Test
+    void coreWritersRequireBothExternalProviderSecretKeys() throws Exception {
+        var rendered = render();
+        assertThat(rendered.exitCode()).as(rendered.output()).isZero();
+        var bindings = new LinkedHashMap<String, Set<String>>();
+        for (Object doc : yaml().loadAll(rendered.output())) {
+            if (!(doc instanceof Map<?, ?> resource) || !"Rollout".equals(resource.get("kind"))) {
+                continue;
+            }
+            String service = ((Map<?, ?>) resource.get("metadata")).get("name").toString();
+            var template = (Map<?, ?>) ((Map<?, ?>) resource.get("spec")).get("template");
+            var pod = (Map<?, ?>) template.get("spec");
+            for (var env : mapList(mapList(pod.get("containers")).get(0).get("env"))) {
+                String key = env.get("name").toString();
+                if (Set.of("EMALL_IDENTITY_URL", "EMALL_RISK_URL").contains(key)) {
+                    assertThat(env.get("valueFrom"))
+                            .isEqualTo(Map.of("secretKeyRef", Map.of("name", "emall-runtime-secret", "key", key)));
+                    bindings.computeIfAbsent(service, ignored -> new HashSet<>()).add(key);
+                }
+            }
+        }
+        var required = Set.of("EMALL_IDENTITY_URL", "EMALL_RISK_URL");
+        assertThat(bindings).isEqualTo(Map.of("order", required, "payment", required));
+        var runtime = yamlMap(Files.readString(MANIFEST_DIR.resolve("external-secrets/runtime-secret.yml")));
+        var entries = mapList(((Map<?, ?>) runtime.get("spec")).get("data"));
+        assertThat(entries.stream().map(entry -> entry.get("secretKey"))).containsAll(required);
+    }
+
     private Path helmExecutable() {
         String configured = System.getenv("EMALL_HELM_EXECUTABLE");
         if (configured != null && !configured.isBlank() && Files.isRegularFile(Path.of(configured))) {

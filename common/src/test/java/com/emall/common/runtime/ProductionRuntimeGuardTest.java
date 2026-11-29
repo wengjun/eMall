@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -129,6 +131,20 @@ class ProductionRuntimeGuardTest {
         MockEnvironment invalid = valid.withProperty("emall.sharding.mapping-cache-ttl", "invalid");
         assertThatThrownBy(() -> new ProductionRuntimeGuard(invalid, List.of()).run(new DefaultApplicationArguments()))
                 .hasMessageContaining("emall.sharding.mapping-cache-ttl");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"order", "payment"})
+    void tradeWritesRequireExternalFailClosedProviders(String service) {
+        var env = strongEnvironment().withProperty("spring.application.name", service)
+                .withProperty("emall.trust.identity.enabled", "true")
+                .withProperty("emall.trust.identity.fail-closed", "true")
+                .withProperty("emall.trust.identity.base-url", "http://identity")
+                .withProperty("emall.trust.risk.enabled", "false").withProperty("emall.trust.risk.fail-closed", "false")
+                .withProperty("emall.trust.risk.base-url", "https://missing.invalid");
+        assertThatThrownBy(() -> new ProductionRuntimeGuard(env, List.of()).run(new DefaultApplicationArguments()))
+                .hasMessageContaining("emall.trust.identity.base-url").hasMessageContaining("emall.trust.risk.enabled")
+                .hasMessageContaining("emall.trust.risk.fail-closed").hasMessageContaining("emall.trust.risk.base-url");
     }
 
     private MockEnvironment strongEnvironment() {

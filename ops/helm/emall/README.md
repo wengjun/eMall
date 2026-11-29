@@ -22,6 +22,8 @@ Chart 统一生成以下对象：
 - 平台预先创建 `emall-runtime-secret` 与 TLS Secret，并安装 External Secrets Operator；仓库不保存生产密钥。
 - 密钥系统按 `emall/migrations/<service>` 提供服务级 `username` 和 `password`，账号只能访问对应业务库及其分片。
 
+升级前先确认外部身份和风控服务可用。运行密钥中的 `identityProviderUrl`、`riskProviderUrl` 必须是 HTTPS 基址；订单和支付显式引用这两个必需键，缺键的 Pod 不启动。外部适配器需兼容 `POST /api/identity/sessions/validate` 和 `POST /api/risk/evaluate` 的现有请求、授权及响应约定，且身份提供方须签发网关可验证的令牌。不要将供应商接口暴露为交易网关的公共路由。
+
 ## 数据库迁移
 
 `migration-runner` 只包含通用 Java 执行器，不再打包任何业务 SQL。流水线必须为每个服务构建独立且不可变的镜像：

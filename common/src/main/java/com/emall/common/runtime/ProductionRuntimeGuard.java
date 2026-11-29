@@ -1,5 +1,6 @@
 package com.emall.common.runtime;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -75,10 +76,14 @@ public class ProductionRuntimeGuard implements ApplicationRunner {
         if ("order".equals(service)) {
             requirePositiveInt("emall.capacity.order.max-submissions-per-user-per-minute", unsafe);
             requireTrue("emall.capacity.order.fail-closed", unsafe);
+        }
+        if ("order".equals(service) || "payment".equals(service)) {
             requireTrue("emall.trust.identity.enabled", unsafe);
             requireTrue("emall.trust.identity.fail-closed", unsafe);
             requireTrue("emall.trust.risk.enabled", unsafe);
             requireTrue("emall.trust.risk.fail-closed", unsafe);
+            requireHttps("emall.trust.identity.base-url", unsafe);
+            requireHttps("emall.trust.risk.base-url", unsafe);
         }
         if ("payment".equals(service)) {
             requireExact("emall.payment.channel.mode", "http", unsafe);
@@ -189,9 +194,18 @@ public class ProductionRuntimeGuard implements ApplicationRunner {
 
     private void requireHttps(String property, List<String> unsafe) {
         String value = environment.getProperty(property, "");
-        if (!value.toLowerCase(Locale.ROOT).startsWith("https://") || isUnsafe(value)) {
-            unsafe.add(property);
+        try {
+            URI endpoint = URI.create(value);
+            String host = endpoint.getHost();
+            if ("https".equalsIgnoreCase(endpoint.getScheme()) && host != null && endpoint.getUserInfo() == null
+                    && endpoint.getQuery() == null && endpoint.getFragment() == null && !isUnsafe(value)
+                    && !host.toLowerCase(Locale.ROOT).endsWith(".invalid")) {
+                return;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Report the property name without echoing the configured URL.
         }
+        unsafe.add(property);
     }
 
     private boolean isUnsafe(String value) {

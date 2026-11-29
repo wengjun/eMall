@@ -148,6 +148,15 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- if or (eq .name "order") (eq .name "payment") }}
+            {{- range $key := list "EMALL_IDENTITY_URL" "EMALL_RISK_URL" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.global.existingSecret }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
             - name: SPRING_PROFILES_ACTIVE
               value: {{ $.Values.global.springProfiles | quote }}
             - name: MODULE
