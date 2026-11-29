@@ -166,7 +166,7 @@ abstract class ShardWitnessRecoveryContract {
         assertThat(cold().activePhysicalPlacements(ns, "orders", ShardAccessMode.WRITE)).contains(destination());
     }
 
-    private void assertUnavailable(String ns) {
+    void assertUnavailable(String ns) {
         assertThatThrownBy(() -> cold().resolve(ns, 17, ShardAccessMode.WRITE)).isInstanceOf(BusinessException.class)
                 .hasMessageContaining("unavailable");
         assertThatThrownBy(() -> cold().activePhysicalPlacements(ns, "orders", ShardAccessMode.WRITE))
@@ -282,9 +282,12 @@ abstract class ShardWitnessRecoveryContract {
     }
 
     private HttpVirtualShardPlacementProvider client(ShardRoutingProperties props) {
+        return client(props, Duration.ofSeconds(30));
+    }
+
+    HttpVirtualShardPlacementProvider client(ShardRoutingProperties props, Duration ttl) {
         return new HttpVirtualShardPlacementProvider(RestClient.builder(), "http://localhost:" + port,
-                "route-contract-token", new StaticVirtualShardPlacementProvider(props), Duration.ofSeconds(30),
-                Duration.ofMinutes(1));
+                "route-contract-token", new StaticVirtualShardPlacementProvider(props), ttl, Duration.ofMinutes(1));
     }
 
     private PhysicalShardPlacement destination() {
