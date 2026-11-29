@@ -71,6 +71,23 @@ class AccountLifecycleServiceTest {
     }
 
     @Test
+    void receiptFromAnotherVersionStreamCannotActivateTheAccount() {
+        var registration = lifecycleService.register("bad-stream", MOBILE, "Alice", PASSWORD);
+        var published = nextOutboxEvent();
+        var subject = AccountLifecycleEventPayload.from(published);
+        var receipt = new UserProfileLifecycleEventPayload(subject.accountId(), subject.bindingHash(), "NORMAL",
+                published.aggregateVersion());
+        for (String type : new String[]{"IdentityAccount", "UserProfile"}) {
+            var unversioned = OutboxEvent.create("bad-" + type, type, Long.toString(subject.accountId()),
+                    EventTypes.USER_PROFILE_READY, "user", "1.0.0", receipt);
+            var event = "UserProfile".equals(type) ? unversioned : unversioned.withAggregateVersion(1);
+            assertThatThrownBy(() -> lifecycleService.handleProfileEvent(event)).hasMessageContaining("aggregate");
+        }
+        assertThat(lifecycleService.registrationStatus(registration.registrationId()).accountStatus())
+                .isEqualTo(IdentityStatus.PENDING_PROFILE);
+    }
+
+    @Test
     void suspendsRestoresAndRevokesEveryExistingSession() {
         AccountRegistration registration = registerAndActivate("registration-2", "13900000000");
         AuthToken oldToken = identityService.login("13900000000", PASSWORD, "device-2");
@@ -125,6 +142,48 @@ class AccountLifecycleServiceTest {
                 .extracting(IdentityLifecycle::projectionStatus).isEqualTo(ProfileProjectionStatus.CONFLICT);
     }
 
+    @Test
+    void deletionRequiresAReceiptForTheCurrentTransitionButNotNecessarilyTheLastReconciliation() {
+        long id = registerAndActivate("receipt-fence", "13800000061").accountId();
+        lifecycleService.changeStatus(id, AccountLifecycleAction.DELETE, "requested");
+        var pending = lifecycleRepository.findByAccountId(id).orElseThrow();
+        long floor = pending.transitionFloor();
+        String binding = pending.bindingHash();
+        lifecycleService.reconcile(id);
+        long latest = lifecycleRepository.findByAccountId(id).orElseThrow().lastPublishedVersion();
+        assertThat(latest).isGreaterThan(floor);
+        var legacy = OutboxEvent
+                .create("legacy-delete", "UserProfile", Long.toString(id), EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                        "user", "1.0.0", new UserProfileLifecycleEventPayload(id, binding, "CLOSED", latest))
+                .withAggregateVersion(2);
+        lifecycleService.handleProfileEvent(legacy);
+        var unscoped = OutboxEvent
+                .create("unscoped-delete", "UserProfile", Long.toString(id), EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                        "user", "1.0.0", new UserProfileLifecycleEventPayload(id, binding, "CLOSED", latest, true))
+                .withAggregateVersion(2);
+        assertThat(unscoped.schemaVersion()).isEqualTo(2);
+        lifecycleService.handleProfileEvent(unscoped);
+        assertThat(identityRepository.findCredential(id)).isPresent();
+        acknowledge(id, binding, EventTypes.USER_PROFILE_DELETION_COMPLETED, "CLOSED", floor - 1, 2);
+        acknowledge(id, binding, EventTypes.USER_PROFILE_READY, "NORMAL", floor, 3);
+        acknowledge(id, binding, EventTypes.USER_PROFILE_RECONCILED, "CLOSED", latest, 4);
+        assertThatThrownBy(
+                () -> acknowledge(id, binding, EventTypes.USER_PROFILE_DELETION_COMPLETED, "CLOSED", latest + 1, 5))
+                .hasMessageContaining("unpublished");
+        assertThat(lifecycleRepository.findByAccountId(id).orElseThrow().projectionStatus())
+                .isEqualTo(ProfileProjectionStatus.DELETION_PENDING);
+        assertThat(identityRepository.findCredential(id)).isPresent();
+        assertThatThrownBy(
+                () -> acknowledge(id, binding, EventTypes.USER_PROFILE_DELETION_COMPLETED, "NORMAL", floor, 6))
+                .hasMessageContaining("closed, versioned account");
+        assertThat(identityRepository.findAccount(id).orElseThrow().status())
+                .isEqualTo(IdentityStatus.DELETION_PENDING);
+        lifecycleService.reconcile(id);
+        acknowledge(id, binding, EventTypes.USER_PROFILE_DELETION_COMPLETED, "CLOSED", latest, 7);
+        assertThat(identityRepository.findAccount(id).orElseThrow().status()).isEqualTo(IdentityStatus.DELETED);
+        assertThat(identityRepository.findCredential(id)).isEmpty();
+    }
+
     private AccountRegistration registerAndActivate(String registrationId, String mobile) {
         AccountRegistration registration =
                 lifecycleService.register(registrationId, mobile, "Lifecycle User", PASSWORD);
@@ -149,7 +208,9 @@ class AccountLifecycleServiceTest {
         OutboxEvent acknowledgement = OutboxEvent
                 .create("profile-event-" + accountId + '-' + profileVersion, "UserProfile", Long.toString(accountId),
                         eventType, "user", "1.0.0",
-                        new UserProfileLifecycleEventPayload(accountId, bindingHash, status, identityVersion))
+                        new UserProfileLifecycleEventPayload(accountId, bindingHash, status, identityVersion,
+                                EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(eventType),
+                                EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(eventType)))
                 .withAggregateVersion(profileVersion);
         lifecycleService.handleProfileEvent(acknowledgement);
     }

@@ -109,6 +109,9 @@ class AccountLifecycleRepositoryIT {
         assertThat(accountMapper.selectById(registration.accountId()).status()).isEqualTo(IdentityStatus.ACTIVE);
         assertThat(lifecycleMapper.selectById(registration.accountId()).projectionStatus())
                 .isEqualTo(ProfileProjectionStatus.READY);
+        var activated = lifecycleMapper.selectById(registration.accountId());
+        assertThat(activated.lastTransitionVersion()).isEqualTo(activated.lastPublishedVersion());
+        assertThat(activated.lastTransitionVersion()).isGreaterThan(activated.lastAcknowledgedVersion());
         assertThat(outboxMapper.selectCount(
                 new QueryWrapper<OutboxEventRecord>().eq("aggregate_id", Long.toString(registration.accountId()))))
                 .isEqualTo(2L);

@@ -2,6 +2,7 @@ package com.emall.identity;
 
 import com.emall.common.api.ErrorCode;
 import com.emall.common.event.AccountLifecycleEventPayload;
+import com.emall.common.event.IdentityProfileBinding;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.UserProfileLifecycleEventPayload;
@@ -17,7 +18,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -25,7 +25,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 class AccountLifecycleService {
-    private static final Pattern MOBILE = Pattern.compile("^1[3-9]\\d{9}$");
     private static final Set<String> PROFILE_EVENTS = Set.of(EventTypes.USER_PROFILE_READY,
             EventTypes.USER_PROFILE_DELETION_COMPLETED, EventTypes.USER_PROFILE_RECONCILED);
     private static final int MINIMUM_PASSWORD_LENGTH = 12;
@@ -86,9 +85,9 @@ class AccountLifecycleService {
         identityRepository
                 .saveCredential(new IdentityCredential(accountId, passwordEncoder.encode(password), 0, null, now, now));
         IdentityLifecycle lifecycle = new IdentityLifecycle(accountId, normalizedRegistrationId, fingerprint,
-                bindingHash(normalizedSubject), ProfileProjectionStatus.PENDING, 0L, 0L,
+                IdentityProfileBinding.hash(normalizedSubject), ProfileProjectionStatus.PENDING, 0L, 0L,
                 Math.floorMod(Long.hashCode(accountId), reconciliationPartitions), now.plus(pendingRetryInterval), now,
-                now);
+                now, 0L);
         lifecycleRepository.save(lifecycle);
         lifecycleRepository
                 .save(publish(account, lifecycle, EventTypes.ACCOUNT_REGISTERED, "registration").publishedLifecycle());
@@ -138,9 +137,25 @@ class AccountLifecycleService {
             return;
         }
         UserProfileLifecycleEventPayload payload = UserProfileLifecycleEventPayload.from(event);
+        if (!"UserProfile".equals(event.aggregateType()) || payload.accountId() <= 0 || event.aggregateVersion() < 1
+                || !Long.toString(payload.accountId()).equals(event.aggregateId())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "profile receipt account does not match its aggregate");
+        }
         IdentityAccount account = requireAccountForUpdate(payload.accountId());
         IdentityLifecycle lifecycle = requireLifecycleForUpdate(payload.accountId());
-        if (!lifecycle.bindingHash().isBlank() && !lifecycle.bindingHash().equals(payload.bindingHash())) {
+        long version = payload.identityEventVersion();
+        if (version < 1 || version > lifecycle.lastPublishedVersion()) {
+            throw new BusinessException(ErrorCode.CONFLICT,
+                    "profile receipt references an unpublished identity version");
+        }
+        if (version < lifecycle.transitionFloor() || version <= lifecycle.lastAcknowledgedVersion()
+                || EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(event.eventType())
+                        && !payload.bindingReleaseConfirmed()
+                || !expectedReceipt(event.eventType(), account.status())) {
+            return;
+        }
+        if (!lifecycle.bindingHash().equals(payload.bindingHash())
+                || !expectedProfileStatus(account.status()).equals(payload.status())) {
             lifecycleRepository.save(lifecycle.acknowledged(payload.identityEventVersion(),
                     ProfileProjectionStatus.CONFLICT, Instant.now().plus(pendingRetryInterval)));
             return;
@@ -208,9 +223,7 @@ class AccountLifecycleService {
 
     private void acknowledgeReconciliation(UserProfileLifecycleEventPayload payload, IdentityLifecycle lifecycle,
             IdentityAccount account) {
-        String expected = expectedProfileStatus(account.status());
-        ProfileProjectionStatus projection =
-                expected.equals(payload.status()) ? projectionFor(account.status()) : ProfileProjectionStatus.CONFLICT;
+        ProfileProjectionStatus projection = projectionFor(account.status());
         lifecycleRepository
                 .save(lifecycle.acknowledged(payload.identityEventVersion(), projection, nextCheck(projection)));
     }
@@ -223,8 +236,20 @@ class AccountLifecycleService {
                 displayName, lifecycle.bindingHash(), account.status().name(), reason);
         OutboxEvent event = outboxRepository.save(OutboxEvent.create("identity-event-" + idGenerator.nextId(),
                 "IdentityAccount", Long.toString(account.accountId()), eventType, "identity", "1.0.0", payload));
-        return new PublishedLifecycle(event, lifecycle.published(event.aggregateVersion(), lifecycle.projectionStatus(),
-                lifecycle.nextReconcileAt()));
+        var next = EventTypes.ACCOUNT_RECONCILIATION_REQUESTED.equals(eventType)
+                ? lifecycle.published(event.aggregateVersion(), lifecycle.projectionStatus(),
+                        lifecycle.nextReconcileAt())
+                : lifecycle.transitioned(event.aggregateVersion());
+        return new PublishedLifecycle(event, next);
+    }
+
+    private boolean expectedReceipt(String type, IdentityStatus status) {
+        return switch (status) {
+            case PENDING_PROFILE -> EventTypes.USER_PROFILE_READY.equals(type);
+            case DELETION_PENDING -> EventTypes.USER_PROFILE_DELETION_COMPLETED.equals(type);
+            case DELETED -> false;
+            default -> EventTypes.USER_PROFILE_RECONCILED.equals(type);
+        };
     }
 
     private AccountRegistration registration(IdentityLifecycle lifecycle) {
@@ -307,7 +332,7 @@ class AccountLifecycleService {
 
     private String normalizeSubject(String value) {
         String normalized = required(value, "mobile", 32).toLowerCase(Locale.ROOT);
-        if (!MOBILE.matcher(normalized).matches()) {
+        if (!IdentityProfileBinding.isCanonical(normalized)) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "customer identity must be a valid mobile number");
         }
         return normalized;
@@ -331,10 +356,6 @@ class AccountLifecycleService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "credential must be 12 to 128 characters and include "
                     + "upper-case, lower-case, and numeric characters");
         }
-    }
-
-    private String bindingHash(String subject) {
-        return sha256("identity-binding-v1:" + subject);
     }
 
     private String sha256(String value) {
