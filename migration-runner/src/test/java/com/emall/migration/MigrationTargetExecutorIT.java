@@ -456,6 +456,57 @@ class MigrationTargetExecutorIT {
         }
     }
 
+    @Test
+    void approvedHistoryDoesNotRequireContractPrivilegesForTheNextExpand(@TempDir Path scripts) throws Exception {
+        Files.writeString(scripts.resolve("V1__create.sql"), """
+                CREATE TABLE policy_probe(id BIGINT PRIMARY KEY, legacy INT);
+                INSERT INTO policy_probe VALUES (1, 1);
+                """);
+        var past = scripts.resolve("V2__remove_legacy.sql");
+        Files.writeString(past, "ALTER TABLE policy_probe DROP COLUMN legacy;");
+        String existing = "emall_policy_applied";
+        String fresh = "emall_policy_fresh";
+        try (var root = DriverManager.getConnection(url, "root", password); var sql = root.createStatement()) {
+            for (var db : List.of(existing, fresh)) {
+                sql.execute("CREATE DATABASE " + db);
+                sql.execute("GRANT ALL ON " + db + ".* TO 'migration_user'@'%'");
+            }
+            var expand = policyTarget(existing, scripts, false);
+            executor.execute(policyTarget(existing, scripts, true));
+            Files.writeString(scripts.resolve("V3__expand.sql"),
+                    "ALTER TABLE policy_probe ADD COLUMN label INT DEFAULT 7;");
+            var pending = scripts.resolve("V4__drop.sql");
+            Files.writeString(pending, "ALTER TABLE policy_probe DROP COLUMN label;");
+            assertThatThrownBy(() -> executor.execute(expand)).hasMessageContaining("V4__drop.sql");
+            try (var rows =
+                    sql.executeQuery("SELECT COUNT(*) FROM emall_policy_applied.policy_history WHERE version='3'")) {
+                rows.next();
+                assertThat(rows.getInt(1)).isZero();
+            }
+            Files.delete(pending);
+            executor.execute(expand);
+            executor.execute(expand);
+            try (var rows = sql.executeQuery("SELECT label FROM emall_policy_applied.policy_probe WHERE id=1")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(7);
+            }
+            assertThatThrownBy(() -> executor.execute(policyTarget(fresh, scripts, false)))
+                    .hasMessageContaining("V2__remove_legacy.sql");
+            try (var rows = root.getMetaData().getTables(fresh, null, "policy_probe", new String[]{"TABLE"})) {
+                assertThat(rows.next()).isFalse();
+            }
+            Files.writeString(past, "ALTER TABLE policy_probe DROP COLUMN id;");
+            assertThatThrownBy(() -> executor.execute(expand)).hasMessageContaining("checksum mismatch");
+        }
+    }
+
+    private MigrationTarget policyTarget(String db, Path scripts, boolean approved) {
+        return new MigrationTarget("user", "default", 0, db, url.replace("/emall_user", "/" + db), user, password,
+                List.of("filesystem:" + scripts), "policy_history", "acceptance", "policy", false, false, false,
+                List.of(), approved ? MigrationPhase.CONTRACT : MigrationPhase.EXPAND, approved,
+                approved ? "2.0.0" : "", approved ? "CHG-202" : "", false);
+    }
+
     private MigrationTarget target(String jdbcUrl, String username, String password, List<String> locations,
             String historyTable, boolean createPhysicalTables) {
         return new MigrationTarget("user", "default", 0, "emall_user", jdbcUrl, username, password, locations,

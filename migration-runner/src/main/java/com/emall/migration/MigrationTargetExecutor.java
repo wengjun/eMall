@@ -18,24 +18,28 @@ public class MigrationTargetExecutor {
     private final MigrationScriptSafetyValidator safetyValidator = new MigrationScriptSafetyValidator();
 
     public void execute(MigrationTarget target) {
-        safetyValidator.validate(target);
+        var policy = safetyValidator.inspect(target);
         if (target.dryRun()) {
+            policy.offline();
             log.info("Dry-run migration service={} region={} shard={} database={} batchId={} locations={} jdbcUrl={}",
                     target.service(), target.region(), target.shard(), target.database(), target.batchId(),
                     target.locations(), maskJdbcUrl(target.jdbcUrl()));
             return;
         }
-        FluentConfiguration configuration =
-                Flyway.configure().dataSource(target.jdbcUrl(), target.username(), target.password())
-                        .initSql(LOCK_BUDGET).locations(target.locations().toArray(String[]::new))
-                        .failOnMissingLocations(true).validateMigrationNaming(true).validateOnMigrate(true)
-                        .cleanDisabled(true).table(target.historyTable()).baselineOnMigrate(target.baselineOnMigrate())
-                        .placeholders(Map.of("service", target.service(), "region", target.region(), "shard",
-                                Integer.toString(target.shard()), "operator", target.operator()));
+        policy.beforeHistoryLookup();
+        FluentConfiguration configuration = Flyway.configure()
+                .dataSource(target.jdbcUrl(), target.username(), target.password()).initSql(LOCK_BUDGET)
+                .locations(target.locations().toArray(String[]::new)).failOnMissingLocations(true)
+                .validateMigrationNaming(true).validateOnMigrate(true).cleanDisabled(true).callbacks(policy)
+                .table(target.historyTable()).baselineOnMigrate(target.baselineOnMigrate())
+                .placeholders(Map.of("service", target.service(), "region", target.region(), "shard",
+                        Integer.toString(target.shard()), "operator", target.operator()));
         Flyway flyway = configuration.load();
-        if (flyway.info().all().length == 0) {
+        var history = flyway.info().all();
+        if (history.length == 0) {
             throw new IllegalStateException("no migrations found for service " + target.service());
         }
+        policy.beforeMigrate(history);
         var result = flyway.migrate();
         createPhysicalTables(target);
         log.info("Migration completed service={} region={} shard={} database={} batchId={} executed={} targetSchema={}",
