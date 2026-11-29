@@ -232,6 +232,49 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void addsExpirationSchedulingToPopulatedReservationShardsWithoutChangingDeadlines() throws Exception {
+        try (var admin = DriverManager.getConnection(url, "root", password); var sql = admin.createStatement()) {
+            sql.execute("CREATE DATABASE emall_inventory_05");
+            sql.execute("GRANT ALL PRIVILEGES ON emall_inventory_05.* TO 'migration_user'@'%'");
+        }
+        var plan = new MigrationRunnerProperties();
+        String location = "filesystem:" + Path.of("../inventory/src/main/resources/db/migration").toRealPath();
+        plan.setService("inventory");
+        plan.setDatabaseShardCount(8);
+        plan.setShards(List.of(5));
+        plan.setDefaultTableShardCount(2);
+        plan.setCreatePhysicalTables(true);
+        plan.setJdbcUrlTemplate(url.replace("/emall_user", "/{database}"));
+        plan.setUsername(user);
+        plan.setPassword(password);
+        plan.setLocations(List.of(location));
+        var target = plan.expandTargets().get(0);
+        String jdbc = target.jdbcUrl();
+        Flyway.configure().dataSource(jdbc, user, password).locations(location).target("12").load().migrate();
+        try (var db = DriverManager.getConnection(jdbc, user, password); var sql = db.createStatement()) {
+            sql.execute("CREATE TABLE inventory_reservation_01 LIKE inventory_reservation");
+            sql.execute("INSERT INTO inventory_reservation_01 "
+                    + "(request_id,sku_id,quantity,status,reason,expires_at,created_at,updated_at) "
+                    + "VALUES ('old',81,1,'RESERVED','','2023-01-01',NOW(6),NOW(6))");
+            executor.execute(target);
+            var schema = PhysicalTableSchema.inspect(db, "inventory_reservation_01");
+            assertThat(schema).isEqualTo(PhysicalTableSchema.inspect(db, "inventory_reservation"));
+            assertThat(schema.indexes()).containsKey("idx_reservation_due");
+            try (var rows = sql.executeQuery("SELECT request_id FROM inventory_reservation_01 "
+                    + "WHERE expiration_retry_at IS NULL AND expires_at='2023-01-01' AND status='RESERVED'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("old");
+            }
+            sql.execute("UPDATE inventory_reservation_01 SET expiration_retry_at='2026-01-01' WHERE request_id='old'");
+            executor.execute(target);
+            try (var rows = sql.executeQuery("SELECT request_id FROM inventory_reservation_01 WHERE "
+                    + "expiration_retry_at='2026-01-01' AND expires_at='2023-01-01'")) {
+                assertThat(rows.next()).isTrue();
+            }
+        }
+    }
+
+    @Test
     void upgradesPopulatedV6AndV7UserShardsWithoutInventingErasureReceipts() throws Exception {
         try (var admin = DriverManager.getConnection(url, "root", password); var sql = admin.createStatement()) {
             sql.execute("CREATE DATABASE emall_user_01");

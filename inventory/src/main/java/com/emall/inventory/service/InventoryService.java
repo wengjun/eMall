@@ -275,6 +275,21 @@ public class InventoryService {
         return write(skuId, null, () -> releaseInCurrentShard(requestId, skuId));
     }
 
+    public boolean releaseExpired(InventoryRepository.Expiration candidate, Runnable requireLease) {
+        long owner = reservationSku(candidate.requestId());
+        requireLease.run();
+        if (owner != candidate.skuId()) {
+            throw new BusinessException(ErrorCode.CONFLICT, "expiration candidate does not match reservation owner");
+        }
+        // Recheck on the current write shard; a scan from before cutover is not proof
+        // about this row.
+        return write(owner, null, () -> inventoryRepository.findClaimedExpiration(candidate).map(row -> {
+            requireLease.run();
+            releaseInShard(row);
+            return true;
+        }).orElse(false));
+    }
+
     // The consumer establishes ownership and the shard before opening its inbox
     // transaction.
     public InventoryReservation releaseInCurrentShard(String requestId, long skuId) {

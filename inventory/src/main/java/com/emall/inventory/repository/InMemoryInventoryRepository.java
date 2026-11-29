@@ -32,6 +32,7 @@ public class InMemoryInventoryRepository implements InventoryRepository {
     private final ConcurrentMap<Long, InventoryItem> items = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, InventoryBucket> buckets = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, InventoryReservation> reservations = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Instant> expirationRetries = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, InventoryStockLedger> stockLedger = new ConcurrentHashMap<>();
 
     public InMemoryInventoryRepository() {
@@ -241,6 +242,9 @@ public class InMemoryInventoryRepository implements InventoryRepository {
             if (existing.status() != expectedStatus) {
                 return existing;
             }
+            if (reservation.status() != ReservationStatus.RESERVED) {
+                expirationRetries.remove(requestId);
+            }
             updated.mark();
             return reservation;
         });
@@ -253,10 +257,37 @@ public class InMemoryInventoryRepository implements InventoryRepository {
     }
 
     @Override
-    public List<InventoryReservation> findExpiredReservations(Instant now, int limit) {
+    public List<Expiration> dueExpirations(int limit) {
+        var now = Instant.now();
         return reservations.values().stream().filter(reservation -> reservation.status() == ReservationStatus.RESERVED)
-                .filter(reservation -> !reservation.expiresAt().isAfter(now))
-                .sorted(Comparator.comparing(InventoryReservation::expiresAt)).limit(limit).toList();
+                .map(r -> java.util.Map.entry(r, expirationRetries.getOrDefault(r.requestId(), r.expiresAt())))
+                .filter(entry -> !entry.getValue().isAfter(now))
+                .sorted(java.util.Map.Entry.<InventoryReservation, Instant>comparingByValue()
+                        .thenComparing(e -> e.getKey().expiresAt()).thenComparing(e -> e.getKey().requestId()))
+                .limit(com.emall.common.persistence.BoundedQuery.limit(limit))
+                .map(e -> new Expiration(e.getKey().requestId(), e.getKey().skuId())).toList();
+    }
+
+    @Override
+    public boolean claimExpiration(Expiration candidate) {
+        var claimed = new AtomicFlag();
+        reservations.computeIfPresent(candidate.requestId(), (key, row) -> {
+            var now = Instant.now();
+            if (row.status() == ReservationStatus.RESERVED && row.skuId() == candidate.skuId()
+                    && !expirationRetries.getOrDefault(key, row.expiresAt()).isAfter(now)) {
+                expirationRetries.put(key, now.plusSeconds(EXPIRATION_RETRY_SECONDS));
+                claimed.mark();
+            }
+            return row;
+        });
+        return claimed.value();
+    }
+
+    @Override
+    public Optional<InventoryReservation> findClaimedExpiration(Expiration candidate) {
+        return findReservation(candidate.requestId())
+                .filter(r -> r.skuId() == candidate.skuId() && r.status() == ReservationStatus.RESERVED
+                        && !r.expiresAt().isAfter(Instant.now()) && expirationRetries.containsKey(r.requestId()));
     }
 
     @Override

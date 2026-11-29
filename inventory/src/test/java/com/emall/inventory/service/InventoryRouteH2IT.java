@@ -7,7 +7,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
-class InventoryRouteH2IT extends InventoryRouteTransactionContract {
+public class InventoryRouteH2IT extends InventoryRouteTransactionContract {
+    @Override
+    String nonUtcSession() {
+        return "SET TIME ZONE '+08:00'";
+    }
+
     @Override
     DataSource database() throws java.io.IOException {
         var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa",
@@ -18,6 +23,8 @@ class InventoryRouteH2IT extends InventoryRouteTransactionContract {
         new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(schema.getBytes(utf8)))
                 .execute(db);
         var sql = new JdbcTemplate(db);
+        sql.execute("CREATE ALIAS UTC_TIMESTAMP FOR 'com.emall.inventory.service.InventoryRouteH2IT.utcTimestamp'");
+        sql.execute("ALTER TABLE inventory_reservation ADD expiration_retry_at DATETIME(6) NULL");
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V9__processed_message.sql")).execute(db);
         sql.execute("""
                 CREATE TABLE consumed_aggregate_version (consumer_aggregate_id VARCHAR(320) PRIMARY KEY,
@@ -32,5 +39,13 @@ class InventoryRouteH2IT extends InventoryRouteTransactionContract {
                     reserved_delta BIGINT, sold_delta BIGINT, created_at TIMESTAMP(6))
                 """);
         return db;
+    }
+    public static java.time.LocalDateTime utcTimestamp(java.sql.Connection connection, int precision)
+            throws java.sql.SQLException {
+        try (var query = connection.createStatement(); var result = query.executeQuery("SELECT CURRENT_TIMESTAMP(6)")) {
+            result.next();
+            return result.getObject(1, java.time.OffsetDateTime.class).withOffsetSameInstant(java.time.ZoneOffset.UTC)
+                    .toLocalDateTime();
+        }
     }
 }

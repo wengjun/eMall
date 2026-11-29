@@ -34,6 +34,9 @@ public class InventoryReservationEntity {
     @TableField("expires_at")
     private LocalDateTime expiresAt;
 
+    @TableField(value = "expiration_retry_at", select = false)
+    private LocalDateTime expirationRetryAt;
+
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 

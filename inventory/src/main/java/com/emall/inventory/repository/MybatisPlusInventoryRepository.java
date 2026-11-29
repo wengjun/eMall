@@ -234,12 +234,48 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
     }
 
     @Override
-    public List<InventoryReservation> findExpiredReservations(Instant now, int limit) {
-        return reservationMapper
-                .selectList(new QueryWrapper<InventoryReservationEntity>()
-                        .eq("status", ReservationStatus.RESERVED.name()).le("expires_at", databaseTime(now))
-                        .orderByAsc("expires_at").last("LIMIT " + BoundedQuery.limit(limit)))
-                .stream().map(this::toReservation).toList();
+    public List<Expiration> dueExpirations(int limit) {
+        int size = BoundedQuery.limit(limit);
+        // Each lane is an indexed range scan; neither a retry backlog nor new
+        // expirations get absolute priority.
+        var first = dueRange().isNull("expiration_retry_at").apply("expires_at <= UTC_TIMESTAMP(6)")
+                .orderByAsc("expires_at", "request_id").last("LIMIT " + size);
+        var retries = dueRange().apply("expiration_retry_at <= UTC_TIMESTAMP(6)")
+                .orderByAsc("expiration_retry_at", "expires_at", "request_id").last("LIMIT " + size);
+        return java.util.stream.Stream
+                .concat(reservationMapper.selectList(first).stream(), reservationMapper.selectList(retries).stream())
+                .sorted(java.util.Comparator
+                        .comparing((InventoryReservationEntity row) -> row.getExpirationRetryAt() == null
+                                ? row.getExpiresAt()
+                                : row.getExpirationRetryAt())
+                        .thenComparing(InventoryReservationEntity::getExpiresAt)
+                        .thenComparing(InventoryReservationEntity::getRequestId))
+                .map(row -> new Expiration(row.getRequestId(), row.getSkuId())).distinct().limit(size).toList();
+    }
+
+    private QueryWrapper<InventoryReservationEntity> dueRange() {
+        return new QueryWrapper<InventoryReservationEntity>()
+                .select("request_id", "sku_id", "expires_at", "expiration_retry_at")
+                .eq("status", ReservationStatus.RESERVED.name());
+    }
+
+    @Override
+    public boolean claimExpiration(Expiration candidate) {
+        return reservationMapper.update(null, new UpdateWrapper<InventoryReservationEntity>()
+                .setSql("expiration_retry_at = TIMESTAMPADD(SECOND, {0}, UTC_TIMESTAMP(6))", EXPIRATION_RETRY_SECONDS)
+                .eq("request_id", candidate.requestId()).eq("sku_id", candidate.skuId())
+                .eq("status", ReservationStatus.RESERVED.name()).apply("expires_at <= UTC_TIMESTAMP(6)").and(due -> due
+                        .isNull("expiration_retry_at").or().apply("expiration_retry_at <= UTC_TIMESTAMP(6)"))) == 1;
+    }
+
+    @Override
+    public Optional<InventoryReservation> findClaimedExpiration(Expiration candidate) {
+        return Optional
+                .ofNullable(reservationMapper.selectOne(
+                        new QueryWrapper<InventoryReservationEntity>().eq("request_id", candidate.requestId())
+                                .eq("sku_id", candidate.skuId()).eq("status", ReservationStatus.RESERVED.name())
+                                .isNotNull("expiration_retry_at").apply("expires_at <= UTC_TIMESTAMP(6)")))
+                .map(this::toReservation);
     }
 
     @Override

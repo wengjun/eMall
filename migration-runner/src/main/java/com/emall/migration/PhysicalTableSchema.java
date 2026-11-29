@@ -60,6 +60,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
             List<String> additions = new ArrayList<>();
             boolean order = source.equals("order_record") || source.equals("order_record_archive");
             verifyExisting(table, "column", columns, current.columns, switch (source) {
+                case "inventory_reservation", "inventory_reservation_archive" -> Set.of("expiration_retry_at");
                 case "user_account" -> Set.of("release_lookup_hash", "release_due_at", "release_completed",
                         "release_proof", "release_claim_token");
                 case "order_record", "order_record_archive" -> Set.of("retry_attempts", "next_retry_at");
@@ -71,6 +72,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 default -> Set.of();
             });
             verifyExisting(table, "index", indexes, current.indexes, switch (source) {
+                case "inventory_reservation" -> Set.of("idx_reservation_due");
                 case "user_account" -> Set.of("idx_user_release_due");
                 case "order_record" -> Set.of("idx_order_due");
                 case "payment_order" -> Set.of("uk_payment_order_intent");
@@ -92,7 +94,12 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
             } else if (paymentIntent && !current.indexes.containsKey(PaymentIntentIndex.NAME)) {
                 PaymentIntentIndex.install(connection, table, this, raw);
             }
-            if (source.equals("user_account")) {
+            if (source.equals("inventory_reservation") || source.equals("inventory_reservation_archive")) {
+                addMissing(additions, columns, current.columns, "expiration_retry_at",
+                        "ADD COLUMN expiration_retry_at DATETIME(6) NULL");
+                addMissing(additions, indexes, current.indexes, "idx_reservation_due",
+                        "ADD INDEX idx_reservation_due (status, expiration_retry_at, expires_at, request_id)");
+            } else if (source.equals("user_account")) {
                 addMissing(additions, columns, current.columns, "release_lookup_hash",
                         "ADD COLUMN release_lookup_hash CHAR(64) NULL");
                 addMissing(additions, columns, current.columns, "release_due_at",

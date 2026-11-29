@@ -27,6 +27,10 @@ import java.math.BigDecimal;
 import com.emall.common.region.OwnershipGuard;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
+import com.emall.common.task.InMemoryDistributedTaskLock;
+import com.emall.common.task.PartitionedShardWorkCoordinator;
+import com.emall.inventory.job.ReservationExpirationJob;
+import com.emall.inventory.repository.InventoryRepository.Expiration;
 import com.emall.inventory.repository.InventoryBucketMapper;
 import com.emall.inventory.repository.InventoryItemMapper;
 import com.emall.inventory.repository.InventoryReservationMapper;
@@ -49,6 +53,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 abstract class InventoryRouteTransactionContract {
     abstract DataSource database() throws Exception;
+
+    String nonUtcSession() {
+        return "SET time_zone = '+08:00'";
+    }
 
     @Test
     void stalledDirectoryLeavesTheOnlyBusinessConnectionFreeAndRollbackDoesNotReleaseTheOwner() throws Exception {
@@ -165,6 +173,104 @@ abstract class InventoryRouteTransactionContract {
                 event.eventId())).isEqualTo("PROCESSED");
     }
 
+    @Test
+    void expiredWorkSurvivesRestartAndDirectoryFailureWithoutStarvingLaterHolds() throws Exception {
+        var config = new HikariConfig();
+        config.setDataSource(database());
+        config.setMaximumPoolSize(4);
+        config.setConnectionInitSql(nonUtcSession());
+        try (var db = new HikariDataSource(config)) {
+            exerciseExpiration(db);
+        }
+    }
+
+    private void exerciseExpiration(DataSource db) throws Exception {
+        var sql = new JdbcTemplate(db);
+        var index = spy(ShardRouteIndex.local());
+        var outbox = mock(OutboxRepository.class);
+        var first = service(db, index, outbox);
+        long sku = 811;
+        first.addStock("expiry-seed", sku, 10);
+        for (String id : java.util.List.of("expiry-a", "expiry-b", "expiry-c", "expiry-live")) {
+            first.reserve(id, sku, 1);
+        }
+        sql.update("UPDATE inventory_reservation SET expires_at='2020-01-01' WHERE request_id IN (?,?,?)", "expiry-a",
+                "expiry-b", "expiry-c");
+        var routesHealthy = new java.util.concurrent.atomic.AtomicBoolean();
+        doAnswer(call -> {
+            if (!routesHealthy.get()) {
+                throw new IllegalStateException("directory unavailable");
+            }
+            return call.callRealMethod();
+        }).when(index).authoritativeOwner("inventory-reservation", "expiry-a");
+        var held = new Expiration("expiry-a", sku);
+        var repo = repository(db);
+        var other = repository(db);
+        var abandoned = new Expiration("expiry-b", sku);
+        Runnable valid = () -> {
+        };
+        assertThat(first.releaseExpired(abandoned, valid)).isFalse();
+        assertThat(first.releaseExpired(new Expiration("expiry-live", sku), valid)).isFalse();
+        assertThat(repo.claimExpiration(new Expiration("expiry-live", sku))).isFalse();
+        assertThat(repo.claimExpiration(new Expiration("expiry-b", sku + 1))).isFalse();
+        var gate = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var left = pool.submit(() -> {
+                gate.await();
+                return repo.claimExpiration(abandoned);
+            });
+            var right = pool.submit(() -> {
+                gate.await();
+                return other.claimExpiration(abandoned);
+            });
+            gate.countDown();
+            assertThat(left.get(10, TimeUnit.SECONDS)).isNotEqualTo(right.get(10, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        var lostDuringLookup = new java.util.concurrent.atomic.AtomicBoolean();
+        doAnswer(call -> {
+            lostDuringLookup.set(true);
+            return call.callRealMethod();
+        }).when(index).authoritativeOwner("inventory-reservation", abandoned.requestId());
+        assertThatThrownBy(() -> first.releaseExpired(abandoned, () -> {
+            if (lostDuringLookup.get()) {
+                throw new IllegalStateException("lease lost during directory lookup");
+            }
+        })).hasMessageContaining("lease lost during directory lookup");
+        assertThat(first.get(sku).reserved()).isEqualTo(4);
+        try (var coordinator = new PartitionedShardWorkCoordinator(ShardRoutingOperations.noop(),
+                new InMemoryDistributedTaskLock(Clock.systemUTC(), "expiration-test"))) {
+            var job = new ReservationExpirationJob(repo, first, coordinator, 1, Duration.ofSeconds(30));
+            assertThat(job.releaseExpiredReservations(1)).isZero();
+            var restarted = service(db, index, outbox);
+            sql.update("UPDATE inventory_reservation SET expiration_retry_at='2020-01-02' WHERE request_id=?",
+                    held.requestId());
+            assertThat(repository(db).dueExpirations(1)).containsExactly(new Expiration("expiry-c", sku));
+            var resumed =
+                    new ReservationExpirationJob(repository(db), restarted, coordinator, 1, Duration.ofSeconds(30));
+            assertThat(resumed.releaseExpiredReservations(1)).isOne();
+            assertThat(resumed.releaseExpiredReservations(1)).isZero();
+            assertThat(repository(db).dueExpirations(1)).isEmpty();
+            assertThat(first.get(sku).reserved()).isEqualTo(3);
+            assertThatThrownBy(() -> restarted.releaseExpired(new Expiration(held.requestId(), sku + 1), valid))
+                    .hasMessageContaining("directory unavailable");
+            routesHealthy.set(true);
+            assertThatThrownBy(() -> restarted.releaseExpired(new Expiration(held.requestId(), sku + 1), valid))
+                    .hasMessageContaining("does not match");
+            sql.update("UPDATE inventory_reservation SET expiration_retry_at='2020-01-02' WHERE request_id IN (?,?)",
+                    held.requestId(), abandoned.requestId());
+            assertThat(resumed.releaseExpiredReservations(2)).isEqualTo(2);
+            assertThat(resumed.releaseExpiredReservations(2)).isZero();
+            assertThat(repo.claimExpiration(held)).isFalse();
+            assertThat(first.get(sku).reserved()).isOne();
+            assertThat(sql.queryForList(
+                    "SELECT request_id FROM inventory_stock_ledger WHERE sku_id=? " + "AND operation='STOCK_RELEASED'",
+                    String.class, sku)).containsExactlyInAnyOrder("expiry-a", "expiry-b", "expiry-c");
+        }
+    }
+
     private SqlSessionTemplate session(DataSource db) throws Exception {
         var cfg = new MybatisConfiguration();
         cfg.addMapper(InventoryItemMapper.class);
@@ -179,13 +285,16 @@ abstract class InventoryRouteTransactionContract {
         return new SqlSessionTemplate(factory.getObject());
     }
 
-    private InventoryService service(DataSource db, ShardRouteIndex index, OutboxRepository outbox) throws Exception {
+    private MybatisPlusInventoryRepository repository(DataSource db) throws Exception {
         var sql = session(db);
-        var repo = new MybatisPlusInventoryRepository(sql.getMapper(InventoryItemMapper.class),
+        return new MybatisPlusInventoryRepository(sql.getMapper(InventoryItemMapper.class),
                 sql.getMapper(InventoryBucketMapper.class), sql.getMapper(InventoryReservationMapper.class),
                 sql.getMapper(InventoryStockLedgerMapper.class));
-        var service = new InventoryService(repo, outbox, new SnowflakeIdGenerator(1), ShardRoutingOperations.noop(),
-                OwnershipGuard.noop(), BusinessMetrics.noop(),
+    }
+
+    private InventoryService service(DataSource db, ShardRouteIndex index, OutboxRepository outbox) throws Exception {
+        var service = new InventoryService(repository(db), outbox, new SnowflakeIdGenerator(1),
+                ShardRoutingOperations.noop(), OwnershipGuard.noop(), BusinessMetrics.noop(),
                 new IdempotencyService(new InMemoryIdempotencyRepository(), Clock.systemUTC(), Duration.ofSeconds(30),
                         Duration.ofDays(1)),
                 index);

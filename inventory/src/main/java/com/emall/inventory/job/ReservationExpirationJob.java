@@ -4,8 +4,9 @@ import com.emall.common.task.PartitionedShardWorkCoordinator;
 import com.emall.inventory.repository.InventoryRepository;
 import com.emall.inventory.service.InventoryService;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class ReservationExpirationJob {
     private static final String TASK_NAME = "inventory.reservation.release-expired";
+    private static final Logger LOG = LoggerFactory.getLogger(ReservationExpirationJob.class);
 
     private final InventoryRepository inventoryRepository;
     private final InventoryService inventoryService;
@@ -40,21 +42,30 @@ public class ReservationExpirationJob {
         int boundedLimit = Math.max(1, Math.min(limit, 1000));
         int perPartitionLimit = Math.max(1, (boundedLimit + maxPartitionsPerRun - 1) / maxPartitionsPerRun);
         AtomicInteger remaining = new AtomicInteger(boundedLimit);
-        Instant expiredBefore = Instant.now();
         return workCoordinator.execute(TASK_NAME, "inventory_reservation", maxPartitionsPerRun, leaseTtl, lease -> {
             int requested = Math.min(perPartitionLimit, remaining.get());
             if (requested <= 0) {
                 return 0;
             }
             int processed = 0;
-            for (var reservation : inventoryRepository.findExpiredReservations(expiredBefore, requested)) {
+            for (var candidate : inventoryRepository.dueExpirations(requested)) {
                 lease.requireValid();
                 if (remaining.get() <= 0) {
                     break;
                 }
                 remaining.decrementAndGet();
-                inventoryService.release(reservation.requestId());
-                processed++;
+                if (inventoryRepository.claimExpiration(candidate)) {
+                    lease.requireValid();
+                    try {
+                        if (inventoryService.releaseExpired(candidate, lease::requireValid)) {
+                            processed++;
+                        }
+                    } catch (RuntimeException ex) {
+                        lease.requireValid();
+                        LOG.warn("Could not release expired reservation {}; the claim will become due again",
+                                candidate.requestId(), ex);
+                    }
+                }
             }
             return processed;
         });

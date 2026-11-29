@@ -7,7 +7,6 @@ import com.emall.inventory.domain.InventoryReservation;
 import com.emall.inventory.domain.InventoryStockSummary;
 import com.emall.inventory.domain.InventoryStockLedger;
 import com.emall.inventory.domain.ReservationStatus;
-import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -64,7 +63,16 @@ public interface InventoryRepository {
 
     Optional<InventoryReservation> findReservation(String requestId);
 
-    List<InventoryReservation> findExpiredReservations(Instant now, int limit);
+    int EXPIRATION_RETRY_SECONDS = 30;
+
+    record Expiration(String requestId, long skuId) {
+    }
+
+    List<Expiration> dueExpirations(int limit);
+
+    boolean claimExpiration(Expiration candidate);
+
+    Optional<InventoryReservation> findClaimedExpiration(Expiration candidate);
 
     boolean appendStockLedger(InventoryStockLedger ledger);
 
