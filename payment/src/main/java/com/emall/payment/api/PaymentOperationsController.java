@@ -84,6 +84,21 @@ public class PaymentOperationsController extends InternalOperationsControllerSup
                 () -> paymentCompensationJob.reconcileChannelStatements(limit));
     }
 
+    @PostMapping("/payments/review-statement")
+    public ApiResponse<OperationResult> reviewStatement(@RequestParam @Positive long statementId,
+            @RequestParam @Positive long paymentId, @RequestHeader("X-Internal-Token") String token,
+            @RequestHeader(value = "X-Operator", defaultValue = "unknown") String operator,
+            @RequestHeader(value = "X-Trace-Id", required = false) String traceId,
+            @RequestHeader(value = "X-Operator-Role", defaultValue = "ops-admin") String role,
+            @RequestHeader(value = "X-Approval-Id", required = false) String approvalId,
+            @RequestHeader(value = "X-Source-Identity", required = false) String sourceIdentity) {
+        return execute(token, operator, traceId, role, approvalId, sourceIdentity,
+                "statementId=" + statementId + ",paymentId=" + paymentId, "payments.review-statement", () -> {
+                    paymentService.reviewStatement(statementId, paymentId);
+                    return 1;
+                });
+    }
+
     @PostMapping("/outbox/publish")
     public ApiResponse<OperationResult> publishOutbox(
             @RequestParam(defaultValue = "100") @Positive @Max(1000) int limit,

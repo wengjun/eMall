@@ -1,5 +1,6 @@
 package com.emall.payment.job;
 
+import com.emall.common.exception.BusinessException;
 import com.emall.common.task.PartitionedShardWorkCoordinator;
 import com.emall.common.task.PartitionedShardWorkCoordinator.PartitionLease;
 import com.emall.payment.service.PaymentService;
@@ -102,12 +103,34 @@ public class PaymentCompensationJob {
 
     private int reconcileChannelStatementsInPartition(int limit, PartitionLease lease) {
         int processed = 0;
-        for (var statement : paymentService.findUnreconciledStatements(limit)) {
+        for (var work : paymentService.dueStatements(limit)) {
             lease.requireValid();
-            paymentService.reconcileStatement(statement.statementId());
+            if (!paymentService.claimStatement(work)) {
+                continue;
+            }
+            try {
+                paymentService.reconcilePendingStatement(work.statement());
+            } catch (RuntimeException ex) {
+                lease.requireValid();
+                if (work.needsReviewOnFailure() && requiresItemReview(ex)
+                        && paymentService.flagFailedStatementForReview(work)) {
+                    LOG.error("Statement {} requires operator review after {} claims", work.statement().statementId(),
+                            work.claimedAttempt(), ex);
+                } else {
+                    LOG.warn("Statement {} awaiting reconciliation after claim {}", work.statement().statementId(),
+                            work.claimedAttempt(), ex);
+                }
+            }
             processed++;
         }
         return processed;
+    }
+
+    private boolean requiresItemReview(RuntimeException failure) {
+        return failure instanceof BusinessException problem && switch (problem.errorCode()) {
+            case BAD_REQUEST, CONFLICT, NOT_FOUND -> true;
+            default -> false;
+        };
     }
 
     @Scheduled(fixedDelay = 10000)

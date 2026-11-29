@@ -10,6 +10,7 @@ import com.emall.payment.domain.ReconciliationStatus;
 import com.emall.payment.domain.PaymentRefundOrder;
 import com.emall.payment.domain.PaymentRefundStatus;
 import com.emall.payment.domain.StatementType;
+import com.emall.payment.domain.StatementWork;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -149,6 +150,43 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
     }
 
     @Override
+    public List<StatementWork> dueStatements(int limit) {
+        return statementMapper
+                .selectList(new QueryWrapper<PaymentChannelStatementEntity>().eq("reconciled", false)
+                        .eq("review_required", false).apply("next_attempt_at <= CURRENT_TIMESTAMP(6)")
+                        .orderByAsc("next_attempt_at", "statement_id").last("LIMIT " + BoundedQuery.limit(limit)))
+                .stream().map(row -> new StatementWork(toDomain(row), row.getReconcileAttempt())).toList();
+    }
+
+    @Override
+    public boolean claimStatement(StatementWork work) {
+        return statementMapper.update(null,
+                new UpdateWrapper<PaymentChannelStatementEntity>().eq("statement_id", work.statement().statementId())
+                        .eq("reconcile_attempt", work.previousAttempts()).eq("reconciled", false)
+                        .eq("review_required", false).apply("next_attempt_at <= CURRENT_TIMESTAMP(6)")
+                        .set("reconcile_attempt", work.claimedAttempt())
+                        .setSql("next_attempt_at = TIMESTAMPADD(SECOND, {0}, CURRENT_TIMESTAMP(6))",
+                                work.retryDelaySeconds())) == 1;
+    }
+
+    @Override
+    public boolean flagFailedStatementForReview(StatementWork work) {
+        return work.needsReviewOnFailure() && statementMapper.update(null,
+                new UpdateWrapper<PaymentChannelStatementEntity>().eq("statement_id", work.statement().statementId())
+                        .eq("reconcile_attempt", work.claimedAttempt()).eq("reconciled", false)
+                        .eq("review_required", false).set("review_required", true)) == 1;
+    }
+
+    @Override
+    public Optional<PaymentChannelStatement> findStatementForReview(long statementId, long paymentId) {
+        return Optional
+                .ofNullable(statementMapper
+                        .selectOne(new QueryWrapper<PaymentChannelStatementEntity>().eq("statement_id", statementId)
+                                .eq("payment_id", paymentId).eq("reconciled", false).eq("review_required", true)))
+                .map(this::toDomain);
+    }
+
+    @Override
     public Optional<PaymentChannelStatement> findUnreconciledStatementById(long statementId) {
         return Optional.ofNullable(statementMapper.selectOne(new QueryWrapper<PaymentChannelStatementEntity>()
                 .eq("statement_id", statementId).eq("reconciled", false))).map(this::toDomain);
@@ -176,7 +214,7 @@ public class MybatisPlusPaymentSettlementRepository implements PaymentSettlement
     @Override
     public void markStatementReconciled(long statementId) {
         statementMapper.update(null, new UpdateWrapper<PaymentChannelStatementEntity>().set("reconciled", true)
-                .eq("statement_id", statementId));
+                .set("review_required", false).eq("statement_id", statementId));
     }
 
     private PaymentLedgerEntryEntity toEntity(PaymentLedgerEntry entry) {

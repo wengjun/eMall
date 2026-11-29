@@ -14,6 +14,7 @@ import lombok.Setter;
 @Getter
 @Setter
 public class PaymentChannelStatementEntity {
+    private Long reconcileAttempt;
     @TableId(value = "statement_id", type = IdType.INPUT)
     private Long statementId;
 

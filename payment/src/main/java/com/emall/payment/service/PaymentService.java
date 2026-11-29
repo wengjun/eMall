@@ -33,6 +33,7 @@ import com.emall.payment.domain.PaymentRefundStatus;
 import com.emall.payment.domain.PaymentStatus;
 import com.emall.payment.domain.ReconciliationStatus;
 import com.emall.payment.domain.StatementType;
+import com.emall.payment.domain.StatementWork;
 import com.emall.payment.channel.ChannelOperationStatus;
 import com.emall.payment.channel.ChannelPaymentResult;
 import com.emall.payment.channel.ChannelRefundResult;
@@ -439,10 +440,18 @@ public class PaymentService {
     }
 
     private PaymentReconciliationRecord reconcileAt(long statementId, long route, boolean republish) {
+        return reconcileAt(statementId, route, republish, null);
+    }
+
+    private PaymentReconciliationRecord reconcileAt(long statementId, long route, boolean republish,
+            Long reviewPaymentId) {
         return shardRoutingOperations.execute("payment_channel_statement", route, () -> {
             ownershipGuard.checkWrite("payment", route);
-            var current = settlementRepository.findUnreconciledStatementById(statementId)
-                    .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "statement not found"));
+            var current = reviewPaymentId == null
+                    ? settlementRepository.findUnreconciledStatementById(statementId)
+                            .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "statement not found"))
+                    : settlementRepository.findStatementForReview(statementId, reviewPaymentId).orElseThrow(
+                            () -> new BusinessException(ErrorCode.NOT_FOUND, "no matching statement awaiting review"));
             if (paymentRouteKey(current.paymentId()) != route) {
                 throw new BusinessException(ErrorCode.CONFLICT, "statement and payment have different owners");
             }
@@ -460,6 +469,29 @@ public class PaymentService {
                 settlementRepository.saveReconciliationIfAbsent(buildReconciliationRecord(statement));
         settlementRepository.markStatementReconciled(statement.statementId());
         return record;
+    }
+
+    public List<StatementWork> dueStatements(int limit) {
+        return settlementRepository.dueStatements(limit);
+    }
+
+    public boolean claimStatement(StatementWork work) {
+        requireDetached();
+        return settlementRepository.claimStatement(work);
+    }
+
+    public boolean flagFailedStatementForReview(StatementWork work) {
+        requireDetached();
+        boolean flagged = settlementRepository.flagFailedStatementForReview(work);
+        if (flagged) {
+            businessMetrics.increment("emall_payment_statement_review", "result", "queued");
+        }
+        return flagged;
+    }
+
+    public PaymentReconciliationRecord reviewStatement(long statementId, long paymentId) {
+        requireDetached();
+        return reconcileAt(statementId, paymentRouteKey(paymentId), true, paymentId);
     }
 
     public List<PaymentOrder> findSucceededButUnconfirmed(int limit) {

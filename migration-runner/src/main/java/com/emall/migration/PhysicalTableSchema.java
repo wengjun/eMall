@@ -62,6 +62,8 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 case "idempotency_record", "idempotency_record_archive" -> Set.of("attempt_id");
                 case "order_route_index" -> Set.of("publish_due_at");
                 case "payment_refund_order" -> Set.of("next_attempt_at");
+                case "payment_channel_statement", "payment_channel_statement_archive" ->
+                    Set.of("reconcile_attempt", "review_required", "next_attempt_at");
                 default -> Set.of();
             });
             verifyExisting(table, "index", indexes, current.indexes, switch (source) {
@@ -69,6 +71,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 case "payment_order" -> Set.of("uk_payment_order_intent");
                 case "order_route_index" -> Set.of("idx_order_route_due");
                 case "payment_refund_order" -> Set.of("idx_refund_due", "idx_refund_age");
+                case "payment_channel_statement" -> Set.of("idx_statement_due");
                 default -> Set.of();
             });
             if (order) {
@@ -93,6 +96,16 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                         "ADD COLUMN publish_due_at TIMESTAMP(6) NULL");
                 addMissing(additions, indexes, current.indexes, "idx_order_route_due",
                         "ADD INDEX idx_order_route_due (publish_due_at, order_id)");
+            } else if (source.equals("payment_channel_statement")
+                    || source.equals("payment_channel_statement_archive")) {
+                addMissing(additions, columns, current.columns, "reconcile_attempt",
+                        "ADD COLUMN reconcile_attempt BIGINT NOT NULL DEFAULT 0");
+                addMissing(additions, columns, current.columns, "review_required",
+                        "ADD COLUMN review_required BOOLEAN NOT NULL DEFAULT FALSE");
+                addMissing(additions, columns, current.columns, "next_attempt_at",
+                        "ADD COLUMN next_attempt_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");
+                addMissing(additions, indexes, current.indexes, "idx_statement_due",
+                        "ADD INDEX idx_statement_due (reconciled, review_required, next_attempt_at, statement_id)");
             } else if (source.equals("payment_refund_order")) {
                 addMissing(additions, columns, current.columns, "next_attempt_at",
                         "ADD COLUMN next_attempt_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");

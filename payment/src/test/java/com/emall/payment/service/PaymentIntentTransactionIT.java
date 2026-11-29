@@ -16,6 +16,10 @@ class PaymentIntentTransactionIT extends PaymentIntentDatabaseContract {
                 new ClassPathResource("db/migration/V2__payment_ledger_reconciliation.sql"),
                 new ClassPathResource("db/migration/V10__payment_route_index.sql")).execute(db);
         var sql = new JdbcTemplate(db);
+        sql.execute(
+                "CREATE TABLE payment_channel_statement_archive AS SELECT * FROM payment_channel_statement WHERE 1=0");
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V15__statement_reconciliation_queue.sql"))
+                .execute(db);
         sql.execute("ALTER TABLE payment_order ADD active_order BIGINT GENERATED ALWAYS AS "
                 + "(CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END)");
         sql.execute("CREATE UNIQUE INDEX uk_payment_order_intent ON payment_order(active_order)");

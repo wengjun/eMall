@@ -97,6 +97,87 @@ abstract class PaymentIntentDatabaseContract {
                 .extracting(PaymentRefundOrder::refundId).containsExactly(52L, 51L);
     }
 
+    @Test
+    void poisonedPagesCannotStarveLaterStatementsAndStaleClaimCannotQuarantineAnotherAttempt() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var first = settlement(db);
+        var restarted = settlement(db);
+        var now = java.time.Instant.now();
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            for (long id = 901; id <= 905; id++) {
+                first.saveStatementIfAbsent(new PaymentChannelStatement(id, "test", "queue-" + id, 617, BigDecimal.ONE,
+                        StatementType.PAYMENT, now, false, now));
+            }
+            sql.update("UPDATE payment_channel_statement SET next_attempt_at='2020-01-01' WHERE payment_id=617");
+            var candidates = first.dueStatements(2);
+            assertThat(candidates).extracting(w -> w.statement().statementId()).containsExactly(901L, 902L);
+            var gate = new CountDownLatch(1);
+            var a = executor.submit(() -> {
+                gate.await();
+                return first.claimStatement(candidates.get(0));
+            });
+            var b = executor.submit(() -> {
+                gate.await();
+                return restarted.claimStatement(candidates.get(0));
+            });
+            gate.countDown();
+            assertThat(a.get(5, TimeUnit.SECONDS) ^ b.get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(restarted.claimStatement(candidates.get(1))).isTrue();
+            for (var work : restarted.dueStatements(2)) {
+                assertThat(restarted.claimStatement(work)).isTrue();
+            }
+            assertThat(restarted.dueStatements(1)).extracting(w -> w.statement().statementId()).containsExactly(905L);
+            sql.update("UPDATE payment_channel_statement SET next_attempt_at='2020-01-01' WHERE payment_id=617");
+            var routes = org.mockito.Mockito.spy(ShardRouteIndex.local());
+            org.mockito.Mockito.doAnswer(call -> {
+                if (!"905".equals(call.getArgument(1))) {
+                    throw new IllegalStateException("directory unavailable for an older statement");
+                }
+                return call.callRealMethod();
+            }).when(routes).publishActiveCommittedUnique(anyString(), anyString(), anyLong(), any());
+            var channel = mock(PaymentChannelClient.class);
+            var payments =
+                    service(db, channel, mock(OrderClient.class), IdentityAccessGuard.noop(), RiskGuard.noop(), routes);
+            var workers = mock(com.emall.common.task.PartitionedShardWorkCoordinator.class);
+            when(workers.execute(anyString(), anyString(), org.mockito.ArgumentMatchers.anyInt(), any(), any()))
+                    .thenAnswer(call -> call
+                            .getArgument(4,
+                                    com.emall.common.task.PartitionedShardWorkCoordinator.ShardPartitionTask.class)
+                            .run(mock(com.emall.common.task.PartitionedShardWorkCoordinator.PartitionLease.class)));
+            var job = new com.emall.payment.job.PaymentCompensationJob(payments, workers, 1,
+                    java.time.Duration.ofSeconds(30));
+            assertThat(job.reconcileChannelStatements(2)).isEqualTo(2);
+            assertThat(job.reconcileChannelStatements(2)).isEqualTo(2);
+            assertThat(job.reconcileChannelStatements(2)).isEqualTo(1);
+            assertThat(sql.queryForObject("SELECT status FROM payment_reconciliation_record WHERE statement_id=905",
+                    String.class)).isEqualTo("PAYMENT_NOT_FOUND");
+            org.mockito.Mockito.verifyNoInteractions(channel);
+            assertThat(restarted.dueStatements(2)).isEmpty();
+
+            sql.update("UPDATE payment_channel_statement SET reconcile_attempt=11, next_attempt_at='2020-01-01'"
+                    + " WHERE statement_id=901");
+            var twelfth = restarted.dueStatements(1).get(0);
+            assertThat(restarted.claimStatement(twelfth)).isTrue();
+            sql.update("UPDATE payment_channel_statement SET next_attempt_at='2020-01-01' WHERE statement_id=901");
+            var thirteenth = first.dueStatements(1).get(0);
+            assertThat(first.claimStatement(thirteenth)).isTrue();
+            assertThat(restarted.flagFailedStatementForReview(twelfth)).isFalse();
+            assertThat(first.flagFailedStatementForReview(thirteenth)).isTrue();
+            assertThat(first.flagFailedStatementForReview(thirteenth)).isFalse();
+            sql.update("UPDATE payment_channel_statement SET next_attempt_at='2020-01-01' WHERE statement_id=901");
+            assertThat(restarted.dueStatements(1)).isEmpty();
+            assertThat(restarted.findStatementForReview(901, 888)).isEmpty();
+            assertThat(restarted.findStatementForReview(901, 617)).isPresent();
+            assertThat(restarted.findUnreconciledStatementById(901)).isPresent();
+        } finally {
+            executor.shutdownNow();
+            sql.update("DELETE FROM payment_reconciliation_record WHERE payment_id=617");
+            sql.update("DELETE FROM payment_channel_statement WHERE payment_id=617");
+        }
+    }
+
     private PaymentLedgerEntry leg(long id, String reference, String amount) {
         return new PaymentLedgerEntry(id, 17, 19, 21, LedgerDirection.CREDIT, "MERCHANT", new BigDecimal(amount), "CNY",
                 "CAPTURE", reference, java.time.Instant.now());
@@ -240,7 +321,12 @@ abstract class PaymentIntentDatabaseContract {
             var statement = settlement(db).findUnreconciledStatements(100).stream().filter(s -> s.paymentId() == id)
                     .findFirst().orElseThrow();
             unavailable.set("");
-            var first = restarted.reconcilePendingStatement(statement);
+            assertThatThrownBy(() -> restarted.reviewStatement(statement.statementId(), id))
+                    .hasMessageContaining("awaiting review");
+            sql.update("UPDATE payment_channel_statement SET review_required=TRUE WHERE statement_id=?",
+                    statement.statementId());
+            var first = restarted.reviewStatement(statement.statementId(), id);
+            assertThat(settlement(db).findStatementForReview(statement.statementId(), id)).isEmpty();
             assertThat(first.status()).isEqualTo(com.emall.payment.domain.ReconciliationStatus.MATCHED);
             var settlements = settlement(db);
             var duplicate = new com.emall.payment.domain.PaymentReconciliationRecord(-77, first.statementId(), id,

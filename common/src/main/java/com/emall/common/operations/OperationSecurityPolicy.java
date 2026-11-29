@@ -8,7 +8,7 @@ public record OperationSecurityPolicy(Set<String> allowedRoles, Set<String> appr
         return new OperationSecurityPolicy(Set.of("ops-admin", "sre", "release-admin"),
                 Set.of("outbox.retry-failed", "payments.ingest-channel-statement",
                         "payments.reconcile-channel-statements", "payments.retry-order-confirmation",
-                        "orders.retry-pending"),
+                        "payments.review-statement", "orders.retry-pending"),
                 approvalRequired);
     }
 }

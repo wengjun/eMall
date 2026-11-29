@@ -5,6 +5,8 @@ import com.emall.payment.domain.PaymentLedgerEntry;
 import com.emall.payment.domain.PaymentReconciliationRecord;
 import com.emall.payment.domain.PaymentRefundOrder;
 import com.emall.payment.domain.PaymentRefundStatus;
+import com.emall.payment.domain.StatementWork;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -23,6 +25,9 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     private final ConcurrentMap<Long, String> ledgerReferencesById = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PaymentChannelStatement> statementsByKey = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, PaymentChannelStatement> statementsById = new ConcurrentHashMap<>();
+    private record Schedule(long attempts, Instant due, boolean review) {
+    }
+    private final java.util.Map<Long, Schedule> statementSchedule = new java.util.HashMap<>();
     private final ConcurrentMap<Long, PaymentReconciliationRecord> reconciliationByStatement =
             new ConcurrentHashMap<>();
 
@@ -112,11 +117,14 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     }
 
     @Override
-    public PaymentChannelStatement saveStatementIfAbsent(PaymentChannelStatement statement) {
+    public synchronized PaymentChannelStatement saveStatementIfAbsent(PaymentChannelStatement statement) {
         String key = statement.channelTradeNo() + "|" + statement.statementType();
         PaymentChannelStatement saved = statementsByKey.putIfAbsent(key, statement);
         PaymentChannelStatement result = saved == null ? statement : saved;
         statementsById.putIfAbsent(result.statementId(), result);
+        if (saved == null && !result.reconciled()) {
+            statementSchedule.put(result.statementId(), new Schedule(0, Instant.now(), false));
+        }
         return result;
     }
 
@@ -124,6 +132,49 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     public List<PaymentChannelStatement> findUnreconciledStatements(int limit) {
         return statementsById.values().stream().filter(statement -> !statement.reconciled())
                 .sorted(Comparator.comparing(PaymentChannelStatement::occurredAt)).limit(limit).toList();
+    }
+
+    @Override
+    public synchronized List<StatementWork> dueStatements(int limit) {
+        var now = Instant.now();
+        return statementSchedule.entrySet().stream()
+                .filter(e -> !e.getValue().review() && !e.getValue().due().isAfter(now))
+                .sorted(Comparator.<java.util.Map.Entry<Long, Schedule>, Instant>comparing(e -> e.getValue().due())
+                        .thenComparingLong(e -> e.getKey()))
+                .limit(com.emall.common.persistence.BoundedQuery.limit(limit))
+                .map(e -> new StatementWork(statementsById.get(e.getKey()), e.getValue().attempts())).toList();
+    }
+
+    @Override
+    public synchronized boolean claimStatement(StatementWork work) {
+        long id = work.statement().statementId();
+        var slot = statementSchedule.get(id);
+        var now = Instant.now();
+        if (slot == null || slot.review() || slot.attempts() != work.previousAttempts() || slot.due().isAfter(now)) {
+            return false;
+        }
+        statementSchedule.put(id,
+                new Schedule(work.claimedAttempt(), now.plusSeconds(work.retryDelaySeconds()), false));
+        return true;
+    }
+
+    @Override
+    public synchronized boolean flagFailedStatementForReview(StatementWork work) {
+        long id = work.statement().statementId();
+        var slot = statementSchedule.get(id);
+        if (!work.needsReviewOnFailure() || slot == null || slot.review() || slot.attempts() != work.claimedAttempt()) {
+            return false;
+        }
+        statementSchedule.put(id, new Schedule(slot.attempts(), slot.due(), true));
+        return true;
+    }
+
+    @Override
+    public synchronized Optional<PaymentChannelStatement> findStatementForReview(long statementId, long paymentId) {
+        var slot = statementSchedule.get(statementId);
+        return slot != null && slot.review()
+                ? findUnreconciledStatementById(statementId).filter(row -> row.paymentId() == paymentId)
+                : Optional.empty();
     }
 
     @Override
@@ -138,12 +189,13 @@ public class InMemoryPaymentSettlementRepository implements PaymentSettlementRep
     }
 
     @Override
-    public void markStatementReconciled(long statementId) {
+    public synchronized void markStatementReconciled(long statementId) {
         PaymentChannelStatement statement = statementsById.get(statementId);
         if (statement == null) {
             return;
         }
         PaymentChannelStatement reconciled = statement.markReconciled();
+        statementSchedule.remove(statementId);
         statementsById.put(statementId, reconciled);
         statementsByKey.put(statement.channelTradeNo() + "|" + statement.statementType(), reconciled);
     }
