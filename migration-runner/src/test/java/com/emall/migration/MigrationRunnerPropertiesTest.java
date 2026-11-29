@@ -33,11 +33,11 @@ class MigrationRunnerPropertiesTest {
 
     @Test
     void usesUnsuffixedDatabaseForAnUnshardedService() {
-        MigrationRunnerProperties properties = validProperties("risk");
+        MigrationRunnerProperties properties = validProperties("routing");
 
         assertThat(properties.expandTargets()).singleElement().satisfies(target -> {
-            assertThat(target.database()).isEqualTo("emall_risk");
-            assertThat(target.jdbcUrl()).contains("/emall_risk?");
+            assertThat(target.database()).isEqualTo("emall_routing");
+            assertThat(target.jdbcUrl()).contains("/emall_routing?");
         });
     }
 

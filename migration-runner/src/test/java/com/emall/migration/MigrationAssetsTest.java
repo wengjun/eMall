@@ -33,6 +33,6 @@ class MigrationAssetsTest {
     @Test
     void supportedServiceInventoryMatchesDatabaseModules() {
         assertThat(MigrationRunnerProperties.SUPPORTED_SERVICES).containsExactlyInAnyOrder("routing", "product",
-                "inventory", "order", "payment", "risk");
+                "inventory", "order", "payment");
     }
 }

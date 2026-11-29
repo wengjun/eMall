@@ -66,10 +66,6 @@ spring:
           uri: ${EMALL_PAYMENT_URL:lb://payment}
           predicates:
             - Path=/api/payments/**
-        - id: risk
-          uri: ${EMALL_RISK_URL:lb://risk}
-          predicates:
-            - Path=/api/risk/**
 
 emall:
   gateway:

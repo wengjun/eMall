@@ -77,7 +77,7 @@ jobs:
             exit 1
           fi
           grep -q 'COPY ${MODULE}/src/main/resources/db/migration/' Dockerfile.migration
-          for module in routing product inventory order payment risk; do
+          for module in routing product inventory order payment; do
             test -n "$(find "$module/src/main/resources/db/migration" -maxdepth 1 -name '*.sql' -print -quit)"
           done
 

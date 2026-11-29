@@ -196,7 +196,7 @@ L2 缓存的读路径：
 
 ### Helm 部署
 
-`ops/helm/emall` 是 7 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
+`ops/helm/emall` 是 6 个在线服务的唯一生产部署事实源，覆盖 Argo Rollout、Service、HPA、PDB、探针、资源规格、
 拓扑分散、安全上下文、NetworkPolicy、Gateway API 和统一运行环境变量。`ops/k8s` 只保留不与在线工作负载竞争的
 ExternalSecret、迁移过渡入口和混沌演练。
 

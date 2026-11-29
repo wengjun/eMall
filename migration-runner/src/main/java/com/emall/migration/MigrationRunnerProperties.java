@@ -13,7 +13,7 @@ import org.springframework.util.StringUtils;
 @ConfigurationProperties("emall.migration")
 public class MigrationRunnerProperties {
     public static final List<String> SUPPORTED_SERVICES =
-            List.of("inventory", "order", "payment", "product", "risk", "routing");
+            List.of("inventory", "order", "payment", "product", "routing");
 
     private String service = "";
     private String region = "default";

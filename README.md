@@ -18,7 +18,7 @@
 订单保存成交价，后续改价不追溯已有订单。Kafka 承载异步事件，不代替下单时的库存预占。
 
 默认 Maven profile 是 `trade-core`：五个服务，加 [common](common)、[governance](governance)
-两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。另有 4 个模块按需验证风控、分片、迁移和部署契约。
+两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。另有 3 个支撑模块：`routing` 提供分片权威目录，`migration-runner` 分库迁移，`chaos` 校验部署与故障场景。
 
 ## Windows 11 本地运行
 
@@ -42,7 +42,7 @@ docker compose -f compose.yml logs --tail 100 order payment
 docker compose -f compose.yml down
 ```
 
-鉴权冒烟使用已签发的测试凭据：配置 `EMALL_SMOKE_USER_ID`、`EMALL_SMOKE_SHOPPER_ACCESS_TOKEN` 和有商品及库存操作权限的 `EMALL_SMOKE_SETUP_ACCESS_TOKEN`，再把冒烟参数 `trade-core` 改为 `authenticated`。只在隔离环境使用模拟支付渠道。
+生产身份和风控由外部系统提供；网关不代理注册、登录或档案管理接口。鉴权冒烟使用已签发的测试凭据：配置 `EMALL_SMOKE_USER_ID`、`EMALL_SMOKE_SHOPPER_ACCESS_TOKEN` 和有商品及库存操作权限的 `EMALL_SMOKE_SETUP_ACCESS_TOKEN`，再把冒烟参数 `trade-core` 改为 `authenticated`。只在隔离环境使用模拟支付渠道。
 
 ## 如何验证容量
 
@@ -76,4 +76,4 @@ java -jar loadtest/target/loadtest-0.1.0-SNAPSHOT-all.jar http://127.0.0.1:8080 
 - 核心版单元测试：`mvn test`。含容器集成测试：`mvn "-DskipITs=false" "-Demall.integration.require-docker=true" verify`。
 - 核心版格式化：`mvn formatter:format`。全仓格式化或构建时显式加 `-Pall-modules`。
 - [代码导读](docs/learning/README.md) · [面试题](docs/interview/README.md) · [文档索引](docs/README.md)
-- [模块与验证场景](docs/modules.md) · [扩展拓扑 Helm Chart](ops/helm/emall/README.md)。`-Pall-modules` 仅构建当前 13 个模块。
+- [模块与验证场景](docs/modules.md) · [扩展拓扑 Helm Chart](ops/helm/emall/README.md)。`-Pall-modules` 仅构建当前 12 个模块。

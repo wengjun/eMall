@@ -184,7 +184,6 @@
                 <module>order</module>
                 <module>payment</module>
                 <module>chaos</module>
-                <module>risk</module>
                 <module>migration-runner</module>
                 <module>smoke</module>
                 <module>loadtest</module>

@@ -133,16 +133,3 @@ groups:
         annotations:
           summary: "Shard route Redis fallback rate is high"
           description: "More than 100 route lookups per second are bypassing Redis and reading the directory."
-
-
-  - name: emall-trust-governance
-    interval: 30s
-    rules:
-      - alert: EmallRiskBlockDecisionSpike
-        expr: increase(emall_risk_decisions_total{level="BLOCK"}[5m]) > 1000
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Risk block decisions are spiking"
-          description: "{{ $labels.application }} produced more than 1000 BLOCK decisions in 5 minutes."

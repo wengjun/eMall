@@ -26,7 +26,7 @@ class KubernetesRuntimeManifestIT {
     private static final Path MANIFEST_DIR = REPOSITORY_ROOT.resolve("ops/k8s");
     private static final Path CHART_DIR = REPOSITORY_ROOT.resolve("ops/helm/emall");
     private static final List<String> ONLINE_SERVICES =
-            List.of("gateway", "routing", "product", "inventory", "order", "payment", "risk");
+            List.of("gateway", "routing", "product", "inventory", "order", "payment");
     private static final List<String> MIGRATION_RUNNER_SERVICES =
             ONLINE_SERVICES.stream().filter(service -> !service.equals("gateway")).sorted().toList();
 
@@ -290,7 +290,7 @@ class KubernetesRuntimeManifestIT {
         }
         assertThat(counts.get("order-migration")).contains("EMALL_MIGRATION_DATABASE_SHARD_COUNT, value=8",
                 "EMALL_OUTBOX_TABLE_SHARD_COUNT, value=32");
-        assertThat(counts.get("risk-migration")).contains("EMALL_MIGRATION_DATABASE_SHARD_COUNT, value=1");
+        assertThat(counts.get("routing-migration")).contains("EMALL_MIGRATION_DATABASE_SHARD_COUNT, value=1");
     }
 
     @Test
@@ -377,7 +377,9 @@ class KubernetesRuntimeManifestIT {
     void budgetIncludesUnshardedPoolsAtPeakReplicasDuringRollout() throws Exception {
         var denied = render("--set", "database.shardConnections.sharedBudget=394");
         assertThat(denied.exitCode()).isNotZero();
-        assertThat(denied.output()).contains("combined application pools exceed shared database connection budget");
+        assertThat(denied.output())
+                .contains("combined application pools exceed shared database connection budget: 316 > 315");
+        assertThat(render("--set", "database.shardConnections.sharedBudget=395").exitCode()).isZero();
         var allowed = render("--set", "database.shardConnections.unshardedPoolSize=8");
         assertThat(allowed.exitCode()).as(allowed.output()).isZero();
         var ceilings = new LinkedHashMap<String, Integer>();
@@ -388,7 +390,7 @@ class KubernetesRuntimeManifestIT {
                 continue;
             }
             String name = (String) ((Map<?, ?>) resource.get("metadata")).get("name");
-            if (!Set.of("risk", "routing").contains(name)) {
+            if (!"routing".equals(name)) {
                 continue;
             }
             Map<?, ?> spec = (Map<?, ?>) resource.get("spec");
@@ -405,7 +407,7 @@ class KubernetesRuntimeManifestIT {
                 assertThat(env.get("SPRING_DATASOURCE_HIKARI_MINIMUMIDLE")).isEqualTo("0");
             }
         }
-        assertThat(pools).containsExactlyInAnyOrderEntriesOf(Map.of("risk", 8, "routing", 8));
+        assertThat(pools).containsExactlyInAnyOrderEntriesOf(Map.of("routing", 8));
         pools.forEach((name, size) -> {
             int max = ceilings.get(name);
             String extra = surge.get(name);

@@ -307,6 +307,3 @@ services:
     port: 8086
     tier: transaction
     sharding: true
-  - name: risk
-    port: 8098
-    tier: transaction
