@@ -2,8 +2,7 @@ package com.emall.order.messaging;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.emall.testsupport.DockerIntegrationSupport;
-import com.emall.testsupport.LocalKafka;
+import com.emall.testsupport.KafkaContractBroker;
 import com.emall.testsupport.MySqlContractDatabase;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,7 +24,6 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.testcontainers.kafka.ConfluentKafkaContainer;
 
 class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
     @TempDir
@@ -51,31 +49,11 @@ class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
         verifyCompensationResult();
     }
 
-    static boolean kafkaAvailable() {
-        return nativeKafkaSelected() || DockerIntegrationSupport.isDockerAvailable();
-    }
-
-    private static boolean nativeKafkaSelected() {
-        return !Boolean.getBoolean("emall.integration.require-docker")
-                && !System.getProperty("emall.kafka.home", "").isBlank();
-    }
-
-    @EnabledIf("kafkaAvailable")
+    @EnabledIf(KafkaContractBroker.CONDITION)
     @ParameterizedTest(name = "Kafka group takeover, MySQL commit durable = {0}")
     @ValueSource(booleans = {false, true})
     void brokerRedeliversAfterAbruptExit(boolean committed, @TempDir Path temp) throws Exception {
-        if (nativeKafkaSelected()) {
-            try (var broker = new LocalKafka(Path.of(System.getProperty("emall.kafka.home")),
-                    work.resolve("broker-" + committed))) {
-                broker.start();
-                verifyBrokerTakeover(broker.bootstrapServers(), committed, temp);
-            }
-        } else {
-            try (var broker = new ConfluentKafkaContainer("confluentinc/cp-kafka:7.7.1")) {
-                broker.start();
-                verifyBrokerTakeover(broker.getBootstrapServers(), committed, temp);
-            }
-        }
+        KafkaContractBroker.run(work.resolve("broker-" + committed), url -> verifyBrokerTakeover(url, committed, temp));
     }
 
     private void verifyBrokerTakeover(String bootstrap, boolean committed, Path temp) throws Exception {

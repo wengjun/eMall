@@ -1,6 +1,9 @@
 package com.emall.common.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -10,11 +13,17 @@ import com.emall.common.event.EventTypes;
 import com.emall.common.event.OrderEventPayload;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.OutboxStatus;
+import com.emall.common.metrics.BusinessMetrics;
+import com.emall.common.sharding.DefaultShardRoutingOperations;
+import com.emall.common.sharding.ShardContext;
+import com.emall.common.sharding.ShardRoutingProperties;
 import com.emall.common.task.DistributedTaskLock;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.math.BigDecimal;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.time.Duration;
 import java.time.Instant;
@@ -26,6 +35,91 @@ class OutboxPublisherSupportTest {
     private final KafkaTemplate<String, String> kafkaTemplate = mock(KafkaTemplate.class);
     private final TestOutboxRepository repository = new TestOutboxRepository();
     private final TestPublisher publisher = new TestPublisher(repository, kafkaTemplate);
+
+    @Test
+    void failureClaimingALaterShardDoesNotDiscardEarlierClaims() throws Exception {
+        var storage = mock(OutboxRepository.class);
+        var target = sharded(storage);
+        var event = orderEvent("kept", "70005", 70005L).withAggregateVersion(1);
+        var scanFailed = new java.util.concurrent.CountDownLatch(1);
+        when(storage.claimPublishable(anyString(), any(), any(), anyInt()))
+                .thenAnswer(call -> switch (ShardContext.resolveTableName("outbox_event")) {
+                    case "outbox_event_00" -> List.of(event);
+                    case "outbox_event_07" -> {
+                        scanFailed.countDown();
+                        throw new IllegalStateException("unavailable shard");
+                    }
+                    default -> List.of();
+                });
+        var finished = new ArrayList<String>();
+        when(storage.finishClaim(anyString(), any())).thenAnswer(call -> {
+            var outcome = call.getArgument(1, OutboxEvent.class);
+            finished.add(ShardContext.resolveTableName("outbox_event") + ":" + outcome.status());
+            return true;
+        });
+        var ack = new CompletableFuture<SendResult<String, String>>();
+        when(kafkaTemplate.send(anyString(), anyString(), anyString())).thenReturn(ack);
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var batch = worker.submit(() -> target.publishBatch(16));
+            assertThat(scanFailed.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> batch.get(50, java.util.concurrent.TimeUnit.MILLISECONDS))
+                    .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            ack.complete(null);
+            assertThatThrownBy(() -> batch.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasRootCauseMessage("unavailable shard");
+            assertThat(finished).containsExactly("outbox_event_00:PUBLISHED");
+        } finally {
+            ack.complete(null);
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void immediateRetryReschedulesAndClaimsFromTheSameBoundedShards() {
+        var storage = mock(OutboxRepository.class);
+        var target = sharded(storage);
+        var resumed = new ArrayList<String>();
+        var claimed = new ArrayList<String>();
+        when(storage.rescheduleFailed(any(), anyInt())).thenAnswer(call -> {
+            resumed.add(ShardContext.resolveTableName("outbox_event"));
+            return 0;
+        });
+        when(storage.claimPublishable(anyString(), any(), any(), anyInt())).thenAnswer(call -> {
+            claimed.add(ShardContext.resolveTableName("outbox_event"));
+            return List.of();
+        });
+        assertThat(target.retryFailedNow(16)).isZero();
+        assertThat(resumed).hasSize(8).doesNotHaveDuplicates();
+        assertThat(claimed).containsExactlyElementsOf(resumed);
+    }
+
+    private OutboxPublisherSupport sharded(OutboxRepository storage) {
+        var properties = new ShardRoutingProperties();
+        properties.setEnabled(true);
+        properties.setTables(Map.of("outbox_event", new ShardRoutingProperties.TableRule("outbox_event", 16)));
+        return new OutboxPublisherSupport(storage, kafkaTemplate,
+                new ObjectMapper().registerModule(new JavaTimeModule()), "order", "order-events",
+                mock(DistributedTaskLock.class), BusinessMetrics.noop(), new DefaultShardRoutingOperations(properties),
+                "outbox_event") {
+        };
+    }
+
+    @Test
+    void immediateRetryDoesNotMultiplyItsRecordBudgetAcrossShards() {
+        var storage = mock(OutboxRepository.class);
+        var target = sharded(storage);
+        var resumed = new java.util.concurrent.atomic.AtomicInteger();
+        when(storage.rescheduleFailed(any(), anyInt())).thenAnswer(call -> {
+            int count = call.getArgument(1);
+            resumed.addAndGet(count);
+            return count;
+        });
+        assertThat(target.retryFailedNow(3)).isZero();
+        assertThat(resumed.get()).isEqualTo(3);
+        org.mockito.Mockito.verify(storage, org.mockito.Mockito.times(8)).claimPublishable(anyString(), any(), any(),
+                anyInt());
+    }
 
     @Test
     void shouldMarkEventPublishedAfterKafkaSuccess() {

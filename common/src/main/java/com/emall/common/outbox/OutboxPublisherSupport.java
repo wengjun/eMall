@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ArrayList;
 import org.springframework.kafka.support.SendResult;
@@ -61,21 +62,15 @@ public abstract class OutboxPublisherSupport {
     }
 
     public int publishBatch(int limit) {
-        int boundedLimit = Math.max(1, Math.min(limit, 1000));
-        List<RoutedOutboxEvent> events = claimAcrossShards(boundedLimit);
-        businessMetrics.increment(BusinessMetricNames.OUTBOX_CLAIMED, "service", serviceName, "topic", topic);
-        businessMetrics.recordGauge("emall_outbox_claimed_batch_size", events.size(), "service", serviceName);
-        List<CompletableFuture<Boolean>> futures = events.stream().map(this::publishOne).toList();
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
-        return (int) futures.stream().filter(future -> Boolean.TRUE.equals(future.join())).count();
+        return publishAcrossShards(limit, false);
     }
 
     public int retryFailedNow(int limit) {
-        rescheduleFailedAcrossBoundedShards(Math.max(1, Math.min(limit, 1000)));
-        return publishBatch(limit);
+        return publishAcrossShards(limit, true);
     }
 
-    private int rescheduleFailedAcrossBoundedShards(int limit) {
+    private int publishAcrossShards(int requested, boolean retryFailed) {
+        int limit = Math.max(1, Math.min(requested, 1000));
         List<String> keys = shardRoutingOperations.writablePhysicalKeys(scanLogicalTable);
         int shardCount = keys.size();
         if (shardCount == 0) {
@@ -84,34 +79,52 @@ public abstract class OutboxPublisherSupport {
         int shardsToScan = Math.min(shardCount, 8);
         int perShardLimit = Math.max(1, (int) Math.ceil((double) limit / shardsToScan));
         int rescheduled = 0;
-        for (int offset = 0; offset < shardsToScan && rescheduled < limit; offset++) {
-            int shardIndex = Math.floorMod(nextShard.getAndIncrement(), shardCount);
-            int remaining = limit - rescheduled;
-            rescheduled += shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, keys.get(shardIndex),
-                    () -> outboxRepository.rescheduleFailed(Instant.now(), Math.min(perShardLimit, remaining)), 0);
-        }
-        return rescheduled;
-    }
-
-    private List<RoutedOutboxEvent> claimAcrossShards(int limit) {
-        List<String> keys = shardRoutingOperations.writablePhysicalKeys(scanLogicalTable);
-        int shardCount = keys.size();
-        if (shardCount == 0) {
-            return List.of();
-        }
-        int shardsToScan = Math.min(shardCount, 8);
-        int perShardLimit = Math.max(1, (int) Math.ceil((double) limit / shardsToScan));
-        List<RoutedOutboxEvent> claimed = new ArrayList<>(limit);
-        for (int offset = 0; offset < shardsToScan && claimed.size() < limit; offset++) {
+        List<CompletableFuture<Boolean>> sends = new ArrayList<>(limit);
+        RuntimeException scanFailure = null;
+        for (int offset = 0; offset < shardsToScan && sends.size() < limit; offset++) {
             int shardIndex = Math.floorMod(nextShard.getAndIncrement(), shardCount);
             String key = keys.get(shardIndex);
             String token = UUID.randomUUID().toString();
-            int remaining = Math.min(limit - claimed.size(), perShardLimit);
-            List<OutboxEvent> events = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, key,
-                    () -> outboxRepository.claimPublishable(token, Instant.now(), claimLeaseTtl, remaining), List.of());
-            events.stream().map(event -> new RoutedOutboxEvent(key, token, event)).forEach(claimed::add);
+            int claimLimit = Math.min(limit - sends.size(), perShardLimit);
+            int retryLimit = retryFailed ? Math.min(limit - rescheduled, perShardLimit) : 0;
+            ShardBatch batch;
+            try {
+                batch = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, key, () -> {
+                    int resumed = retryLimit > 0 ? outboxRepository.rescheduleFailed(Instant.now(), retryLimit) : 0;
+                    return new ShardBatch(resumed,
+                            outboxRepository.claimPublishable(token, Instant.now(), claimLeaseTtl, claimLimit));
+                }, ShardBatch.EMPTY);
+            } catch (RuntimeException ex) {
+                scanFailure = ex;
+                break;
+            }
+            rescheduled += batch.rescheduled();
+            // An unavailable later shard must not strand leases already acquired on healthy
+            // ones.
+            for (var event : batch.events()) {
+                try {
+                    sends.add(publishOne(new RoutedOutboxEvent(key, token, event)));
+                } catch (RuntimeException ex) {
+                    sends.add(CompletableFuture.failedFuture(ex));
+                }
+            }
         }
-        return List.copyOf(claimed);
+        businessMetrics.increment(BusinessMetricNames.OUTBOX_CLAIMED, "service", serviceName, "topic", topic);
+        businessMetrics.recordGauge("emall_outbox_claimed_batch_size", sends.size(), "service", serviceName);
+        try {
+            CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).join();
+        } catch (CompletionException ex) {
+            if (scanFailure == null) {
+                throw ex;
+            }
+            if (scanFailure != ex) {
+                scanFailure.addSuppressed(ex);
+            }
+        }
+        if (scanFailure != null) {
+            throw scanFailure;
+        }
+        return (int) sends.stream().filter(future -> Boolean.TRUE.equals(future.join())).count();
     }
 
     private CompletableFuture<Boolean> publishOne(RoutedOutboxEvent routedEvent) {
@@ -170,5 +183,9 @@ public abstract class OutboxPublisherSupport {
     }
 
     private record RoutedOutboxEvent(String key, String token, OutboxEvent event) {
+    }
+
+    private record ShardBatch(int rescheduled, List<OutboxEvent> events) {
+        private static final ShardBatch EMPTY = new ShardBatch(0, List.of());
     }
 }
