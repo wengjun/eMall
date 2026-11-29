@@ -18,7 +18,7 @@
 HTTP 接口返回 `202 Accepted`，不能仅凭响应码认定库存已经预占成功；还要读取返回订单的业务状态。
 Web 与 App 共用这条后端链路，不需要各维护一套下单事务。
 
-登录与账户生命周期由 `identity` 负责，`user` 是档案投影服务，不是第二个账户权威来源。
+生产登录与账户生命周期由外部身份系统负责；本仓库不提供注册或档案服务，也不把客户端传入的用户 ID 当作登录凭据。
 入口鉴权的过滤器和服务内权限检查见[运行配置与验证](runtime-and-verification.md#入口身份与线程模型)。
 
 ## 幂等与分片在哪里生效
@@ -44,14 +44,14 @@ Web 与 App 共用这条后端链路，不需要各维护一套下单事务。
 ## 下单事务的真实边界
 
 继续进入 [OrderCreateWorkflow.create](../../order/src/main/java/com/emall/order/workflow/OrderCreateWorkflow.java)。
-当前 HTTP 下单流程没有用外层 `@Transactional` 包住价格、优惠和库存调用，而是按以下顺序执行：
+当前 HTTP 下单流程没有用外层 `@Transactional` 包住商品报价和库存调用，而是按以下顺序执行：
 
 1. 启动或取得持久化 Saga，使用 Saga 已确定的订单 ID。
-2. 查询价格与促销，校验应付金额并执行风控。
-3. 记录优惠券预占意图，再调用营销服务；记录库存预占意图，再调用库存服务。
-4. 根据资源结果决定订单为 `CREATED` 或 `PENDING_RETRY`，必要时释放已预占优惠券。
-5. 在 `localTransaction.execute("create", ...)` 内保存订单和本地路由记录；只有 `CREATED` 分支写入创建事件。
-6. 本地写入返回后推进 Saga 到 `ORDER_PERSISTED`，再标记完成。
+2. 获取商品报价，以报价小计和购买数量执行下单风控。
+3. 先持久化 `INVENTORY_RESERVING`，再以请求号预占库存。即使调用方收不到回包，恢复任务也知道要处理哪次预占。
+4. 若库存已预占，订单为 `CREATED`；若已释放，为 `CANCELLED`；结果未定则为 `PENDING_RETRY`。
+5. 在 `localTransaction.execute("create", ...)` 内按版本把 Saga 推进到 `ORDER_PERSISTED`，保存含报价快照的订单和路由记录。创建、取消各写对应的 Outbox 事件；待重试不发创建事件。
+6. 提交成功后才把 Saga 标记完成；若进程在这两步之间退出，恢复任务可依据已持久化的订单收尾。
 
 这里有两个边界：远程资源操作不属于订单库的本地写事务，`PENDING_RETRY` 也不等于 `CREATED`。
 库存未成功预占时，不会发布相同的订单创建事件。
@@ -62,7 +62,7 @@ Spring `TransactionTemplate` 执行局部 `Supplier`，配置项 `emall.order.lo
 
 这里要读懂两个 Java/Spring 细节：
 
-- lambda 捕获的数据必须是 final 或 effectively final；工作流用 `finalPromotionQuote` 固定进入本地写入的报价。
+- lambda 捕获的数据必须是 final 或 effectively final；局部变量 `saga` 多次赋值，因此用 `expected` 捕获当前版本，在事务内做条件更新，避免覆盖并发补偿。
 - `TransactionTemplate` 默认传播行为是 `REQUIRED`。无外层事务时创建事务，有外层事务时可能加入已有事务；
   “使用了模板”本身不保证任意调用方都是短事务。缺少事务管理器的直接执行分支也不提供数据库原子性。
 
@@ -79,15 +79,15 @@ Spring `TransactionTemplate` 执行局部 `Supplier`，配置项 `emall.order.lo
 
 | 故障窗口 | 当前代码的处理 |
 | --- | --- |
-| 发起预占后未收到结果 | 补偿前查询预占状态；查询失败或结果不确定，不把资源视为已安全释放 |
+| 发起预占后未收到结果 | 进入补偿时按原预占号和 SKU 请求取消；只有收到匹配的已释放回执，才把库存视为已释放 |
 | 订单已落库，Saga 完成状态未写入 | 恢复或补偿检查订单是否存在，避免直接释放有效订单资源 |
-| 优惠券已被消费或库存已确认 | 不按普通未使用预占盲目释放，保留待处理状态 |
+| 遇到旧版本遗留的用券 Saga 且没有对应的已落库订单 | 转入 `MANUAL_REVIEW`，不尝试调用已经移出的营销服务 |
 | 补偿无法确认 | 保存失败原因及重试信息，达到尝试上限后保留人工处理状态 |
 | 在线请求与恢复任务并发推进 | Saga 仓储按版本条件写入；冲突不能覆盖为旧状态 |
 
 版本条件更新见
 [MybatisPlusOrderSagaRepository](../../order/src/main/java/com/emall/order/saga/MybatisPlusOrderSagaRepository.java)。
-资源查询和释放由各自的 `InventoryClient`、`MarketingClient` 完成，不是跨服务数据库回滚。
+当前预占取消通过 `InventoryClient.cancelReservation` 发起，是一次独立的幂等操作，不是跨服务数据库回滚。
 
 ## 用测试对照阅读
 

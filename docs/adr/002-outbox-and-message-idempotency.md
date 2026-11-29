@@ -4,7 +4,7 @@
 
 ## 背景
 
-订单、库存、支付、搜索、分析和数仓之间依赖异步事件。生产环境中 Kafka 至少一次投递是常态，
+支付成功后，订单需要接收事件并推进确认。Kafka 至少一次投递意味着
 消费者会遇到重复消息、处理失败、进程崩溃和重平衡。如果消费者只靠内存去重，服务重启后会重复处理。
 
 ## 决策
@@ -25,9 +25,9 @@
 
 ## 优点
 
-- 不丢事件，不重复执行业务副作用。
+- 数据库提交后即使发布进程退出，未发送的事件仍可从 Outbox 重试；Kafka 可能重复投递，因此消费记录与本地业务变更必须一起提交。
 - 失败重试和死信状态可观测。
-- search、fulfillment、order、inventory、analytics、data-warehouse 可以复用同一套消费语义。
+- 订单和库存使用相同的去重与失败处理语义，不需要各自维护一套重试状态。
 - 消费者崩溃后可通过 processing lease 平滑恢复。
 
 ## 代价
@@ -38,11 +38,6 @@
 
 ## 落地位置
 
-- `common/src/main/java/com/emall/common/messaging/MessageConsumerTemplate.java`
-- `common/src/main/java/com/emall/common/messaging/MybatisPlusProcessedMessageRepositorySupport.java`
-- `search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java`
-- `fulfillment/src/main/java/com/emall/fulfillment/messaging/OrderEventConsumer.java`
-- `order/src/main/java/com/emall/order/messaging/PaymentEventConsumer.java`
-- `inventory/src/main/java/com/emall/inventory/messaging/OrderFailureEventConsumer.java`
-- `analytics/src/main/java/com/emall/analytics/CoreBusinessEventConsumer.java`
-- `data-warehouse/src/main/java/com/emall/datawarehouse/BusinessEventConsumer.java`
+- [公共消费模板](../../common/src/main/java/com/emall/common/messaging/MessageConsumerTemplate.java)：业务事务、失败记录和重试边界。
+- [消费记录仓储](../../common/src/main/java/com/emall/common/messaging/MybatisPlusProcessedMessageRepositorySupport.java)：通过数据库保存处理状态。
+- [订单的支付事件消费者](../../order/src/main/java/com/emall/order/messaging/PaymentEventConsumer.java)与[库存的订单失败事件消费者](../../inventory/src/main/java/com/emall/inventory/messaging/OrderFailureEventConsumer.java)：两个业务域如何使用同一模板。

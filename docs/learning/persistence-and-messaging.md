@@ -95,7 +95,7 @@ Kafka 已接收消息、数据库尚未记录成功时进程退出，仍可能�
 消费业务事务和独立失败记录事务都使用 `emall.order.local-transaction-timeout-seconds` 的预算，默认 3 秒，范围 1～30 秒；
 不能指望加入已有事务的内层 `REQUIRED` 模板重新设置外层超时。
 
-`OrderCompensationJob` 随后在事务外确认库存和优惠券，再用短事务写入 `PAID` 和 Outbox。
+`OrderCompensationJob` 随后重试待确认订单：库存确认在订单库事务之外执行，成功后再用短事务写入 `PAID` 和 Outbox。
 任务中断或下游不可用时，待确认状态保留，后续任务可以继续处理；下游确认接口仍需幂等。
 支付和取消都必须先通过条件更新确定处理方向，CAS 同时比较状态和待重试原因，防止旧任务覆盖新方向。
 `pay`、`cancel`、`retryPending` 等编排入口还会拒绝已有数据库事务，不能仅靠缺少 `@Transactional` 推断事务边界。

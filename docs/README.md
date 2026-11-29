@@ -1,27 +1,28 @@
 # 文档索引
 
-[项目首页](../README.md) | [项目代码导读](learning/README.md) | [运维配置索引](../ops/README.md)
+[项目首页](../README.md)
 
-本文是项目文档入口。建议先从架构、深度设计、模块清单和生产检查清单读起，再看运维、测试、数据和安全文档。
+第一次阅读建议按“有哪些模块 → 一笔交易怎么走 → 出错后如何恢复”的顺序读前三篇。要实际启动和下单，从项目首页开始。
 
 ## 建议先读
 
+- [模块清单](modules.md)：当前有哪些 Maven 模块，哪些是在线服务、部署任务或工具，各构建 profile 包含什么。
 - [架构设计](architecture.md)：系统目标、分层、服务边界、交易链路和一致性策略。
-- [设计深度说明](design-deep-dive.md)：设计思路、数据流图、关键技术细节、竞品对比和面试讲法。
+- [设计深度说明](design-deep-dive.md)：交易数据流、设计取舍，以及支付消费者退出后如何安全接管的面试案例。
+
+## 学习与开发
+
 - [项目代码导读](learning/README.md)：真实源码中的下单恢复、持久化消息和运行验证，不重复基础教学。
 - [按分类学习 Java 技术栈](interview/README.md)：Java、JVM、Spring 和中间件接入原理，独立于项目代码导读。
-- [国内互联网技术栈适配](domestic-stack.md)：Sentinel、MyBatis-Plus、Nacos、Dubbo 和 ELK 的接入说明。
+- [国内互联网技术栈适配](domestic-stack.md)：Sentinel、MyBatis-Plus、Nacos、Dubbo 和 ELK 的接入，以及分库分表和缓存的生产配置。
 - [持久层规范](persistence-conventions.md)：MyBatis-Plus、强类型 Mapper、审计字段、乐观锁和 SQL 约定。
 - [Web/App 下单 API 契约](api/web-app-checkout.openapi.yml)：浏览器和手机 App 统一下单接口、请求头、请求体和响应结构。
-- [容量验证说明](capacity-verification.md)：分布式 Java 压测、背压、流式直方图、证据门禁和单 Cell 容量模型。
-- [国内生产扩展说明](domestic-stack.md#生产扩展基线)：分库分表、多级缓存、Redis Cluster 和 Helm 部署基线。
-- [模块清单](modules.md)：所有 Maven 模块、职责分组和构建 profile。
-- [生产检查清单](production-checklist.md)：上线前需要检查的核心事项。
-- [架构问题验收索引](architecture-review-issues.md)：原有 13 个 P0/P1 问题在当前交易核心版的复验状态。
-
-## 构建和验证
+## 测试与验收
 
 - [集成测试](integration-testing.md)：生产级集成测试清单、执行方式和环境开关。
+- [容量验证说明](capacity-verification.md)：分布式 Java 压测、背压、流式直方图和单 Cell 容量模型。
+- [生产检查清单](production-checklist.md)：上线前需要检查的核心事项。
+- [架构问题验收索引](architecture-review-issues.md)：原有 13 个 P0/P1 问题在当前交易核心版的复验状态。
 
 ## 运维
 
@@ -42,11 +43,10 @@
 
 ## 部署资产
 
-- [生产部署 Chart](../ops/helm/emall/README.md)：9 个扩展拓扑在线服务的唯一 Kubernetes 部署事实源。
+- [生产部署 Chart](../ops/helm/emall/README.md)：Kubernetes 部署、必需的外部依赖和发布校验。
 - [Kubernetes 辅助资产](../ops/k8s/README.md)：ExternalSecret、迁移过渡入口和混沌演练边界。
 - [运维配置索引](../ops/README.md)：本地运行和部署配置地图。
-- `../compose.yml`：本地运行拓扑。
-- `../ops/**`：Kubernetes、可观测、发布、混沌、MySQL 和压测基线。
+- [Docker Compose](../compose.yml)：本地交易拓扑和端口绑定。
 
 ## 历史记录
 
