@@ -146,7 +146,7 @@ public class ShardRoutingAutoConfiguration {
         routedDataSource.setLenientFallback(false);
         routedDataSource.manage(managedDataSources);
         routedDataSource.afterPropertiesSet();
-        ShardConnectionPoolMetrics.bind(meterRegistry, managedDataSources, allocations);
+        ShardConnectionPoolMetrics.bind(meterRegistry, routedDataSource, allocations);
         return new ManagedLazyRoutingDataSource(routedDataSource);
     }
 

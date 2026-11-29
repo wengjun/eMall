@@ -1,14 +1,17 @@
 package com.emall.common.sharding;
 
 import java.util.List;
-import javax.sql.DataSource;
 import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 
 public class RoutedDataSource extends AbstractRoutingDataSource implements AutoCloseable {
-    private List<? extends DataSource> managedDataSources = List.of();
+    private List<LazyShardDataSource> managedDataSources = List.of();
 
-    void manage(List<? extends DataSource> dataSources) {
+    void manage(List<LazyShardDataSource> dataSources) {
         this.managedDataSources = List.copyOf(dataSources);
+    }
+
+    List<LazyShardDataSource> managedPools() {
+        return managedDataSources;
     }
 
     @Override
@@ -19,16 +22,14 @@ public class RoutedDataSource extends AbstractRoutingDataSource implements AutoC
     @Override
     public void close() throws Exception {
         Exception failure = null;
-        for (DataSource dataSource : managedDataSources) {
-            if (dataSource instanceof AutoCloseable closeable) {
-                try {
-                    closeable.close();
-                } catch (Exception exception) {
-                    if (failure == null) {
-                        failure = exception;
-                    } else {
-                        failure.addSuppressed(exception);
-                    }
+        for (var dataSource : managedDataSources) {
+            try {
+                dataSource.close();
+            } catch (Exception exception) {
+                if (failure == null) {
+                    failure = exception;
+                } else {
+                    failure.addSuppressed(exception);
                 }
             }
         }
