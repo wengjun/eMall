@@ -38,7 +38,7 @@ public interface InventoryRepository {
 
     Optional<InventoryBucket> findReservableBucket(long skuId, int quantity);
 
-    boolean reserveItem(long skuId, int quantity);
+    boolean reserveItem(long skuId, int quantity, InventoryMode expectedMode);
 
     boolean confirmItem(long skuId, int quantity);
 

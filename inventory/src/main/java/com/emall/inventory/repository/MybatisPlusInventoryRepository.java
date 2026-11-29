@@ -66,13 +66,8 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
 
     @Override
     public InventoryItem ensureItem(long skuId) {
-        InventoryItem item = new InventoryItem(skuId, 0, 0, 0, Instant.now());
-        try {
-            itemMapper.insert(toItemEntity(item));
-            return item;
-        } catch (DuplicateKeyException ex) {
-            return findItem(skuId).orElseThrow(() -> new IllegalStateException("inventory item disappeared", ex));
-        }
+        itemMapper.createEmptyIfMissing(skuId);
+        return findItemForUpdate(skuId).orElseThrow(() -> new IllegalStateException("inventory item creation failed"));
     }
 
     @Override
@@ -161,11 +156,11 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
     }
 
     @Override
-    public boolean reserveItem(long skuId, int quantity) {
+    public boolean reserveItem(long skuId, int quantity, InventoryMode expectedMode) {
         return itemMapper.update(null,
                 new UpdateWrapper<InventoryItemEntity>().setSql("reserved = reserved + {0}", quantity)
                         .setSql("version = version + 1").set("updated_at", LocalDateTime.now(ZoneOffset.UTC))
-                        .eq("sku_id", skuId).eq("inventory_mode", InventoryMode.SINGLE_ROW.name())
+                        .eq("sku_id", skuId).eq("inventory_mode", expectedMode.name())
                         .apply("total - reserved - sold >= {0}", quantity)) == 1;
     }
 

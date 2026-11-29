@@ -25,6 +25,35 @@ class InventoryServiceTest {
             new InventoryService(inventoryRepository, outboxRepository, new SnowflakeIdGenerator(2));
 
     @Test
+    void baseStockReleasedAfterCutoverCanBeSoldAgain() {
+        InventoryCutoverContract.verify(inventoryService, inventoryRepository, 9701);
+    }
+
+    @Test
+    void repeatedBaseWriteMissesReturnRetryableBusyWithoutRecordingARejection() {
+        var repository = org.mockito.Mockito.spy(inventoryRepository);
+        var service = new InventoryService(repository, outboxRepository, new SnowflakeIdGenerator(2));
+        service.addStock("retry-seed", 9703, 4);
+        org.mockito.Mockito.doReturn(false).when(repository).reserveItem(9703, 2, InventoryMode.SINGLE_ROW);
+        assertThatThrownBy(() -> service.reserve("retry-hold", 9703, 2)).isInstanceOfSatisfying(
+                com.emall.common.exception.BusinessException.class,
+                e -> assertThat(e.errorCode()).isEqualTo(com.emall.common.api.ErrorCode.SYSTEM_BUSY));
+        org.mockito.Mockito.verify(repository, org.mockito.Mockito.times(2)).reserveItem(9703, 2,
+                InventoryMode.SINGLE_ROW);
+        assertThat(repository.findReservation("retry-hold")).isEmpty();
+        assertThat(service.get(9703).available()).isEqualTo(4);
+    }
+
+    @Test
+    void invalidReservationQuantityDoesNotChangeInventory() {
+        inventoryService.addStock("seed", 9702, 1);
+        assertThatThrownBy(() -> inventoryService.reserve("invalid", 9702, -1))
+                .isInstanceOf(com.emall.common.exception.BusinessException.class);
+        assertThat(inventoryRepository.findReservation("invalid")).isEmpty();
+        assertThat(inventoryService.get(9702).available()).isOne();
+    }
+
+    @Test
     void durableCancellationBeforeOrAfterReservationPreventsReplay() {
         inventoryService.addStock("seed", 30001, 8);
         assertThat(inventoryService.cancelReservation("late", 30001).cancellationFence()).isTrue();

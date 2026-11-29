@@ -134,10 +134,10 @@ public class InMemoryInventoryRepository implements InventoryRepository {
     }
 
     @Override
-    public boolean reserveItem(long skuId, int quantity) {
+    public boolean reserveItem(long skuId, int quantity, InventoryMode expectedMode) {
         AtomicFlag updated = new AtomicFlag();
         items.computeIfPresent(skuId, (key, item) -> {
-            if (item.mode() != InventoryMode.SINGLE_ROW || item.available() < quantity) {
+            if (item.mode() != expectedMode || item.available() < quantity) {
                 return item;
             }
             updated.mark();

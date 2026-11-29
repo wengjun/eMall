@@ -100,13 +100,29 @@ public class InventoryService {
         return shardRoutingOperations.executeRead("inventory_item", skuId, () -> getInShard(skuId));
     }
 
+    private static final class StaleStockSnapshot extends BusinessException {
+        private StaleStockSnapshot() {
+            super(ErrorCode.SYSTEM_BUSY, "stock changed during a conditional write; retry the same request");
+        }
+    }
+
+    private <T> T writeAgainstStock(long skuId, String reservationId, Supplier<T> action) {
+        try {
+            return write(skuId, reservationId, action);
+        } catch (StaleStockSnapshot changed) {
+            // A guarded write affected no rows. Reacquire placement and start a fresh
+            // InnoDB snapshot.
+            return write(skuId, reservationId, action);
+        }
+    }
+
     public InventoryItem addStock(String requestId, long skuId, int quantity) {
         if (requestId == null || requestId.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "stock requestId must not be blank");
         }
         IdempotencyKey key = IdempotencyKey.of("inventory-stock", String.valueOf(skuId), requestId, "add");
         String requestDigest = idempotencyService.digest("skuId=" + skuId + ",quantity=" + quantity);
-        return write(skuId, null,
+        return writeAgainstStock(skuId, null,
                 () -> IdempotencyExecutor.execute(idempotencyService, key, "InventoryStock", String.valueOf(skuId),
                         requestDigest, () -> addStockOnce(requestId, skuId, quantity), ignored -> getInShard(skuId),
                         item -> idempotencyService.digest("skuId=" + item.skuId() + ",total=" + item.total())));
@@ -116,16 +132,20 @@ public class InventoryService {
         if (quantity <= 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "stock quantity must be positive");
         }
-        InventoryItem item = inventoryRepository.ensureItem(skuId);
-        if (item.mode() == InventoryMode.SINGLE_ROW
-                && inventoryRepository.addItemStock(skuId, quantity, InventoryMode.SINGLE_ROW)) {
+        InventoryItem item = inventoryRepository.findItem(skuId).orElseGet(() -> {
+            var created = inventoryRepository.ensureItem(skuId);
+            if (created.mode() == InventoryMode.BUCKETED) {
+                throw new StaleStockSnapshot();
+            }
+            return created;
+        });
+        if (item.mode() == InventoryMode.SINGLE_ROW) {
+            if (!inventoryRepository.addItemStock(skuId, quantity, InventoryMode.SINGLE_ROW)) {
+                throw new StaleStockSnapshot();
+            }
             appendStockLedger("stock:" + skuId + ":" + requestId, skuId, requestId,
                     InventoryLedgerOperation.STOCK_ADDED, null, quantity, 0, 0);
             return getInShard(skuId);
-        }
-        item = requireItem(skuId);
-        if (item.mode() != InventoryMode.BUCKETED) {
-            throw new BusinessException(ErrorCode.CONFLICT, "inventory mode changed during stock update");
         }
         List<InventoryBucket> buckets = inventoryRepository.findBuckets(skuId);
         if (buckets.isEmpty()) {
@@ -194,7 +214,7 @@ public class InventoryService {
         }
         IdempotencyKey key = IdempotencyKey.of("inventory", String.valueOf(skuId), requestId, "reserve");
         String requestDigest = idempotencyService.digest("skuId=" + skuId + ",quantity=" + quantity);
-        return write(skuId, requestId,
+        return writeAgainstStock(skuId, requestId,
                 () -> IdempotencyExecutor.execute(idempotencyService, key, "InventoryReservation",
                         String.valueOf(skuId), requestDigest,
                         () -> inventoryRepository.mutateReservation(requestId,
@@ -308,10 +328,16 @@ public class InventoryService {
 
     private InventoryReservation reserveOnce(String requestId, long skuId, int quantity) {
         InventoryItem item = requireItem(skuId);
-        if (item.mode() == InventoryMode.BUCKETED) {
-            return reserveBucket(requestId, skuId, quantity);
-        }
-        if (item.available() < quantity || !inventoryRepository.reserveItem(skuId, quantity)) {
+        // Pre-cutover reservations release into the base stripe even after buckets are
+        // active.
+        boolean enoughInBase = item.available() >= quantity;
+        if (!enoughInBase || !inventoryRepository.reserveItem(skuId, quantity, item.mode())) {
+            if (item.mode() == InventoryMode.BUCKETED) {
+                return reserveBucket(requestId, skuId, quantity);
+            }
+            if (enoughInBase) {
+                throw new StaleStockSnapshot();
+            }
             businessMetrics.increment(BusinessMetricNames.INVENTORY_REJECTED, "reason", "insufficient_stock");
             return inventoryRepository
                     .saveReservation(InventoryReservation.rejected(requestId, skuId, quantity, "INSUFFICIENT_STOCK"));
