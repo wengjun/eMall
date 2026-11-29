@@ -12,6 +12,8 @@ import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
 import com.emall.common.id.SnowflakeIdGenerator;
 import com.emall.common.idempotency.IdempotencyService;
 import com.emall.common.idempotency.InMemoryIdempotencyRepository;
@@ -21,10 +23,14 @@ import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.emall.common.trust.IdentityAccessGuard;
 import com.emall.common.trust.RiskGuard;
+import com.emall.common.web.OutboundHttpClientFactory;
+import com.emall.common.web.OutboundHttpClientProperties;
 import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.payment.channel.ChannelOperationStatus;
 import com.emall.payment.channel.ChannelPaymentResult;
+import com.emall.payment.channel.HttpPaymentChannelClient;
 import com.emall.payment.channel.PaymentChannelClient;
+import com.emall.payment.channel.PaymentChannelProperties;
 import com.emall.payment.domain.PaymentStatus;
 import com.emall.payment.domain.PaymentChannelStatement;
 import com.emall.payment.domain.StatementType;
@@ -44,10 +50,17 @@ import com.emall.payment.repository.PaymentChannelStatementMapper;
 import com.emall.payment.repository.PaymentReconciliationRecordMapper;
 import com.emall.payment.security.PaymentCallbackReplayGuard;
 import com.emall.payment.security.PaymentCallbackVerifier;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -58,6 +71,77 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 abstract class PaymentIntentDatabaseContract {
     protected abstract DataSource database();
+
+    @Test
+    void acceptedHttpChargesTimeOutWithoutHoldingTheOnlyConnectionAndRecoverByLookup() throws Exception {
+        long firstOrder = 9511;
+        long secondOrder = 9512;
+        var orderIds = List.of(firstOrder, secondOrder);
+        var amount = new BigDecimal("12.34");
+        var orders = mock(OrderClient.class);
+        for (long orderId : orderIds) {
+            when(orders.paymentSnapshot(orderId))
+                    .thenReturn(new OrderPaymentSnapshot(orderId, 711, amount, "CNY", "CREATED"));
+        }
+        var poolConfig = new HikariConfig();
+        poolConfig.setDataSource(database());
+        poolConfig.setMaximumPoolSize(1);
+        poolConfig.setConnectionTimeout(1500);
+        var http = new OutboundHttpClientProperties();
+        http.setReadTimeout(Duration.ofSeconds(25));
+        http.setTotalTimeout(Duration.ofSeconds(25));
+        http.setBulkheadMaxConcurrent(2);
+        try (var db = new HikariDataSource(poolConfig);
+                var downstream = new StalledPaymentChannel(firstOrder);
+                var clients = new OutboundHttpClientFactory(http)) {
+            var channelConfig = new PaymentChannelProperties();
+            channelConfig.setBaseUrl(downstream.url());
+            channelConfig.setTimeout(Duration.ofSeconds(5));
+            var channel = new HttpPaymentChannelClient(clients, channelConfig);
+            var original = service(db, channel, orders);
+            var sql = new JdbcTemplate(db);
+            var callers = Executors.newFixedThreadPool(2);
+            try {
+                var pending = new ArrayList<Future<?>>();
+                for (long orderId : orderIds) {
+                    pending.add(callers.submit(() -> original.create("slow-" + orderId, orderId, 711, amount, "test")));
+                }
+                assertThat(downstream.awaitBoth(Duration.ofSeconds(10))).as("Both POST requests accepted").isTrue();
+                assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
+                assertThat(sql.queryForList("SELECT status FROM payment_order WHERE order_id IN (?,?)", String.class,
+                        firstOrder, secondOrder)).containsExactly("INITIATING", "INITIATING");
+                assertThat(pending).noneMatch(Future::isDone);
+                for (var call : pending) {
+                    assertThatThrownBy(() -> call.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                            .cause().isInstanceOfSatisfying(BusinessException.class,
+                                    error -> assertThat(error.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));
+                }
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_ledger_entry WHERE order_id IN (?,?)",
+                        Integer.class, firstOrder, secondOrder)).isZero();
+                var restarted = service(db, channel, orders);
+                var backlog =
+                        restarted.findInitiating(100).stream().filter(p -> orderIds.contains(p.orderId())).toList();
+                assertThat(backlog).hasSize(2);
+                for (var intent : backlog) {
+                    assertThat(restarted.recoverIntent(intent).status()).isEqualTo(PaymentStatus.SUCCEEDED);
+                    assertThat(restarted.recoverIntent(intent).status()).isEqualTo(PaymentStatus.SUCCEEDED);
+                    assertThat(sql.queryForList("SELECT direction FROM payment_ledger_entry WHERE payment_id=?",
+                            String.class, intent.paymentId())).containsExactlyInAnyOrder("DEBIT", "CREDIT");
+                    assertThat(sql.queryForList("SELECT amount FROM payment_ledger_entry WHERE payment_id=?",
+                            BigDecimal.class, intent.paymentId()))
+                            .allSatisfy(value -> assertThat(value).isEqualByComparingTo(amount));
+                }
+                assertThat(downstream.postCount()).isEqualTo(2);
+                assertThat(downstream.lookupCount()).isEqualTo(2);
+                assertThat(restarted.findInitiating(100)).noneMatch(p -> orderIds.contains(p.orderId()));
+            } finally {
+                callers.shutdownNow();
+                sql.update("DELETE FROM payment_ledger_entry WHERE order_id IN (?,?)", firstOrder, secondOrder);
+                sql.update("DELETE FROM payment_route_index WHERE order_id IN (?,?)", firstOrder, secondOrder);
+                sql.update("DELETE FROM payment_order WHERE order_id IN (?,?)", firstOrder, secondOrder);
+            }
+        }
+    }
 
     @Test
     void ledgerReplayVerifiesThePostingAndConflictsRollBackTheOtherLeg() throws Exception {
