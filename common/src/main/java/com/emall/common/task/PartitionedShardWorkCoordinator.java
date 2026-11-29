@@ -67,12 +67,18 @@ public class PartitionedShardWorkCoordinator implements AutoCloseable {
             return 0;
         }
         int partitionsToVisit = Math.min(partitionCount, maxPartitions);
-        int start = Math.floorMod(
-                taskCursors.computeIfAbsent(taskName, ignored -> new AtomicInteger()).getAndAdd(partitionsToVisit),
-                partitionCount);
+        AtomicInteger cursor = taskCursors.computeIfAbsent(taskName, ignored -> new AtomicInteger());
+        var visited = new java.util.HashSet<Integer>();
         int processed = 0;
         for (int offset = 0; offset < partitionsToVisit; offset++) {
-            int partition = Math.floorMod(start + offset, partitionCount);
+            // Advance only for a slot we attempt. A failed shard must not skip the rest of
+            // its page.
+            int previous =
+                    cursor.getAndUpdate(current -> (Math.floorMod(current, partitionCount) + 1) % partitionCount);
+            int partition = Math.floorMod(previous, partitionCount);
+            if (!visited.add(partition)) {
+                break;
+            }
             processed += executePartition(taskName, logicalTable,
                     keys == null ? Integer.toString(partition) : keys.get(partition), partition, leaseTtl, task);
         }

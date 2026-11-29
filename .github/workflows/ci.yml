@@ -67,7 +67,9 @@ jobs:
       - name: Run all unit and integration tests with coverage gates
         env:
           EMALL_INTEGRATION_REQUIRE_HELM: "true"
-        run: mvn -B -Pall-modules -DskipITs=false -Demall.integration.require-docker=true verify
+        run: >-
+          mvn -B -Pall-modules -DskipITs=false -Demall.integration.require-docker=true
+          -Demall.integration.large-shard-drill=true verify
       - name: Verify immutable migration assets
         run: |
           if jar tf migration-runner/target/migration-runner-0.1.0-SNAPSHOT.jar | grep -q '^BOOT-INF/classes/migrations/'; then

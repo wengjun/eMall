@@ -14,6 +14,66 @@ import org.junit.jupiter.api.Test;
 
 class PartitionedShardWorkCoordinatorTest {
     @Test
+    void overlappingInvocationsDoNotRepeatAPartitionWithinOnePage() throws Exception {
+        var firstEntered = new java.util.concurrent.CountDownLatch(1);
+        var finish = new java.util.concurrent.CountDownLatch(1);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        var visited = new ArrayList<Integer>();
+        try (var coordinator =
+                new PartitionedShardWorkCoordinator(new RecordingShardRouting(2), new RecordingTaskLock(true))) {
+            var first = executor.submit(
+                    () -> coordinator.executeLogicalPartitions("shared", 2, 2, Duration.ofSeconds(10), lease -> {
+                        visited.add(lease.shardIndex());
+                        firstEntered.countDown();
+                        try {
+                            assertThat(finish.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        }
+                        return 1;
+                    }));
+            assertThat(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(coordinator.executeLogicalPartitions("shared", 2, 1, Duration.ofSeconds(10), lease -> {
+                assertThat(lease.shardIndex()).isOne();
+                return 1;
+            })).isOne();
+            finish.countDown();
+            assertThat(first.get(5, java.util.concurrent.TimeUnit.SECONDS)).isOne();
+            assertThat(visited).containsExactly(0);
+        } finally {
+            finish.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void aPersistentlyUnavailableFirstPartitionCannotStarveTheRestOfItsPage() {
+        var routing = new RecordingShardRouting(16);
+        try (var coordinator = new PartitionedShardWorkCoordinator(routing, new RecordingTaskLock(true))) {
+            var successes = new java.util.HashSet<Integer>();
+            PartitionedShardWorkCoordinator.ShardPartitionTask action = lease -> {
+                if (lease.shardIndex() == 0) {
+                    throw new IllegalStateException("unavailable partition");
+                }
+                successes.add(lease.shardIndex());
+                return 1;
+            };
+            for (int cycle = 0; cycle < 4; cycle++) {
+                int previousVisits = routing.visitedShards.size();
+                try {
+                    coordinator.execute("drain", "pending", 8, Duration.ofSeconds(3), action);
+                } catch (IllegalStateException failure) {
+                    assertThat(failure).hasMessage("unavailable partition");
+                }
+                assertThat(routing.visitedShards.size() - previousVisits).isBetween(1, 8);
+            }
+            assertThat(successes)
+                    .containsExactlyInAnyOrderElementsOf(java.util.stream.IntStream.range(1, 16).boxed().toList());
+        }
+    }
+
+    @Test
     void shouldVisitOnlyTheBoundedRoundRobinPartitions() {
         RecordingShardRouting routing = new RecordingShardRouting(1_024);
         RecordingTaskLock lock = new RecordingTaskLock(true);

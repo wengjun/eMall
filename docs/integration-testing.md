@@ -16,6 +16,9 @@
 ## 当前覆盖
 
 - `common`：MySQL 事务、Kafka Outbox/DLT、Redis 原语、Snowflake worker 租约、分片路由与路由索引。
+  `ShardBacklogMySqlIT` 默认建 2 个库、每库 8 张表；完整 CI 使用 16 个库、每库 64 张表。
+  它只操作扩展创建的临时 MySQL，先在租约持有期间强制终止子 JVM，再用两个 Worker 处理积压。
+  一张表不可用期间，健康表仍须全部完成；恢复后逐表核实仅提交一次。日志另报空载及恢复期间的本地点查 P99。
 - `order`：支付消费意图与消费记录原子提交、失败回滚、重启补偿、下游事务边界、支付取消竞争、订单与 Outbox 原子更新。
   `PaymentEventConsumerTransactionIT` 在 H2 上运行；`PaymentEventConsumerMySqlIT` 使用 MySQL 8.4 和生产 Flyway
   迁移运行同一组事务契约。后者还可启动真实 Kafka，在 MySQL 提交前后各终止一次独立消费者进程，
@@ -82,6 +85,16 @@ docker compose -p emall-loss-it -f compose.yml -f ops/test/reservation-response-
 - CI 使用 `-Demall.integration.require-docker=true` 执行完整验证；Docker 不可用时必须失败，不能静默跳过基础设施测试。
 
 ## 本地限制
+
+单独复现 1024 分表演练（有 Docker 时无需本地 MySQL 路径）：
+
+```powershell
+mvn -pl common -am "-DskipITs=false" "-Dit.test=ShardBacklogMySqlIT" "-Dfailsafe.failIfNoSpecifiedTests=false" `
+  "-Demall.integration.large-shard-drill=true" "-Demall.mysql.home=D:\tools\mysql-8.4.4-winx64" verify
+```
+
+校验测试未跳过，且 `Backlog drill` 日志明确为 1024 个目标。16 个业务库在同一 MySQL 实例上，
+点查不经过网关；不能把这个延迟当作线上接口 SLO，也不能推算多机容量。
 
 用户注销的容器和原生测试共用 `DeletionBrokerContract`。没有 Docker 时，可将 Kafka 3.7.1 二进制发行包和 MySQL 8.4.4 解压到本地目录，
 校验发行包摘要后执行（以下是 PowerShell）。路径指向发行包根目录，不是数据目录或已有服务的地址：

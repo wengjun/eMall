@@ -71,7 +71,7 @@ abstract class TaskLeaseDatabaseContract {
         return lock.tryLock(name, ttl);
     }
 
-    private DistributedTaskLock worker(DataSource db) throws Exception {
+    static DistributedTaskLock worker(DataSource db) throws Exception {
         var config = new MybatisConfiguration();
         config.addMapper(ScheduledTaskLockMapper.class);
         var factory = new MybatisSqlSessionFactoryBean();
