@@ -65,6 +65,12 @@ public class ShardRouteService implements ShardRouteDirectory {
     private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
             boolean requireAbsent) {
         validate(namespace, lookupHash);
+        if ("user-mobile".equals(namespace)) {
+            if (mobileOwnerErased(shardKey)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "erased account cannot acquire a mobile route");
+            }
+            unique = true;
+        }
         Instant normalizedExpiration = databasePrecision(expiresAt);
         String routeId = routeId(namespace, lookupHash);
         for (int attempt = 0; attempt < MAXIMUM_CAS_ATTEMPTS; attempt++) {
@@ -104,6 +110,9 @@ public class ShardRouteService implements ShardRouteDirectory {
         if (expected.version() <= 0 || expected.createdAt() == null || expected.updatedAt() == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "route revision is required");
         }
+        if ("user-mobile".equals(expected.namespace()) && mobileOwnerErased(expected.shardKey())) {
+            return Optional.empty();
+        }
         Instant now = databasePrecision(clock.instant());
         Instant expiration = databasePrecision(expiresAt);
         long version = Math.incrementExact(expected.version());
@@ -140,12 +149,20 @@ public class ShardRouteService implements ShardRouteDirectory {
     @Override
     public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
         validate("user-mobile", lookupHash);
+        mapper.revokeMobileOwner(erasedUserId);
         var now = databaseTime(databasePrecision(clock.instant()));
         return mapper.update(null,
                 new UpdateWrapper<ShardRouteEntity>()
                         .setSql("expires_at = created_at, route_version = route_version + 1").set("updated_at", now)
                         .eq("route_id", routeId("user-mobile", lookupHash)).eq("shard_key", erasedUserId)
                         .and(active -> active.isNull("expires_at").or().gt("expires_at", now))) == 1;
+    }
+
+    private boolean mobileOwnerErased(long owner) {
+        // Create or lock the same row that erasure revokes, even before the first
+        // grant.
+        mapper.lockMobileOwner(owner);
+        return mapper.mobileOwnerErased(owner);
     }
 
     @Transactional(readOnly = true)

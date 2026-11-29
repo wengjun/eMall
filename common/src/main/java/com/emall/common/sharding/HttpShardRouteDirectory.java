@@ -124,12 +124,14 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
     public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
         try {
             var response = maintenance.post()
-                    .uri("/internal/shard-routes/user-mobile/{hash}/release?owner={owner}", lookupHash, erasedUserId)
-                    .retrieve().body(BooleanResponse.class);
-            if (response == null || !response.success() || response.data() == null) {
-                throw new IllegalStateException("mobile release was not acknowledged");
+                    .uri("/internal/shard-routes/user-mobile/{hash}/revoke?owner={owner}", lookupHash, erasedUserId)
+                    .retrieve().body(MobileRevocationResponse.class);
+            var receipt = response == null || !response.success() ? null : response.data();
+            if (receipt == null || receipt.owner() == null || receipt.owner() != erasedUserId
+                    || !lookupHash.equals(receipt.lookupHash()) || receipt.released() == null) {
+                throw new IllegalStateException("mobile owner revocation was not acknowledged");
             }
-            return response.data();
+            return receipt.released();
         } catch (RuntimeException ex) {
             throw unavailable(ex);
         }
@@ -188,6 +190,12 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
     }
 
     private record BooleanResponse(boolean success, String code, String message, Boolean data, Instant timestamp) {
+    }
+
+    public record MobileRevocationReceipt(Long owner, String lookupHash, Boolean released) {
+    }
+
+    private record MobileRevocationResponse(boolean success, MobileRevocationReceipt data) {
     }
 
     private record PageResponse(boolean success, String code, String message, ShardRoutePage data, Instant timestamp) {

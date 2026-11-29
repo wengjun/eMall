@@ -35,6 +35,8 @@ final class MobileReleaseContract {
         String mobile = "15500007901";
         String binding = ShardRouteIndex.lookupHash("identity-binding-v1:" + mobile);
         int old = 7901;
+        String other = "15500007904";
+        routes.bindUnique("user-mobile", other, old);
         var user = tx.execute(status -> service.register(old, mobile, "original"));
         tx.executeWithoutResult(status -> {
             service.prepareDeletionAcknowledgement(old, mobile, binding);
@@ -81,9 +83,16 @@ final class MobileReleaseContract {
             job.recover();
             assertThat(routes.authoritativeOwner("user-mobile", mobile)).hasValue(old + 1L);
             assertThat(restarted.releaseConfirmed(new UserRepository.MobileRelease(old, hash))).isTrue();
-            String other = "15500007904";
+            String oldReceipt = new AesGcmFieldEncryptor("test-only-encryption-key")
+                    .lookupHash("user-mobile-release:v1:" + old + ":" + hash);
+            sql.update("UPDATE user_account SET release_proof=? WHERE user_id=?", oldReceipt, old);
+            boolean unfenced = tx.execute(status -> service.prepareDeletionAcknowledgement(old, mobile, binding));
+            assertThat(unfenced).isFalse();
+            job.recover();
+            assertThat(restarted.releaseConfirmed(new UserRepository.MobileRelease(old, hash))).isTrue();
             String otherBinding = ShardRouteIndex.lookupHash("identity-binding-v1:" + other);
-            routes.bindUnique("user-mobile", other, old);
+            assertThatThrownBy(() -> routes.bindUnique("user-mobile", "15500007905", old))
+                    .isInstanceOf(BusinessException.class);
             boolean unrelated = tx.execute(status -> service.prepareDeletionAcknowledgement(old, other, otherBinding));
             assertThat(unrelated).isFalse();
             assertThat(routes.authoritativeOwner("user-mobile", other)).hasValue(old);

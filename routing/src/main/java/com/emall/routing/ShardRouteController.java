@@ -10,6 +10,7 @@ import com.emall.common.sharding.ShardRoutePage;
 import com.emall.common.sharding.ShardRouteRecord;
 import com.emall.common.sharding.ShardOwnerLookup;
 import com.emall.common.sharding.HttpShardRouteDirectory.ChangeExpiryRequest;
+import com.emall.common.sharding.HttpShardRouteDirectory.MobileRevocationReceipt;
 import java.time.Instant;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -76,6 +77,14 @@ public class ShardRouteController {
             @RequestHeader("X-Internal-Token") String token, @RequestParam long owner) {
         authorize(token);
         return ApiResponse.ok(service.releaseErasedMobile(lookupHash, owner));
+    }
+
+    @PostMapping("/user-mobile/{lookupHash}/revoke")
+    public ApiResponse<MobileRevocationReceipt> revokeMobileOwner(@PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token, @RequestParam long owner) {
+        authorize(token);
+        boolean released = service.releaseErasedMobile(lookupHash, owner);
+        return ApiResponse.ok(new MobileRevocationReceipt(owner, lookupHash, released));
     }
 
     @PostMapping("/{namespace}/{lookupHash}/reservation")

@@ -137,7 +137,7 @@ public class MybatisPlusUserRepository implements UserRepository {
     }
 
     private String receipt(MobileRelease release) {
-        return fieldEncryptor.lookupHash("user-mobile-release:v1:" + release.userId() + ":" + release.lookupHash());
+        return fieldEncryptor.lookupHash("user-mobile-revocation:v2:" + release.userId() + ":" + release.lookupHash());
     }
 
     @Override

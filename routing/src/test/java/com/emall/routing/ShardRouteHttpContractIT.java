@@ -65,6 +65,29 @@ class ShardRouteHttpContractIT {
     }
 
     @Test
+    void erasureBeforeFirstRegistrationPreventsLateGrantsEvenAfterNumberReuse() {
+        var client =
+                new HttpShardRouteDirectory(RestClient.builder(), "http://localhost:" + port, "route-contract-token");
+        String hash = "a".repeat(64);
+        String historical = "b".repeat(64);
+        var held = client.reserveIfAbsent("user-mobile", historical, 31, Instant.now().plusSeconds(120));
+        assertThat(client.releaseErasedMobile(hash, 31)).isFalse();
+        assertThat(client.changeExpiryIfCurrent(held, null)).isEmpty();
+        assertThatThrownBy(() -> client.reserveIfAbsent("user-mobile", hash, 31, Instant.now().plusSeconds(120)))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+        var next = client.bind("user-mobile", hash, 32, null, true);
+        assertThatThrownBy(() -> client.bind("user-mobile", hash, 31, null, false))
+                .isInstanceOf(BusinessException.class);
+        assertThat(client.resolve("user-mobile", hash)).contains(next);
+        assertThat(client.releaseErasedMobile(hash, 32)).isTrue();
+        assertThatThrownBy(() -> client.bind("user-mobile", hash, 31, null, true)).isInstanceOfSatisfying(
+                BusinessException.class, ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+        assertThat(client.releaseErasedMobile(historical, 31)).isTrue();
+        assertThat(client.bind("order-id", hash, 31, null, true).shardKey()).isEqualTo(31);
+    }
+
+    @Test
     void reservesAndPromotesThroughTheRealEndpointAndRejectsStaleRevisions() {
         String url = "http://localhost:" + port;
         String hash = "c".repeat(64);

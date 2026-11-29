@@ -61,11 +61,17 @@ class HttpShardRouteDirectoryTest {
         var builder = RestClient.builder();
         var server = MockRestServiceServer.bindTo(builder).build();
         var directory = new HttpShardRouteDirectory(builder, "http://routing:8117", "token");
-        String path = "http://routing:8117/internal/shard-routes/user-mobile/" + HASH + "/release?owner=42";
+        String path = "http://routing:8117/internal/shard-routes/user-mobile/" + HASH + "/revoke?owner=42";
         server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.NOT_FOUND));
         server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.OK)
                 .contentType(org.springframework.http.MediaType.APPLICATION_JSON).body("{\"success\":true}"));
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (String body : java.util.List.of("{\"success\":true,\"data\":false}",
+                "{\"success\":true,\"data\":{\"owner\":41,\"lookupHash\":\"" + HASH + "\",\"released\":false}}",
+                "{\"success\":true,\"data\":{\"owner\":42,\"lookupHash\":\"wrong\",\"released\":true}}")) {
+            server.expect(requestTo(path)).andRespond(withStatus(HttpStatus.OK)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON).body(body));
+        }
+        for (int attempt = 0; attempt < 5; attempt++) {
             assertThatThrownBy(() -> directory.releaseErasedMobile(HASH, 42)).isInstanceOfSatisfying(
                     BusinessException.class,
                     ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.DOWNSTREAM_UNAVAILABLE));

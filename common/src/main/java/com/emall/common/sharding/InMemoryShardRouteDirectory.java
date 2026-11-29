@@ -7,12 +7,15 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
     private final ConcurrentMap<RouteKey, ShardRouteRecord> routes = new ConcurrentHashMap<>();
+    private final Set<Long> erasedMobileOwners = ConcurrentHashMap.newKeySet();
+    private final Object[] mobileOwnerLocks = new Object[64];
     private final Clock clock;
 
     public InMemoryShardRouteDirectory() {
@@ -21,6 +24,7 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
 
     InMemoryShardRouteDirectory(Clock clock) {
         this.clock = clock;
+        java.util.Arrays.setAll(mobileOwnerLocks, ignored -> new Object());
     }
 
     @Override
@@ -52,6 +56,19 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
 
     private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
             boolean requireAbsent) {
+        if ("user-mobile".equals(namespace)) {
+            synchronized (mobileOwnerLock(shardKey)) {
+                if (erasedMobileOwners.contains(shardKey)) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "erased account cannot acquire a mobile route");
+                }
+                return updateRoute(namespace, lookupHash, shardKey, expiresAt, true, requireAbsent);
+            }
+        }
+        return updateRoute(namespace, lookupHash, shardKey, expiresAt, unique, requireAbsent);
+    }
+
+    private ShardRouteRecord updateRoute(String namespace, String lookupHash, long shardKey, Instant expiresAt,
+            boolean unique, boolean requireAbsent) {
         RouteKey key = new RouteKey(namespace, lookupHash);
         return routes.compute(key, (ignored, existing) -> {
             Instant now = clock.instant();
@@ -67,6 +84,17 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
 
     @Override
     public Optional<ShardRouteRecord> changeExpiryIfCurrent(ShardRouteRecord expected, Instant expiresAt) {
+        if ("user-mobile".equals(expected.namespace())) {
+            synchronized (mobileOwnerLock(expected.shardKey())) {
+                return erasedMobileOwners.contains(expected.shardKey())
+                        ? Optional.empty()
+                        : updateExpiry(expected, expiresAt);
+            }
+        }
+        return updateExpiry(expected, expiresAt);
+    }
+
+    private Optional<ShardRouteRecord> updateExpiry(ShardRouteRecord expected, Instant expiresAt) {
         var result = new AtomicReference<ShardRouteRecord>();
         routes.computeIfPresent(new RouteKey(expected.namespace(), expected.lookupHash()), (key, current) -> {
             Instant now = clock.instant();
@@ -91,6 +119,17 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
 
     @Override
     public boolean releaseErasedMobile(String lookupHash, long erasedUserId) {
+        synchronized (mobileOwnerLock(erasedUserId)) {
+            erasedMobileOwners.add(erasedUserId);
+            return expireMobileRoute(lookupHash, erasedUserId);
+        }
+    }
+
+    private Object mobileOwnerLock(long owner) {
+        return mobileOwnerLocks[Math.floorMod(Long.hashCode(owner), mobileOwnerLocks.length)];
+    }
+
+    private boolean expireMobileRoute(String lookupHash, long erasedUserId) {
         var released = new java.util.concurrent.atomic.AtomicBoolean();
         routes.computeIfPresent(new RouteKey("user-mobile", lookupHash), (key, current) -> {
             var now = clock.instant();
