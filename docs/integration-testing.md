@@ -1,17 +1,15 @@
 ﻿# 集成测试
 
-本文记录 eMall 的生产级集成测试分层、当前覆盖、环境开关和本地限制。
+## 选择运行环境
 
-## 执行分层
+| 要验证什么 | 运行条件和入口 | 如何判断结果 |
+| --- | --- | --- |
+| 单元测试 | 从仓库根目录运行 `mvn test`；全部模块加 `-Pall-modules` | 看 Surefire 报告。通过不代表真实组件已验证。 |
+| 组件集成测试 | 本地全模块运行 `mvn -Pall-modules "-DskipITs=false" verify`。Testcontainers 依赖 Docker；下文两个专项也支持本机发行包。 | 本地非强制模式下，依赖不可用的用例可能跳过。看 Failsafe 中目标用例的结果，不只看构建成功。 |
+| 发布前的容器验证 | [CI 工作流](../.github/workflows/ci.yml)在全模块验证中启用 `-Demall.integration.require-docker=true` 和千表演练。 | 无法启动必需容器时应失败；本地跳过或原生组件测试不能替代这道门禁。 |
+| 已部署服务的冒烟测试 | 先启动隔离环境中的服务和依赖，按场景设置 `EMALL_RUN_*_IT=true`。 | 不开对应开关则跳过；开启后缺必需令牌、测试数据或端点不可达都会失败。 |
 
-- Surefire 测试：`mvn test`，执行 Maven 单元测试阶段，默认匹配 `*Test.java`。
-- 全模块验证：`mvn -Pall-modules verify -DskipITs=false`，执行编译、Checkstyle、Surefire、打包和 Failsafe 集成测试。
-- 只跑 Failsafe 集成测试：`mvn -DskipITs=false test-compile failsafe:integration-test failsafe:verify`。
-- Testcontainers 测试：需要 Docker，用真实 MySQL、Redis、Kafka 等组件验证行为。
-- Smoke 测试：需要真实运行的服务，并通过 `EMALL_RUN_*_IT` 环境变量显式开启。
-- 配置和清单测试：验证 Kubernetes、Docker Compose、Prometheus、Grafana、混沌清单等文件。
-
-不要用 `mvn -DskipTests -DskipITs=false verify` 作为“只跑集成测试”的命令；`skipTests` 会让 Failsafe 也跳过测试。
+只运行 Failsafe 阶段可用 `mvn "-DskipITs=false" test-compile failsafe:integration-test failsafe:verify`。不要加 `-DskipTests`，它也会跳过集成测试。
 
 ## 当前覆盖
 
@@ -23,29 +21,32 @@
   `PaymentEventConsumerTransactionIT` 在 H2 上运行；`PaymentEventConsumerMySqlIT` 使用 MySQL 8.4 和生产 Flyway
   迁移运行同一组事务契约。后者还可启动真实 Kafka，在 MySQL 提交前后各终止一次独立消费者进程，
   核对同组接管、位点和支付绑定。库存 RPC 为替身；H2 不验证 Kafka 接管。
-- `smoke`：带真实身份令牌的下单支付闭环、补偿恢复、对账、可观测、网关路由、幂等和内部操作安全。
+- `smoke`：本地模拟下单支付，以及接入环境的鉴权、幂等、补偿、对账和内部操作安全。
 - `chaos`：混沌清单、Kubernetes 清单、Docker Compose 拓扑、可观测配置、安全和灰度清单。
-- 订单、支付、身份、库存、商品等核心模块使用行为测试验证权限边界、资金安全、Saga、资源回收和并发限制；
-  已删除只读取源码并断言字符串的伪集成测试。
+- 订单、支付、库存和商品模块用行为测试验证权限边界、资金状态、Saga 和并发写入。外部身份提供方是否能签发兼容令牌，需要在接入环境另验。
 
 ## 环境开关
 
-Smoke 集成测试默认不会访问真实环境，必须显式设置环境变量：
+按[项目首页](../README.md)启动本地 Compose 后，从仓库根目录验证一次模拟下单支付：
 
 ```powershell
-$env:EMALL_RUN_CHECKOUT_IT="true"
-$env:EMALL_RUN_COMPENSATION_IT="true"
-$env:EMALL_RUN_RECONCILIATION_IT="true"
-$env:EMALL_RUN_OBSERVABILITY_IT="true"
-$env:EMALL_RUN_GATEWAY_CONTRACT_IT="true"
-$env:EMALL_RUN_IDEMPOTENCY_IT="true"
-$env:EMALL_RUN_INTERNAL_SECURITY_IT="true"
-$env:EMALL_SMOKE_SETUP_ACCESS_TOKEN="<具备 product、inventory 服务权限的访问令牌>"
-$env:EMALL_PAYMENT_CALLBACK_SECRET="<与 payment 服务 mock 渠道一致的回调密钥>"
-mvn -pl smoke -DskipITs=false verify
+$env:EMALL_BASE_URL = "http://localhost:8080"
+$env:EMALL_RUN_CHECKOUT_IT = "true"
+mvn -pl smoke "-DskipITs=false" "-Dit.test=CheckoutEndToEndIT" verify
+Remove-Item Env:EMALL_RUN_CHECKOUT_IT
 ```
 
-`EMALL_RUN_*_IT` 未设置时，对应真实环境测试会被跳过。默认结账测试使用本地交易核心版，模拟渠道的签名密钥要与支付服务一致。独立鉴权与 Dubbo 拓扑使用 `authenticated` 冒烟模式。
+该用例使用固定测试用户，不验证登录。模拟回调使用的 `EMALL_PAYMENT_CALLBACK_SECRET` 要与隔离环境的支付服务一致；不要连接真实支付渠道。要验证已签发令牌的交易链路，按项目首页运行 `authenticated` 冒烟模式。
+
+其他场景所需的凭据和数据如下：
+
+| 开关 | 前置条件 |
+| --- | --- |
+| `EMALL_RUN_GATEWAY_CONTRACT_IT` | `EMALL_SMOKE_SETUP_ACCESS_TOKEN` 具有商品、库存操作权限。 |
+| `EMALL_RUN_IDEMPOTENCY_IT` | 除上述准备数据的令牌外，还需 `EMALL_SMOKE_SHOPPER_ACCESS_TOKEN` 和与其匹配的 `EMALL_SMOKE_USER_ID`。 |
+| `EMALL_RUN_COMPENSATION_IT` | 订单、库存、支付的内部端点可达，配置 `EMALL_INTERNAL_OPERATIONS_TOKEN`；用例会触发补偿。 |
+| `EMALL_RUN_RECONCILIATION_IT` | 需要内部运维令牌和匹配的测试账单：`EMALL_RECONCILIATION_PAYMENT_ID`、`EMALL_RECONCILIATION_AMOUNT`、`EMALL_RECONCILIATION_CHANNEL_TRADE_NO`。 |
+| `EMALL_RUN_INTERNAL_SECURITY_IT`、`EMALL_RUN_OBSERVABILITY_IT` | 前者直连内部操作端点验证拒绝访问，后者检查各服务的管理端点。地址覆盖项见 [smoke 用例](../smoke/src/test/java/com/emall/smoke)。 |
 
 ## 库存已预占但下单未收到响应
 
@@ -57,7 +58,13 @@ mvn -pl smoke -DskipITs=false verify
 遇到 `Retry-After` 不在当前调用中等待。对应配置为 `emall.http-client.total-timeout`、
 `retry-burst`、`retries-per-second`（后两项同前缀）。此预算不强制中断数据库事务，也不更改 Dubbo。
 
-先用 `mvn -pl inventory,order -am "-DskipITs=false" verify` 运行无需 Docker 的 HTTP 回归：
+只运行无需 Docker 的两项回归：
+
+```powershell
+mvn -pl inventory,order -am "-DskipITs=false" "-Dit.test=ReservationReplayHttpIT,ReservationReplayContractIT" `
+  "-Dfailsafe.failIfNoSpecifiedTests=false" verify
+```
+
 `ReservationReplayHttpIT` 在第一次回包前关闭测试连接，核对两次发送的键和数量相同、重复下单只写一条订单事件。
 该用例使用内存订单仓库及库存替身；`ReservationReplayContractIT` 另在普通及分桶库存上验证重复预占只生效一次。
 
@@ -76,17 +83,9 @@ docker compose -p emall-loss-it -f compose.yml -f ops/test/reservation-response-
 验收条件：总共转发两次预占、丢一次回包；相同请求再次下单返回原订单号，订单为 `CREATED`；
 新 SKU 的 5 件库存只预占 2 件，售出 0 件。测试代理不进入默认 Compose、应用制品或生产部署。
 
-## 执行要求
+## 复现 1024 分表演练
 
-- 常规单元测试应尽量不依赖 Docker。
-- Testcontainers 测试需要 Docker daemon 正常运行。
-- 真实 E2E 测试需要先启动 MySQL、Redis、Kafka 和相关服务。
-- 快速 CI 可以先跑 `mvn validate` 和 `mvn test`。
-- CI 使用 `-Demall.integration.require-docker=true` 执行完整验证；Docker 不可用时必须失败，不能静默跳过基础设施测试。
-
-## 本地限制
-
-单独复现 1024 分表演练（有 Docker 时无需本地 MySQL 路径）：
+以下使用本地 MySQL 发行包；使用 Docker 时去掉 `-Demall.mysql.home` 参数。
 
 ```powershell
 mvn -pl common -am "-DskipITs=false" "-Dit.test=ShardBacklogMySqlIT" "-Dfailsafe.failIfNoSpecifiedTests=false" `
@@ -96,23 +95,16 @@ mvn -pl common -am "-DskipITs=false" "-Dit.test=ShardBacklogMySqlIT" "-Dfailsafe
 校验测试未跳过，且 `Backlog drill` 日志明确为 1024 个目标。16 个业务库在同一 MySQL 实例上，
 点查不经过网关；不能把这个延迟当作线上接口 SLO，也不能推算多机容量。
 
-用户注销的容器和原生测试共用 `DeletionBrokerContract`。没有 Docker 时，可将 Kafka 3.7.1 二进制发行包和 MySQL 8.4.4 解压到本地目录，
-校验发行包摘要后执行（以下是 PowerShell）。路径指向发行包根目录，不是数据目录或已有服务的地址：
+## 复现支付消费者接管
+
+无 Docker 时，校验并解压 Kafka 3.7.1 和 MySQL 8.4.4 二进制发行包。将下面两个目录换成发行包根目录，不要指向开发库的数据目录。测试会启动临时 MySQL 和独立的 Kafka JVM；只有 MySQL 时，只能验证数据库用例，不能验证同组接管。
 
 ```powershell
-mvn -Pall-modules -pl user -am "-DskipITs=false" "-Dit.test=NativeDeletionBrokerIT" `
+mvn -Pall-modules -pl order -am "-DskipITs=false" "-Dit.test=PaymentEventConsumerMySqlIT" `
   "-Dfailsafe.failIfNoSpecifiedTests=false" "-Demall.mysql.home=D:\tools\mysql-8.4.4-winx64" `
   "-Demall.kafka.home=D:\tools\kafka_2.13-3.7.1" verify
 ```
 
-测试在临时目录启动 MySQL 和独立的 Kafka JVM，只监听本机；未指定两者路径时原生用例跳过。核对 Failsafe 中
-`NativeDeletionBrokerIT` 的两项实际通过、无跳过。Docker 强制模式仍运行 `DeletionBrokerIT`，不以原生结果替代。
-
-同一命令将 `-pl user` 改成 `-pl order`、测试名改成 `PaymentEventConsumerMySqlIT`，即可执行支付消费崩溃专项。
-核对两个 `brokerRedeliversAfterAbruptExit` 用例均未跳过。Kafka 不可用但 MySQL 可用时，普通模式仍运行纯数据库用例；
-强制 Docker 模式要求两个容器均可启动。订单新消费组从最早**仍保留**的支付消息开始，已有有效位点则从位点继续。
+在 Failsafe 报告中核对 `brokerRedeliversAfterAbruptExit` 的两个参数用例均通过、未跳过：消费者在 MySQL 提交前或提交后退出时，Kafka 位点都尚未推进；同组接管后重读原记录及重复记录，位点最终为 2，业务结果不重复。
+订单新消费组从最早**仍保留**的支付消息开始，已有有效位点则从位点继续。
 若位点已落后于保留窗口，不能靠重置位点找回已删除的支付消息，须核对渠道账单、支付记录和订单。
-
-Docker 未安装、未启动或当前进程无法连接 daemon 时，非强制模式的 Testcontainers 测试可能被跳过。此时
-`mvn verify -DskipITs=false`
-仍然可以通过，但不能说明真实 MySQL、Redis、Kafka 集成路径已经执行；发布门禁必须以具备 Docker 的 CI 结果为准。
