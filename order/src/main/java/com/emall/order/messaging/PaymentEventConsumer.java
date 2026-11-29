@@ -26,7 +26,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 public class PaymentEventConsumer {
     private final OrderPaymentConfirmationService confirmations;
     private final MessageConsumerTemplate consumerTemplate;
-    private final ObjectMapper objectMapper;
     private final ShardRoutingOperations shardRoutingOperations;
     private final ShardRouteIndex shardRouteIndex;
     private final OwnershipGuard ownershipGuard;
@@ -47,7 +46,6 @@ public class PaymentEventConsumer {
             ShardRouteIndex shardRouteIndex, AggregateVersionGuard aggregateVersionGuard, OwnershipGuard ownershipGuard,
             @Value("${emall.order.local-transaction-timeout-seconds:3}") int transactionTimeoutSeconds) {
         this.confirmations = confirmations;
-        this.objectMapper = objectMapper;
         this.shardRoutingOperations = shardRoutingOperations;
         this.shardRouteIndex = shardRouteIndex;
         this.ownershipGuard = ownershipGuard;
@@ -59,7 +57,7 @@ public class PaymentEventConsumer {
     @KafkaListener(topics = "${emall.events.payment-topic:emall.payment.events}",
             groupId = "${spring.kafka.consumer.group-id:order}")
     public void onPaymentEvent(String message) throws JsonProcessingException {
-        OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
+        OutboxEvent event = consumerTemplate.decode(message);
         if (!EventTypes.PAYMENT_SUCCEEDED.equals(event.eventType())) {
             return;
         }

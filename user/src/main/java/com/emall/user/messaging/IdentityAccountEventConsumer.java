@@ -18,7 +18,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 @Component
 public class IdentityAccountEventConsumer {
-    private final ObjectMapper objectMapper;
     private final UserLifecycleProjectionService projectionService;
     private final MessageConsumerTemplate consumerTemplate;
     private final ShardRoutingOperations shardRoutingOperations;
@@ -36,7 +35,6 @@ public class IdentityAccountEventConsumer {
             @Value("${emall.events.identity-consumer-max-attempts:8}") int maxAttempts,
             PlatformTransactionManager transactionManager, AggregateVersionGuard aggregateVersionGuard,
             ShardRoutingOperations shardRoutingOperations) {
-        this.objectMapper = objectMapper;
         this.projectionService = projectionService;
         this.consumerTemplate = new MessageConsumerTemplate(objectMapper, processedMessageRepository, businessMetrics,
                 maxAttempts, "user-identity-account-consumer", transactionManager, aggregateVersionGuard);
@@ -46,7 +44,7 @@ public class IdentityAccountEventConsumer {
     @KafkaListener(topics = "${emall.events.identity-topic:emall.identity.events}",
             groupId = "${spring.kafka.consumer.group-id:user-lifecycle}")
     public void onIdentityEvent(String message) throws JsonProcessingException {
-        OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
+        OutboxEvent event = consumerTemplate.decode(message);
         if (!UserLifecycleProjectionService.SUPPORTED_EVENTS.contains(event.eventType())) {
             return;
         }

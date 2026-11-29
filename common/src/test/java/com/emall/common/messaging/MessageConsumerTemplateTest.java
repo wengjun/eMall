@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OrderEventPayload;
 import com.emall.common.event.OutboxEvent;
+import com.emall.common.event.PaymentEventPayload;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Map;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import com.emall.common.metrics.BusinessMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -27,6 +29,20 @@ class MessageConsumerTemplateTest {
     private final InMemoryProcessedMessageRepository repository = new InMemoryProcessedMessageRepository();
     private final MessageConsumerTemplate template =
             new MessageConsumerTemplate(objectMapper, repository, BusinessMetrics.noop(), 2, "test-consumer");
+
+    @Test
+    void decodesFractionalPayloadNumbersExactlyWithoutChangingTheSharedMapper() throws Exception {
+        var amount = new BigDecimal("90071992547409.91");
+        var body = new PaymentEventPayload(8L, 7L, 1L, amount, "SUCCEEDED");
+        String wire = objectMapper.writeValueAsString(
+                OutboxEvent.create("exact-payment", "Payment", "8", EventTypes.PAYMENT_SUCCEEDED, "payment", "1", body)
+                        .withAggregateVersion(1));
+        assertThat(template.consume(wire, EventTypes.PAYMENT_SUCCEEDED, event -> {
+            assertThat(event.payload().get("amount")).isInstanceOf(BigDecimal.class);
+            assertThat(PaymentEventPayload.from(event).amount()).isEqualByComparingTo(amount);
+        })).isEqualTo(ConsumerExecutionResult.PROCESSED);
+        assertThat(objectMapper.isEnabled(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)).isFalse();
+    }
 
     @Test
     void shouldProcessFirstDeliveryAndSkipDuplicateDelivery() throws Exception {

@@ -24,7 +24,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 public class OrderFailureEventConsumer {
     private final InventoryService inventoryService;
     private final MessageConsumerTemplate consumerTemplate;
-    private final ObjectMapper objectMapper;
     private final ShardRoutingOperations shardRoutingOperations;
     private final OwnershipGuard ownership;
 
@@ -42,7 +41,6 @@ public class OrderFailureEventConsumer {
             PlatformTransactionManager transactionManager, ShardRoutingOperations shardRoutingOperations,
             OwnershipGuard ownership, AggregateVersionGuard aggregateVersionGuard) {
         this.inventoryService = inventoryService;
-        this.objectMapper = objectMapper;
         this.shardRoutingOperations = shardRoutingOperations;
         this.ownership = ownership;
         this.consumerTemplate = new MessageConsumerTemplate(objectMapper, processedMessageRepository, businessMetrics,
@@ -52,7 +50,7 @@ public class OrderFailureEventConsumer {
     @KafkaListener(topics = "${emall.events.order-topic:emall.order.events}",
             groupId = "${spring.kafka.consumer.group-id:inventory}")
     public void onOrderEvent(String message) throws JsonProcessingException {
-        OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
+        OutboxEvent event = consumerTemplate.decode(message);
         if (!EventTypes.ORDER_CANCELLED.equals(event.eventType())) {
             consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, ignored -> {
             });

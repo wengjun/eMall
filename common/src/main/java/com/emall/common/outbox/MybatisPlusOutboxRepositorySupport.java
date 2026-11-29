@@ -7,6 +7,8 @@ import com.emall.common.persistence.BoundedQuery;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -24,10 +26,13 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
 
     private final OutboxEventMapper outboxEventMapper;
     private final ObjectMapper objectMapper;
+    private final ObjectReader payloadReader;
 
     protected MybatisPlusOutboxRepositorySupport(OutboxEventMapper outboxEventMapper, ObjectMapper objectMapper) {
         this.outboxEventMapper = outboxEventMapper;
         this.objectMapper = objectMapper;
+        this.payloadReader =
+                objectMapper.readerFor(PAYLOAD_TYPE).with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
 
     @Override
@@ -184,7 +189,7 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
 
     private Map<String, Object> deserialize(String payload) {
         try {
-            return objectMapper.readValue(payload, PAYLOAD_TYPE);
+            return payloadReader.readValue(payload);
         } catch (JsonProcessingException ex) {
             throw new DataAccessResourceFailureException("failed to deserialize outbox payload", ex);
         }

@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
 
 class PaymentEventConsumerTest {
+    private static final BigDecimal PAID_AMOUNT = new BigDecimal("99.00");
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
     private final OrderPaymentConfirmationService orderService = mock(OrderPaymentConfirmationService.class);
     private final PaymentEventConsumer consumer = new PaymentEventConsumer(objectMapper, orderService,
@@ -28,13 +29,13 @@ class PaymentEventConsumerTest {
         consumer.onPaymentEvent(message);
         consumer.onPaymentEvent(message);
 
-        verify(orderService, times(1)).defer(
-                new OrderPaymentConfirmationCommand(90001L, 80001L, new BigDecimal("99.0"), "CNY", "trade-1"), 10001L);
+        verify(orderService, times(1))
+                .defer(new OrderPaymentConfirmationCommand(90001L, 80001L, PAID_AMOUNT, "CNY", "trade-1"), 10001L);
     }
 
     private String message() throws Exception {
         PaymentEventPayload payload =
-                new PaymentEventPayload(80001L, 90001L, 10001L, new BigDecimal("99.00"), "SUCCEEDED", "CNY", "trade-1");
+                new PaymentEventPayload(80001L, 90001L, 10001L, PAID_AMOUNT, "SUCCEEDED", "CNY", "trade-1");
         OutboxEvent event = OutboxEvent.create("payment-event-90001", "Payment", "80001", EventTypes.PAYMENT_SUCCEEDED,
                 "payment", "1.0.0", payload).withAggregateVersion(1);
         return objectMapper.writeValueAsString(event);

@@ -5,14 +5,16 @@ import com.emall.common.event.OutboxEvent;
 import com.emall.common.metrics.BusinessMetricNames;
 import com.emall.common.metrics.BusinessMetrics;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import java.util.function.Consumer;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 public class MessageConsumerTemplate {
-    private final ObjectMapper objectMapper;
+    private final ObjectReader eventReader;
     private final ProcessedMessageRepository repository;
     private final BusinessMetrics businessMetrics;
     private final int maxAttempts;
@@ -45,7 +47,8 @@ public class MessageConsumerTemplate {
             BusinessMetrics businessMetrics, int maxAttempts, String consumerName,
             PlatformTransactionManager transactionManager, AggregateVersionGuard aggregateVersionGuard,
             int transactionTimeoutSeconds) {
-        this.objectMapper = objectMapper;
+        this.eventReader =
+                objectMapper.readerFor(OutboxEvent.class).with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
         this.repository = repository;
         this.businessMetrics = businessMetrics;
         this.maxAttempts = Math.max(1, maxAttempts);
@@ -66,8 +69,11 @@ public class MessageConsumerTemplate {
 
     public ConsumerExecutionResult consume(String message, String expectedEventType, Consumer<OutboxEvent> handler)
             throws JsonProcessingException {
-        OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
-        return consume(event, expectedEventType, handler);
+        return consume(decode(message), expectedEventType, handler);
+    }
+
+    public OutboxEvent decode(String message) throws JsonProcessingException {
+        return eventReader.readValue(message);
     }
 
     public ConsumerExecutionResult consume(OutboxEvent event, String expectedEventType, Consumer<OutboxEvent> handler) {

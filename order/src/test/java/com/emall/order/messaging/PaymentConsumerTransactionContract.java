@@ -17,6 +17,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
+import com.emall.common.event.OrderEventPayload;
 import com.emall.common.event.PaymentEventPayload;
 import com.emall.common.exception.BusinessException;
 import com.emall.common.id.SnowflakeIdGenerator;
@@ -167,6 +168,41 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("outbox_event")).isOne();
         verify(inventory, times(1)).confirm("reservation-1");
+    }
+
+    @Test
+    void retainsEveryCentFromIncomingPaymentThroughPublishedOrder() throws Exception {
+        var amount = new BigDecimal("90071992547409.91");
+        assertThat(jdbc.update(
+                "UPDATE order_record SET unit_price=?, subtotal_amount=?, payable_amount=? " + "WHERE order_id=?",
+                amount, amount, amount, ORDER_ID)).isOne();
+        String wire = message(amount);
+        consumer(service).onPaymentEvent(wire);
+        consumer(newService()).onPaymentEvent(wire);
+        assertThat(jdbc.queryForObject("SELECT paid_amount FROM order_payment_confirmation WHERE order_id=?",
+                BigDecimal.class, ORDER_ID)).isEqualByComparingTo(amount);
+        assertThat(runRecovery(newService())).isOne();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(outbox.findPublishable(Instant.now().plusSeconds(60), 10)).singleElement().satisfies(event -> {
+            assertThat(event.eventType()).isEqualTo(EventTypes.ORDER_PAID);
+            assertThat(OrderEventPayload.from(event).payableAmount()).isEqualByComparingTo(amount);
+        });
+        verify(inventory, times(1)).confirm("reservation-1");
+    }
+
+    @Test
+    void refusesAnAmountOneCentAwayEvenWhenDoubleWouldRoundItToTheOrderTotal() throws Exception {
+        var expected = new BigDecimal("90071992547409.90");
+        assertThat(jdbc.update(
+                "UPDATE order_record SET unit_price=?, subtotal_amount=?, payable_amount=? " + "WHERE order_id=?",
+                expected, expected, expected, ORDER_ID)).isOne();
+        String wire = message(expected.add(new BigDecimal("0.01")));
+        assertThatThrownBy(() -> consumer(service).onPaymentEvent(wire)).isInstanceOf(BusinessException.class)
+                .hasMessageContaining("does not match order");
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(count("order_payment_confirmation")).isZero();
+        assertThat(count("consumed_aggregate_version")).isZero();
+        assertThat(count("outbox_event")).isZero();
     }
 
     @Test
@@ -396,8 +432,12 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     final String message() throws Exception {
-        PaymentEventPayload payload = new PaymentEventPayload(80001L, ORDER_ID, USER_ID, new BigDecimal("99.00"),
-                "SUCCEEDED", "CNY", "trade-1");
+        return message(new BigDecimal("99.00"));
+    }
+
+    private String message(BigDecimal amount) throws Exception {
+        PaymentEventPayload payload =
+                new PaymentEventPayload(80001L, ORDER_ID, USER_ID, amount, "SUCCEEDED", "CNY", "trade-1");
         return json.writeValueAsString(OutboxEvent.create("payment-contract", "Payment", "80001",
                 EventTypes.PAYMENT_SUCCEEDED, "payment", "1.0.0", payload).withAggregateVersion(1));
     }

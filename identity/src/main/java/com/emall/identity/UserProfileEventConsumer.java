@@ -21,7 +21,6 @@ class UserProfileEventConsumer {
     private static final Set<String> SUPPORTED_EVENTS = Set.of(EventTypes.USER_PROFILE_READY,
             EventTypes.USER_PROFILE_DELETION_COMPLETED, EventTypes.USER_PROFILE_RECONCILED);
 
-    private final ObjectMapper objectMapper;
     private final AccountLifecycleService lifecycleService;
     private final MessageConsumerTemplate consumerTemplate;
 
@@ -37,7 +36,6 @@ class UserProfileEventConsumer {
             BusinessMetrics businessMetrics, ProcessedMessageRepository processedMessageRepository,
             @Value("${emall.events.profile-consumer-max-attempts:8}") int maxAttempts,
             PlatformTransactionManager transactionManager, AggregateVersionGuard aggregateVersionGuard) {
-        this.objectMapper = objectMapper;
         this.lifecycleService = lifecycleService;
         this.consumerTemplate = new MessageConsumerTemplate(objectMapper, processedMessageRepository, businessMetrics,
                 maxAttempts, "identity-user-profile-consumer", transactionManager, aggregateVersionGuard);
@@ -46,7 +44,7 @@ class UserProfileEventConsumer {
     @KafkaListener(topics = "${emall.events.user-profile-topic:emall.user-profile.events}",
             groupId = "${spring.kafka.consumer.group-id:identity-lifecycle}")
     void onProfileEvent(String message) throws JsonProcessingException {
-        OutboxEvent event = objectMapper.readValue(message, OutboxEvent.class);
+        OutboxEvent event = consumerTemplate.decode(message);
         if (!SUPPORTED_EVENTS.contains(event.eventType())) {
             return;
         }
