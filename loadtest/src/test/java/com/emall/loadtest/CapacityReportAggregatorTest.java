@@ -23,6 +23,19 @@ class CapacityReportAggregatorTest {
     }
 
     @Test
+    void staggeredWorkersDoNotInflateThroughputOrQualifyAsASimultaneousRun() {
+        var a = worker(0, 2, 1000);
+        var b = worker(1, 2, 1000, "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        var report = new CapacityReportAggregator().aggregate(List.of(a, b));
+        assertThat(report.metrics().measuredQps()).isCloseTo(2.0 / 3.0, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(report.status()).isNotEqualTo("PREPRODUCTION_RUN_ELIGIBLE");
+        assertThat(report.reasons()).anyMatch(reason -> reason.contains("measurement windows"));
+        var invalid = worker(1, 2, 1000, b.finishedAt(), b.startedAt());
+        assertThatThrownBy(() -> new CapacityReportAggregator().aggregate(List.of(a, invalid)))
+                .hasMessageContaining("positive duration");
+    }
+
+    @Test
     void shouldInvalidateIncompleteWorkerSet() {
         CapacityReport report = new CapacityReportAggregator().aggregate(List.of(worker(0, 2, 1_000L)));
 
@@ -48,6 +61,10 @@ class CapacityReportAggregatorTest {
     }
 
     static WorkerReport worker(int index, int count, long latencyMicros) {
+        return worker(index, count, latencyMicros, "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+    }
+
+    static WorkerReport worker(int index, int count, long latencyMicros, String start, String finish) {
         Histogram histogram = new Histogram(3);
         histogram.recordValue(latencyMicros);
         WorkerReport.RequestMetrics metrics = new WorkerReport.RequestMetrics(1L, 1L, 1L, 0L, 0L, 0.0, 1.0,
@@ -63,10 +80,9 @@ class CapacityReportAggregatorTest {
                 new WorkerReport.DataModel(1_000_000L, 100_000L, 100_000, 10_000, 20, "read-heavy:80,checkout:20");
         WorkerReport.Thresholds thresholds = new WorkerReport.Thresholds(0.01, 200_000L, 250_000L, 0.85);
         WorkerReport.CapacityInputs inputs = new WorkerReport.CapacityInputs(100, 0.8, 0.7, 1L, 30.0);
-        return new WorkerReport(1, "aggregate-test", index, count, "worker", "checkout", "constant",
-                "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", 1_000L, 2, 1, 2, metrics,
-                HistogramCodec.encode(histogram), List.of(stage), generator, metadata, dataModel, saturation(),
-                thresholds, inputs, "");
+        return new WorkerReport(1, "aggregate-test", index, count, "worker", "checkout", "constant", start, finish,
+                1_000L, 2, 1, 2, metrics, HistogramCodec.encode(histogram), List.of(stage), generator, metadata,
+                dataModel, saturation(), thresholds, inputs, "");
     }
 
     private static Map<String, Double> saturation() {

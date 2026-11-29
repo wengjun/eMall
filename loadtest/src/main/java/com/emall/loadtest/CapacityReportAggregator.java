@@ -31,7 +31,13 @@ final class CapacityReportAggregator {
         validateCompatible(workers, first);
         boolean complete = completeWorkerSet(workers, first.workerCount());
         Histogram latency = mergeHistograms(workers.stream().map(WorkerReport::histogram).toList());
-        CapacityReport.AggregateMetrics metrics = aggregateMetrics(workers, latency);
+        var earliest = workers.stream().map(w -> Instant.parse(w.startedAt())).min(Instant::compareTo).orElseThrow();
+        var latest = workers.stream().map(w -> Instant.parse(w.finishedAt())).max(Instant::compareTo).orElseThrow();
+        var lastStart = workers.stream().map(w -> Instant.parse(w.startedAt())).max(Instant::compareTo).orElseThrow();
+        var firstEnd = workers.stream().map(w -> Instant.parse(w.finishedAt())).min(Instant::compareTo).orElseThrow();
+        long elapsed = Math.max(java.time.Duration.between(earliest, latest).toMillis(),
+                workers.stream().mapToLong(WorkerReport::durationMillis).max().orElseThrow());
+        CapacityReport.AggregateMetrics metrics = aggregateMetrics(workers, latency, elapsed);
         CapacityReport.GeneratorSummary generator = aggregateGenerator(workers, metrics);
         Map<String, Double> mergedSaturation = aggregateSaturation(workers);
         coordinatorSaturation.forEach((name, value) -> mergedSaturation.merge(name, value, Math::max));
@@ -39,22 +45,28 @@ final class CapacityReportAggregator {
         generator = applyGeneratorNetworkSaturation(generator, saturation);
         List<CapacityReport.StageAggregate> stages = aggregateStages(workers);
         List<String> reasons = evidenceReasons(first, complete, generator, metrics, saturation, stages);
-        CapacityReport.CapacityModel capacityModel = capacityModel(first, metrics, complete, generator.bottleneck());
+        boolean simultaneous = java.time.Duration.between(lastStart, firstEnd).toMillis() >= elapsed * 0.9;
+        if (!simultaneous) {
+            reasons.add("worker measurement windows overlapped for less than 90% of elapsed time");
+        }
+        CapacityReport.CapacityModel capacityModel =
+                capacityModel(first, metrics, complete && simultaneous, generator.bottleneck());
         String status = status(complete, generator, reasons);
 
-        String startedAt = workers.stream().map(WorkerReport::startedAt).map(Instant::parse).min(Instant::compareTo)
-                .orElseThrow().toString();
-        String finishedAt = workers.stream().map(WorkerReport::finishedAt).map(Instant::parse).max(Instant::compareTo)
-                .orElseThrow().toString();
-        return new CapacityReport(1, first.runId(), status, List.copyOf(reasons), first.scenario(), first.pattern(),
-                startedAt, finishedAt, first.workerCount(), workers.size(), complete, first.globalTargetQps(),
-                first.maxInflight(), metrics, HistogramCodec.encode(latency), stages, generator, first.metadata(),
-                first.dataModel(), saturation, first.thresholds(), capacityModel, first.faultExperiment());
+        return new CapacityReport(1, first.runId(), status, List.copyOf(reasons),
+                first.scenario(), first.pattern(), earliest.toString(), latest.toString(), first.workerCount(),
+                workers.size(), complete, first.globalTargetQps(), first.maxInflight(), metrics,
+                HistogramCodec.encode(latency), stages, generator, first.metadata(), first.dataModel(), saturation,
+                first.thresholds(), capacityModel, first.faultExperiment());
     }
 
     private void validateCompatible(List<WorkerReport> workers, WorkerReport first) {
         Set<Integer> indexes = new LinkedHashSet<>();
         for (WorkerReport worker : workers) {
+            if (worker.durationMillis() <= 0
+                    || !Instant.parse(worker.finishedAt()).isAfter(Instant.parse(worker.startedAt()))) {
+                throw new IllegalArgumentException("worker measurement window must have a positive duration");
+            }
             if (!indexes.add(worker.workerIndex())) {
                 throw new IllegalArgumentException("duplicate worker index " + worker.workerIndex());
             }
@@ -81,15 +93,15 @@ final class CapacityReportAggregator {
         return true;
     }
 
-    private CapacityReport.AggregateMetrics aggregateMetrics(List<WorkerReport> workers, Histogram latency) {
+    private CapacityReport.AggregateMetrics aggregateMetrics(List<WorkerReport> workers, Histogram latency,
+            long elapsedMillis) {
         long attempted = sum(workers, worker -> worker.metrics().attempted());
         long completed = sum(workers, worker -> worker.metrics().completed());
         long success = sum(workers, worker -> worker.metrics().success());
         long failed = sum(workers, worker -> worker.metrics().failed());
         long rejected = sum(workers, worker -> worker.metrics().backpressureRejected());
         double errorRate = attempted == 0L ? 0.0 : (double) (failed + rejected) / attempted;
-        double durationSeconds =
-                Math.max(0.001, workers.stream().mapToLong(WorkerReport::durationMillis).max().orElse(1L) / 1_000.0);
+        double durationSeconds = Math.max(0.001, elapsedMillis / 1_000.0);
         return new CapacityReport.AggregateMetrics(attempted, completed, success, failed, rejected, errorRate,
                 success / durationSeconds, latency.getValueAtPercentile(50.0), latency.getValueAtPercentile(95.0),
                 latency.getValueAtPercentile(99.0), latency.getMaxValue(),
