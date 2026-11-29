@@ -1,0 +1,124 @@
+package com.emall.testsupport;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+public final class LocalMySql implements AutoCloseable {
+    private final Path home;
+    private final Path data;
+    private final Path work;
+    private final String database;
+    private final String username;
+    private final String password = UUID.randomUUID().toString();
+    private String url;
+    private Process server;
+
+    public LocalMySql(Path home, Path work, String database, String username) throws IOException {
+        if (!database.matches("emall_[a-z0-9_]{1,40}") || !username.matches("[a-z][a-z0-9_]{0,30}")) {
+            throw new IllegalArgumentException("Expected a test database and account name");
+        }
+        this.database = database;
+        this.username = username;
+        this.home = home.toRealPath();
+        this.work = work;
+        this.data = Files.createDirectory(work.resolve("data"));
+    }
+
+    public void start() throws Exception {
+        Process init = launch("init.log", "--initialize-insecure");
+        try {
+            if (!init.waitFor(90, TimeUnit.SECONDS) || init.exitValue() != 0) {
+                throw new IOException("MySQL initialization failed: " + work.resolve("init.log"));
+            }
+        } finally {
+            stop(init);
+        }
+        int port;
+        try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            port = socket.getLocalPort();
+        }
+        url = "jdbc:mysql://127.0.0.1:" + port + "/" + database + "?sslMode=DISABLED&allowPublicKeyRetrieval=true"
+                + "&connectTimeout=1500&socketTimeout=10000";
+        Path bootstrap = work.resolve("bootstrap.sql");
+        Files.writeString(bootstrap, """
+                ALTER USER 'root'@'localhost' IDENTIFIED BY '%1$s';
+                CREATE DATABASE `%2$s`;
+                CREATE USER '%3$s'@'%%' IDENTIFIED BY '%1$s';
+                GRANT ALL PRIVILEGES ON `%2$s`.* TO '%3$s'@'%%';
+                """.formatted(password, database, username));
+        try {
+            server = launch("server.log", "--port=" + port, "--bind-address=127.0.0.1", "--mysqlx=OFF",
+                    "--init-file=" + bootstrap.toAbsolutePath());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            while (server.isAlive() && System.nanoTime() < deadline) {
+                try (var db = DriverManager.getConnection(url, username, password);
+                        var query = db.createStatement();
+                        var rows = query.executeQuery("SELECT VERSION()")) {
+                    if (!rows.next() || !rows.getString(1).startsWith("8.4.")) {
+                        throw new IOException("This test requires MySQL 8.4");
+                    }
+                    return;
+                } catch (SQLException e) {
+                    Thread.sleep(250);
+                }
+            }
+            throw new IOException("Isolated MySQL did not become ready: " + work.resolve("server.log"));
+        } finally {
+            Files.deleteIfExists(bootstrap);
+        }
+    }
+
+    public String url() {
+        return url;
+    }
+
+    public String password() {
+        return password;
+    }
+
+    private Process launch(String log, String... flags) throws IOException {
+        String executable = System.getProperty("os.name").startsWith("Windows") ? "mysqld.exe" : "mysqld";
+        var command = new ArrayList<>(List.of(home.resolve("bin").resolve(executable).toString(), "--no-defaults",
+                "--basedir=" + home, "--datadir=" + data.toAbsolutePath(), "--innodb-buffer-pool-size=64M",
+                "--local-infile=OFF", "--secure-file-priv=NULL", "--log-error=" + work.resolve(log).toAbsolutePath()));
+        if (!System.getProperty("os.name").startsWith("Windows")) {
+            command.add("--socket=" + work.resolve("private.sock").toAbsolutePath());
+        }
+        command.addAll(List.of(flags));
+        return new ProcessBuilder(command).directory(work.toFile()).redirectErrorStream(true)
+                .redirectOutput(work.resolve(log + ".console").toFile()).start();
+    }
+
+    @Override
+    public void close() throws Exception {
+        if (server != null && server.isAlive()) {
+            try (var db = DriverManager.getConnection(url, "root", password); var sql = db.createStatement()) {
+                sql.execute("SHUTDOWN");
+            } catch (SQLException ignored) {
+                // The connection can disappear before the shutdown reply arrives.
+            } finally {
+                if (!server.waitFor(10, TimeUnit.SECONDS)) {
+                    stop(server);
+                }
+            }
+        }
+    }
+
+    private static void stop(Process process) throws InterruptedException {
+        if (process.isAlive()) {
+            process.destroyForcibly();
+            if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Isolated MySQL process did not stop");
+            }
+        }
+    }
+}
