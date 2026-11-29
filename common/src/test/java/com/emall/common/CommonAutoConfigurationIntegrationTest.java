@@ -59,10 +59,10 @@ class CommonAutoConfigurationIntegrationTest {
 
     @Test
     void shouldAutoConfigureCommonRuntimeInfrastructure() {
-        contextRunner.withPropertyValues("emall.idempotency.processing-ttl=45s", "emall.idempotency.record-ttl=2d",
-                "emall.http-client.connect-timeout=250ms", "emall.http-client.read-timeout=750ms",
-                "emall.sharding.enabled=true", "emall.sharding.database-shard-count=4",
-                "emall.sharding.virtual-shard-count=4096",
+        contextRunner.withPropertyValues("emall.storage=memory", "emall.idempotency.processing-ttl=45s",
+                "emall.idempotency.record-ttl=2d", "emall.http-client.connect-timeout=250ms",
+                "emall.http-client.read-timeout=750ms", "emall.sharding.enabled=true",
+                "emall.sharding.database-shard-count=4", "emall.sharding.virtual-shard-count=4096",
                 "emall.runtime.guard.required-properties[0]=emall.internal.operations-token").run(context -> {
                     assertThat(context).hasSingleBean(IdempotencyRepository.class);
                     assertThat(context).hasSingleBean(IdempotencyService.class);

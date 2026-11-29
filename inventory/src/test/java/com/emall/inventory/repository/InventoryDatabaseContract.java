@@ -2,10 +2,18 @@ package com.emall.inventory.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doAnswer;
 
+import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.InventoryReservationEventPayload;
 import com.emall.common.event.OutboxEvent;
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
+import com.emall.common.idempotency.IdempotencyAutoConfiguration;
+import com.emall.common.idempotency.IdempotencyKey;
+import com.emall.common.idempotency.IdempotencyService;
+import com.emall.common.idempotency.IdempotencyStartStatus;
 import com.emall.common.messaging.AggregateVersionGuard;
 import com.emall.common.messaging.EventVersionGapException;
 import com.emall.common.outbox.OutboxRepository;
@@ -28,15 +36,21 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.dao.DuplicateKeyException;
 
 @SpringBootTest(properties = {"emall.storage=jdbc", "spring.flyway.enabled=true",
@@ -54,6 +68,59 @@ abstract class InventoryDatabaseContract {
     private JdbcTemplate db;
     @Autowired
     private InventoryReadCheckpoint checkpoint;
+
+    @Test
+    void stockRequestAndResultSurviveAnIndependentApplicationContext() {
+        long sku = 9821;
+        String request = "restock-from-second-instance";
+        var key = IdempotencyKey.of("inventory-stock", String.valueOf(sku), request, "add");
+        assertThat(inventoryService.addStock(request, sku, 7).total()).isEqualTo(7);
+        assertThat(db.queryForList("SELECT status FROM idempotency_record WHERE idempotency_key=?", String.class,
+                key.storageKey())).containsExactly("SUCCEEDED");
+        new ApplicationContextRunner().withBean(DataSource.class, () -> new DelegatingDataSource(db.getDataSource()))
+                .withConfiguration(
+                        AutoConfigurations.of(MybatisPlusAutoConfiguration.class, IdempotencyAutoConfiguration.class))
+                .withPropertyValues("emall.storage=jdbc").run(second -> {
+                    var service = second.getBean(IdempotencyService.class);
+                    String digest = service.digest("skuId=" + sku + ",quantity=7");
+                    var replay = service.begin(key, "InventoryStock", String.valueOf(sku), digest);
+                    assertThat(replay.status()).isEqualTo(IdempotencyStartStatus.REPLAY_SUCCEEDED);
+                    assertThat(replay.record().responseDigest()).isEqualTo(service.digest("skuId=" + sku + ",total=7"));
+                    assertThatThrownBy(() -> service.begin(key, "InventoryStock", String.valueOf(sku),
+                            service.digest("skuId=" + sku + ",quantity=8")))
+                            .isInstanceOfSatisfying(BusinessException.class,
+                                    error -> assertThat(error.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+                });
+        assertThat(inventoryService.addStock(request, sku, 7).total()).isEqualTo(7);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM inventory_stock_ledger WHERE sku_id=?", Long.class, sku))
+                .isOne();
+    }
+
+    @Test
+    void abortingACompletedRestockRollsBackTheReplayResultWithTheStock() {
+        long sku = 9822;
+        String request = "aborted-restock";
+        String key = IdempotencyKey.of("inventory-stock", String.valueOf(sku), request, "add").storageKey();
+        doAnswer(call -> {
+            var result = call.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    assertThat(db.queryForObject("SELECT status FROM idempotency_record WHERE idempotency_key=?",
+                            String.class, key)).isEqualTo("SUCCEEDED");
+                    throw new IllegalStateException("abort before restock commit");
+                }
+            });
+            return result;
+        }).doCallRealMethod().when(inventoryRepository).addItemStock(sku, 5, InventoryMode.SINGLE_ROW);
+        assertThatThrownBy(() -> inventoryService.addStock(request, sku, 5)).hasMessage("abort before restock commit");
+        assertThat(db.queryForList("SELECT status FROM idempotency_record WHERE idempotency_key=?", key)).isEmpty();
+        assertThat(inventoryRepository.findItem(sku)).isEmpty();
+        assertThat(inventoryRepository.findStockLedger(sku, 1)).isEmpty();
+        assertThat(inventoryService.addStock(request, sku, 5).total()).isEqualTo(5);
+        assertThat(inventoryService.addStock(request, sku, 5).total()).isEqualTo(5);
+        assertThat(inventoryRepository.findStockLedger(sku, 2)).hasSize(1);
+    }
 
     @Test
     void stockQueryDoesNotCombineOldBaseCountersWithNewBucketCounters() throws Exception {
