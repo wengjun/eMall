@@ -19,6 +19,25 @@ worker 使用 `Semaphore` 限制在途业务操作。停止发压后，调度线
 全量 `CompletableFuture`、结果或延迟列表。延迟通过 HdrHistogram `Recorder` 流式记录，因此进程内存由在途上限和
 固定精度直方图决定，不随请求总量或浸泡时间线性增长。
 
+### 直接测量网关在途请求
+
+在压测进行期间，从已有权限访问管理端口的采集位置运行以下命令。传入同一 Cell 的各网关 Pod 直连地址，不用 Service、负载均衡地址、缓存代理或 Prometheus 已抓取的历史样本。不需要向互联网开放 Actuator。
+
+```powershell
+java -jar loadtest/target/loadtest-0.1.0-SNAPSHOT-all.jar --observe-gateway-inflight run-001 http://10.1.0.3:8080 http://10.1.0.4:8080
+```
+
+工具先读完所有 Pod 的累计开始数，在采集端记下 `observedAt`，再读取所有 Pod 的累计结束数。两轮之间的同一时刻，每个 Pod 至少有 `max(0, 第一轮开始数 - 第二轮结束数)` 个未结束的路由请求。JSON 的 `routedHttpInflightLowerBound` 是这些下界之和；不依赖 Pod 校时。采集期间快速完成的请求可能不计入，观测为零不等于没有流量。Pod 重启、重复地址命中同一进程、计数失效或读超时都不能生成部分结果。
+
+只统计经过路由过滤器的 HTTP 交换，不含管理端点、空闲连接或尚未进入网关的请求；也不区分同一网关上的其他业务流量。若要归于某一轮压测，须使用隔离流量、记录该轮副本清单并保留原始样本。多次采样可报告最大的**实测下界**，不能称为精确峰值，更不能用它替代成功吞吐、延迟或资金对账。
+
+要在 Windows 上复验采集工具本身，从仓库根目录运行下列命令。验收只启动打包后的本地网关、环回下游和采集器，观察 5、2、0 三个阶段，不连接线上环境。
+
+```powershell
+$gatewayJar = Join-Path $PWD 'gateway/target/gateway-0.1.0-SNAPSHOT.jar'
+mvn -pl gateway,loadtest -am verify '-DskipITs=false' "-Demall.gateway.acceptance.jar=$gatewayJar" '-Dit.test=PackagedGatewayObservationIT' '-Dfailsafe.failIfNoSpecifiedTests=false'
+```
+
 每个 worker 的第 `n` 个本地请求对应全局序号：
 
 ```text

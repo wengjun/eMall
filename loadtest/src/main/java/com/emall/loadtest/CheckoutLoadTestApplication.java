@@ -9,6 +9,15 @@ public final class CheckoutLoadTestApplication {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && "--observe-gateway-inflight".equals(args[0])) {
+            if (args.length < 3) {
+                throw new IllegalArgumentException("expected a run ID and at least one gateway pod origin");
+            }
+            var pods = java.util.Arrays.stream(args).skip(2).map(java.net.URI::create).toList();
+            var sample = new GatewayInflightObservation().observe(args[1], pods);
+            System.out.println(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(sample));
+            return;
+        }
         if (args.length > 0 && ("--help".equals(args[0]) || "-h".equals(args[0]))) {
             printUsage();
             return;
@@ -65,6 +74,7 @@ public final class CheckoutLoadTestApplication {
         System.out.println("Usage: java -jar loadtest-*-all.jar [baseUrl ratePerSecond durationSeconds "
                 + "maxInflight scenario]");
         System.out.println("Roles: EMALL_LOAD_ROLE=standalone|worker|coordinator");
+        System.out.println("Live observation: --observe-gateway-inflight <runId> <direct-pod-origin> [...]");
         System.out.println("Patterns: EMALL_LOAD_PATTERN=constant|step|spike|soak|fault-recovery|breakpoint");
         System.out.println("See docs/capacity-verification.md for distributed execution and evidence settings.");
     }
