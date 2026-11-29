@@ -51,7 +51,9 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
         String quoted = identifier(table);
         try (var statement = connection.createStatement()) {
             statement.execute("CREATE TABLE IF NOT EXISTS " + quoted + " LIKE " + identifier(source));
-            var current = inspect(connection, table);
+            var raw = inspect(connection, table);
+            boolean paymentIntent = source.equals("payment_order") && indexes.containsKey(PaymentIntentIndex.NAME);
+            var current = paymentIntent ? PaymentIntentIndex.logicalView(this, raw, table) : raw;
             if (equals(current) && !columns.isEmpty()) {
                 return;
             }
@@ -87,10 +89,8 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 if (indexes.containsKey("idx_order_due") && !current.indexes.containsKey("idx_order_due")) {
                     additions.add("ADD INDEX idx_order_due (status, next_retry_at, order_id)");
                 }
-            } else if (source.equals("payment_order") && indexes.containsKey("uk_payment_order_intent")
-                    && !current.indexes.containsKey("uk_payment_order_intent")) {
-                additions.add("ADD UNIQUE INDEX uk_payment_order_intent "
-                        + "((CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END))");
+            } else if (paymentIntent && !current.indexes.containsKey(PaymentIntentIndex.NAME)) {
+                PaymentIntentIndex.install(connection, table, this, raw);
             }
             if (source.equals("user_account")) {
                 addMissing(additions, columns, current.columns, "release_lookup_hash",
@@ -134,7 +134,9 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 statement.execute("ALTER TABLE " + quoted + " " + String.join(", ", additions)
                         + ", ALGORITHM=INPLACE, LOCK=NONE");
             }
-            if (columns.isEmpty() || !equals(inspect(connection, table))) {
+            var after = inspect(connection, table);
+            if (columns.isEmpty()
+                    || !equals(paymentIntent ? PaymentIntentIndex.logicalView(this, after, table) : after)) {
                 throw new SQLException("unrecognized column or index drift: " + table + " versus " + source);
             }
         } catch (SQLException ex) {
