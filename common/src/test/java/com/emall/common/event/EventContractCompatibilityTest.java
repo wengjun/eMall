@@ -45,7 +45,7 @@ class EventContractCompatibilityTest {
                 Map.entry(EventTypes.ACCOUNT_DELETED, "account-lifecycle-v1.schema.json"),
                 Map.entry(EventTypes.ACCOUNT_RECONCILIATION_REQUESTED, "account-lifecycle-v1.schema.json"),
                 Map.entry(EventTypes.USER_PROFILE_READY, "user-profile-lifecycle-v1.schema.json"),
-                Map.entry(EventTypes.USER_PROFILE_DELETION_COMPLETED, "user-profile-lifecycle-v1.schema.json"),
+                Map.entry(EventTypes.USER_PROFILE_DELETION_COMPLETED, "user-profile-deletion-v3.schema.json"),
                 Map.entry(EventTypes.USER_PROFILE_RECONCILED, "user-profile-lifecycle-v1.schema.json"));
 
         assertThat(schemas.keySet())
@@ -112,6 +112,36 @@ class EventContractCompatibilityTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("saleable");
     }
 
+    @Test
+    void legacyReceiptsCannotAcquireBindingScopeDuringDecodeOrReplay() {
+        String type = EventTypes.USER_PROFILE_DELETION_COMPLETED;
+        var fields = new java.util.HashMap<>(new UserProfileLifecycleEventPayload(42, "binding", "CLOSED", 8).toMap());
+        assertThat(UserProfileLifecycleEventPayload.from(event(1, 1, "user", fields, type)).routeReleaseConfirmed())
+                .isFalse();
+        assertThatThrownBy(() -> EventContractRegistry.validate(event(2, 1, "user", fields, type)))
+                .hasMessageContaining("explicit route release");
+        fields.put("routeReleaseConfirmed", "true");
+        assertThatThrownBy(() -> EventContractRegistry.validate(event(2, 1, "user", fields, type)))
+                .hasMessageContaining("explicit route release");
+        fields.put("routeReleaseConfirmed", true);
+        assertThat(UserProfileLifecycleEventPayload.from(event(1, 1, "user", fields, type)).routeReleaseConfirmed())
+                .isFalse();
+        assertThat(UserProfileLifecycleEventPayload.from(event(2, 1, "user", fields, type)).routeReleaseConfirmed())
+                .isTrue();
+        assertThatThrownBy(() -> EventContractRegistry.validate(event(3, 1, "user", fields, type)))
+                .hasMessageContaining("binding scope");
+        fields.put("releaseScope", "ACCOUNT_AND_BINDING");
+        var old = UserProfileLifecycleEventPayload.from(event(2, 1, "user", fields, type));
+        assertThat(old.bindingReleaseConfirmed()).isFalse();
+        assertThat(old.schemaVersion()).isEqualTo(2);
+        assertThat(old.toMap()).doesNotContainKey("releaseScope");
+        var scoped = UserProfileLifecycleEventPayload.from(event(3, 1, "user", fields, type));
+        assertThat(scoped.bindingReleaseConfirmed()).isTrue();
+        fields.put("status", "NORMAL");
+        assertThatThrownBy(() -> EventContractRegistry.validate(event(3, 1, "user", fields, type)))
+                .hasMessageContaining("closed, versioned account");
+    }
+
     @TestFactory
     Stream<DynamicTest> everyCoreEventMustRoundTripThroughItsRegisteredContract() {
         return coreEvents().stream().map(event -> dynamicTest(event.eventType(), () -> {
@@ -152,7 +182,8 @@ class EventContractCompatibilityTest {
                 typedEvent(EventTypes.ACCOUNT_DELETED, account),
                 typedEvent(EventTypes.ACCOUNT_RECONCILIATION_REQUESTED, account),
                 typedEvent(EventTypes.USER_PROFILE_READY, profile),
-                typedEvent(EventTypes.USER_PROFILE_DELETION_COMPLETED, profile),
+                typedEvent(EventTypes.USER_PROFILE_DELETION_COMPLETED,
+                        UserProfileLifecycleEventPayload.afterBindingRelease(10001L, "binding-hash", 1L)),
                 typedEvent(EventTypes.USER_PROFILE_RECONCILED, profile));
     }
 

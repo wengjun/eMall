@@ -80,7 +80,7 @@ public final class EventContractRegistry {
                         AccountLifecycleEventPayload.CURRENT_SCHEMA_VERSION),
                 Map.entry(EventTypes.USER_PROFILE_READY, UserProfileLifecycleEventPayload.CURRENT_SCHEMA_VERSION),
                 Map.entry(EventTypes.USER_PROFILE_DELETION_COMPLETED,
-                        UserProfileLifecycleEventPayload.CURRENT_SCHEMA_VERSION),
+                        UserProfileLifecycleEventPayload.DELETION_SCHEMA_VERSION),
                 Map.entry(EventTypes.USER_PROFILE_RECONCILED, UserProfileLifecycleEventPayload.CURRENT_SCHEMA_VERSION));
     }
 }
