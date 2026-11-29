@@ -40,10 +40,6 @@ spring:
             key-resolver: "#{@userOrIpKeyResolver}"
             rate-limiter: "#{@subjectRedisRateLimiter}"
       routes:
-        - id: user
-          uri: ${EMALL_USER_URL:lb://user}
-          predicates:
-            - Path=/api/users/**
         - id: product
           uri: ${EMALL_PRODUCT_URL:lb://product}
           predicates:
@@ -70,10 +66,6 @@ spring:
           uri: ${EMALL_PAYMENT_URL:lb://payment}
           predicates:
             - Path=/api/payments/**
-        - id: identity
-          uri: ${EMALL_IDENTITY_URL:lb://identity}
-          predicates:
-            - Path=/api/identity/**
         - id: risk
           uri: ${EMALL_RISK_URL:lb://risk}
           predicates:

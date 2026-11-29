@@ -58,9 +58,6 @@ global:
     EMALL_PAYMENT_REPLAY_STORE_FAIL_CLOSED: "true"
     EMALL_PAYMENT_CHANNEL_MODE: http
     EMALL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-    EMALL_IDENTITY_EVENTS_TOPIC: emall.identity.events
-    EMALL_USER_PROFILE_EVENTS_TOPIC: emall.user-profile.events
-    EMALL_IDENTITY_RECONCILIATION_PARTITIONS: "256"
     EMALL_PRODUCT_EVENTS_TOPIC: emall.product.events
     EMALL_PRODUCT_EVENTS_DLT_TOPIC: emall.product.events.dlt
     EMALL_PRODUCT_EVENTS_CONSUMER_MAX_ATTEMPTS: "4"
@@ -292,10 +289,6 @@ services:
   - name: routing
     port: 8117
     tier: control
-  - name: user
-    port: 8081
-    tier: core
-    sharding: true
   - name: product
     port: 8082
     tier: core
@@ -314,9 +307,6 @@ services:
     port: 8086
     tier: transaction
     sharding: true
-  - name: identity
-    port: 8097
-    tier: transaction
   - name: risk
     port: 8098
     tier: transaction

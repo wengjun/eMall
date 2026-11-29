@@ -82,7 +82,7 @@ groups:
           description: "{{ $labels.pod }} has restarted more than 3 times in 15 minutes."
 
       - alert: EmallKafkaConsumerLagHigh
-        expr: kafka_consumergroup_lag{consumergroup=~"order|inventory|identity|user"} > 10000
+        expr: kafka_consumergroup_lag{consumergroup=~"order|inventory"} > 10000
         for: 10m
         labels:
           severity: warning
@@ -134,17 +134,6 @@ groups:
           summary: "Shard route Redis fallback rate is high"
           description: "More than 100 route lookups per second are bypassing Redis and reading the directory."
 
-  - name: emall-identity-lifecycle
-    interval: 30s
-    rules:
-      - alert: EmallIdentityLifecycleProjectionBacklog
-        expr: sum(emall_identity_lifecycle_due) > 0
-        for: 15m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Identity and user profile lifecycle is not converging"
-          description: "Identity lifecycle records have remained due for reconciliation for more than 15 minutes."
 
   - name: emall-trust-governance
     interval: 30s

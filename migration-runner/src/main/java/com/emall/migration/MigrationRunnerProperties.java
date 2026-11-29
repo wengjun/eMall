@@ -13,7 +13,7 @@ import org.springframework.util.StringUtils;
 @ConfigurationProperties("emall.migration")
 public class MigrationRunnerProperties {
     public static final List<String> SUPPORTED_SERVICES =
-            List.of("identity", "inventory", "order", "payment", "product", "risk", "routing", "user");
+            List.of("inventory", "order", "payment", "product", "risk", "routing");
 
     private String service = "";
     private String region = "default";
@@ -151,7 +151,6 @@ public class MigrationRunnerProperties {
             case "inventory" ->
                 List.of(rule("inventory_item"), rule("inventory_bucket"), rule("inventory_reservation"));
             case "product" -> List.of(rule("product"), rule("outbox_event"));
-            case "user" -> List.of(rule("user_account"));
             default -> List.of();
         };
     }

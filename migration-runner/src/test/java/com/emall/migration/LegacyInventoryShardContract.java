@@ -23,7 +23,7 @@ final class LegacyInventoryShardContract {
         config.setShards(List.of(6));
         config.setDefaultTableShardCount(2);
         config.setCreatePhysicalTables(true);
-        config.setJdbcUrlTemplate(url.replace("/emall_user", "/{database}"));
+        config.setJdbcUrlTemplate(url.replace("/emall_product", "/{database}"));
         config.setUsername(user);
         config.setPassword(password);
         String scripts = "filesystem:" + Path.of("../inventory/src/main/resources/db/migration").toRealPath();

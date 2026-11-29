@@ -18,7 +18,7 @@
 订单保存成交价，后续改价不追溯已有订单。Kafka 承载异步事件，不代替下单时的库存预占。
 
 默认 Maven profile 是 `trade-core`：五个服务，加 [common](common)、[governance](governance)
-两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。另有 6 个模块按需验证鉴权、分片、迁移、Dubbo 和部署契约。
+两个库和 [smoke](smoke)、[loadtest](loadtest) 两个验证工具。另有 4 个模块按需验证风控、分片、迁移和部署契约。
 
 ## Windows 11 本地运行
 
@@ -76,4 +76,4 @@ java -jar loadtest/target/loadtest-0.1.0-SNAPSHOT-all.jar http://127.0.0.1:8080 
 - 核心版单元测试：`mvn test`。含容器集成测试：`mvn "-DskipITs=false" "-Demall.integration.require-docker=true" verify`。
 - 核心版格式化：`mvn formatter:format`。全仓格式化或构建时显式加 `-Pall-modules`。
 - [代码导读](docs/learning/README.md) · [面试题](docs/interview/README.md) · [文档索引](docs/README.md)
-- [模块与验证场景](docs/modules.md) · [扩展拓扑 Helm Chart](ops/helm/emall/README.md)。`-Pall-modules` 仅构建当前 15 个模块。
+- [模块与验证场景](docs/modules.md) · [扩展拓扑 Helm Chart](ops/helm/emall/README.md)。`-Pall-modules` 仅构建当前 13 个模块。

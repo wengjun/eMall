@@ -107,7 +107,7 @@ spec:
           port: 20880
 ---
 {{- range .Values.services }}
-{{- if or (eq .name "identity") (eq .name "risk") (eq .name "routing") (eq .name "product") }}
+{{- if or (eq .name "risk") (eq .name "routing") (eq .name "product") }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

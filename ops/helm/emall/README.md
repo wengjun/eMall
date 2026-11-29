@@ -2,7 +2,7 @@
 
 [项目首页](../../../README.md) | [运维配置索引](../../README.md) | [Kubernetes 辅助资产](../../k8s/README.md)
 
-`ops/helm/emall` 是 9 个在线 Java 服务的唯一生产部署事实源。仓库不提交手工同步的渲染结果，也不再维护另一套服务级
+`ops/helm/emall` 是 7 个在线 Java 服务的唯一生产部署事实源。仓库不提交手工同步的渲染结果，也不再维护另一套服务级
 Kubernetes 清单。
 
 Chart 统一生成以下对象：
@@ -10,8 +10,8 @@ Chart 统一生成以下对象：
 - Argo Rollout、Service、HPA、PDB、ServiceAccount 和最小权限迁移门禁 RBAC。
 - ConfigMap、NetworkPolicy、拓扑分散、Pod 反亲和、安全上下文、探针、优雅关闭和资源规格。
 - Gateway API HTTPS 入口、发布 AnalysisTemplate，以及可选 Istio mTLS 策略。
-- 9 个服务的端口、数据库地址、服务地址、容量等级和分片/RPC 差异配置。
-- 8 个数据库服务各自独立的迁移 Job、迁移镜像、ExternalSecret、ServiceAccount 和应用启动门禁。
+- 7 个服务的端口、数据库地址、服务地址、容量等级和分片/RPC 差异配置。
+- 6 个数据库服务各自独立的迁移 Job、迁移镜像、ExternalSecret、ServiceAccount 和应用启动门禁。
 
 ## 前置条件
 
@@ -21,8 +21,6 @@ Chart 统一生成以下对象：
 - Gateway API CRD、可用的 `GatewayClass`、Metrics Server 和 Prometheus。
 - 平台预先创建 `emall-runtime-secret` 与 TLS Secret，并安装 External Secrets Operator；仓库不保存生产密钥。
 - 密钥系统按 `emall/migrations/<service>` 提供服务级 `username` 和 `password`，账号只能访问对应业务库及其分片。
-
-升级前先确认外部身份和风控服务可用。运行密钥中的 `identityProviderUrl`、`riskProviderUrl` 必须是 HTTPS 基址；订单和支付显式引用这两个必需键，缺键的 Pod 不启动。外部适配器需兼容 `POST /api/identity/sessions/validate` 和 `POST /api/risk/evaluate` 的现有请求、授权及响应约定，且身份提供方须签发网关可验证的令牌。不要将供应商接口暴露为交易网关的公共路由。
 
 ## 数据库迁移
 
@@ -55,7 +53,7 @@ Flyway 脚本与物理分表 DDL 的 MySQL 会话均限制元数据锁及 InnoDB
 扩容前按服务计算峰值连接数：`(HPA 上限或固定副本数 + maxSurge 对应的向上取整副本数) × 每 Pod 最大池容量`。
 
 验收分片服务时，对照 MySQL 服务端会话数和各 Pod 的 `emall_db_connections_open`（含空闲）、`emall_db_connections_active`（已借出）与 `emall_db_connections_pending`（正在等待的借用者）。没有请求也可能有连接占用预算；不要只看 active。将尚未退出的旧 Pod、管理连接和没有使用分片池的其他客户端分别计入，避免漏算或重复相加。
-分片服务需要合计其物理库池；未分片的 routing、identity、risk 同样占用共享额度，池上限由
+分片服务需要合计其物理库池；未分片的 routing、risk 同样占用共享额度，池上限由
 `database.shardConnections.unshardedPoolSize` 设置，最小空闲数为 0。Chart 同时检查单服务和共享预算：
 各服务峰值之和不得超过 `sharedBudget × (100 - headroomPercent) / 100`。此值不是数据库容量实测值；
 预留迁移、运维以及仍在排空的 Pod 所需连接，并在滚动升级和数据库重连时采集实际峰值。
@@ -248,34 +246,10 @@ helm install emall ops/helm/emall `
 且旧版本的重复写可能覆盖取消状态；因此不能混用新补偿和旧库存写入器。严格切换时先排空旧订单请求和恢复任务。
 上线后不要清理仍可能收到重放的取消记录；它们阻止迟到的预占，并不代表实际扣过库存。
 
-用户注销升级时，先把 user 的 V7、V8 迁移应用到所有物理表，安装 identity V4 和 routing V3。
-使用包含上述版本的不可变迁移制品，并给 `migration.imageTag` 分配未使用过的标签。核对各用户库的 Flyway 历史及每个物理表的
-`release_proof`、`release_claim_token`，再放行 user。
-暂停旧版生命周期写入和消费，先升级 identity 消费者，再切换 user 生产者，然后恢复消费。
-积压的 v1、v2 删除完成回执仍可读，但不再触发身份注销；v2 只证明释放过某个号码。
-只有当前状态变更周期内、确认本账户和本次绑定的 v3 回执才可删除凭据。先排空所有旧 identity 消费者，再开放 v3 写入；
-不可回滚到会接受 v2 完成回执的 identity。identity V4 对旧行以升级时最近发布的版本为保守下界；
-后续对账会重发，真实状态切换才推进该下界。若发现已确认版本高于已发布版本，应隔离核查，不能直接降低水位。
-切换期间暂停并排空旧版注销写入；旧版写入器不会登记恢复记录。新版本在同一次更新中脱敏档案、登记路由摘要和重试时间。
-档案脱敏后身份保持 DELETION_PENDING。后台确认目录释放并记录成功之后，下一次身份对账才发送删除完成回执；
-不要以档案 CLOSED 代替该回执。档案从未创建但已占用号码时，也会按身份事件的原始绑定恢复清理。
-目录不可用时不跳过清理；监控 `emall.user.mobile.release` 的 retry/completed 计数，并在各用户分表按
-`release_due_at` 索引检查最早的积压任务。每次领取使用独立令牌，过期后或被接管的工作进程不能登记完成；
-若 `lost-claim` 持续增加，应检查目录延迟、进程停顿和接管频率。任务完成后清空路由摘要与令牌，只保存以字段保护密钥计算的账户与路由 HMAC；
-禁止把摘要或证明写入日志。存量完成位没有证明，或当前密钥不能验证证明时，用下一次携带原始绑定的注销对账重新释放；
-不回填虚构证明。最终的 DELETED 通知不包含原始绑定，只能核对已经擦除并完成释放的档案，不能用于擦除活跃档案。
-升级前已脱敏但身份仍为 DELETION_PENDING 时，可用含原始绑定的身份对账事件恢复。若身份也已彻底删除，则需用受控的历史证据核对用户 ID 和目录键；
-不能因为用户是 CLOSED 就释放号码，也不能靠清空 Redis 或整个目录恢复。
+升级前先确认外部身份和风控服务可用。运行密钥中的 `identityProviderUrl`、`riskProviderUrl` 必须是 HTTPS 基址；订单和支付显式引用这两个必需键，缺键的 Pod 不启动。外部适配器需兼容 `POST /api/identity/sessions/validate` 和 `POST /api/risk/evaluate` 的现有请求、授权及响应约定，且身份提供方须签发网关可验证的令牌。不要将供应商接口暴露为交易网关的公共路由。
 
-手机号目录升级期间，暂停注册、恢复和注销消费及其重试，排空在途绑定与释放，并替换**全部**旧 routing 实例后再放行新 user。
-旧目录实例写入时不会检查 `user_mobile_owner_fence`；不能靠一次新版接口探活证明整个集群均已切换。
-新 user 只接受 `/user-mobile/{lookupHash}/revoke` 返回的账户和摘要都匹配的回执，不会降级到旧布尔接口。
-即使当时没有路由，成功调用也永久禁止该账户再获取任何手机号；同一号码仍可由新账户绑定。
-目录的禁绑记录只有账户 ID 和撤销位，不保存号码；不得定时清理。备份、恢复和容量预算须覆盖该表及路由表。
-恢复两表到同一个一致性时间点，并核对快照之后的注销再开放写入，不能只恢复路由表。
-旧版释放证明只证明曾经释放，并不证明目录已禁止重绑。身份仍在等待注销时，新 user 会重新核验原始绑定并申请新证明。
-升级前已完成注销的账户和积压的旧 v3 事件不会自动补上禁绑记录；切流前须核对历史擦除证据并补录、核验，无法确认时保持隔离。
+原先部署过 user、identity 的集群应先接入外部服务、验证测试账户和故障拒绝行为，再切换流量并排空旧服务。保留原账号数据、消费位点和迁移记录；缩减 Chart 不授权删除数据库或清空历史目录。旧版账户迁移步骤见 Git 提交 `3f1f98e`。
 
 不要对包含全部服务的发布使用全局 `--atomic --wait`，否则单服务迁移故障会人为扩大成整个平台回滚。发布控制器应分别
-跟踪 8 个 Job 和 9 个 Rollout 的状态，只重试或回滚失败服务。镜像 tag 不能是 `latest`；生产流水线应进一步使用
+跟踪 6 个 Job 和 7 个 Rollout 的状态，只重试或回滚失败服务。镜像 tag 不能是 `latest`；生产流水线应进一步使用
 不可变 digest，并在预生产环境完成 Server-Side Dry Run、策略检查、容量门禁和渐进式发布后再提升版本。
