@@ -16,6 +16,16 @@ final class SaturationMetricsReader {
     private SaturationMetricsReader() {
     }
 
+    static Map<String, Double> readForRun(Path path, String runId, boolean multipleRuns) {
+        if (path != null && Files.isDirectory(path)) {
+            return read(path.resolve(LoadTestOptions.sanitizeRunId(runId) + ".json"));
+        }
+        if (path != null && multipleRuns) {
+            throw new IllegalArgumentException("multiple runs require a directory of per-run saturation snapshots");
+        }
+        return read(path);
+    }
+
     static Map<String, Double> read(Path path) {
         if (path == null) {
             return Map.of();

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.time.Instant;
 
 final class CapacityEvidenceVerifier {
     private static final Set<String> REQUIRED_PATTERNS =
@@ -20,8 +21,14 @@ final class CapacityEvidenceVerifier {
         }
         List<CapacityReport> sorted = reports.stream().sorted(Comparator.comparing(CapacityReport::runId)).toList();
         List<String> reasons = new ArrayList<>();
+        if (requiredRepetitions < 2) {
+            reasons.add("at least two independent runs per pattern are required");
+        }
         Set<String> runIds = new HashSet<>();
         for (CapacityReport report : sorted) {
+            if (report.schemaVersion() != CapacityReport.CURRENT_SCHEMA) {
+                reasons.add("unsupported capacity report schema: " + report.runId());
+            }
             if (!runIds.add(report.runId())) {
                 reasons.add("duplicate run ID: " + report.runId());
             }
@@ -30,8 +37,39 @@ final class CapacityEvidenceVerifier {
             }
         }
 
+        Instant previousEnd = null;
+        for (var report : sorted.stream().sorted(Comparator.comparing(r -> Instant.parse(r.startedAt()))).toList()) {
+            Instant start = Instant.parse(report.startedAt());
+            Instant end = Instant.parse(report.finishedAt());
+            if (!end.isAfter(start) || previousEnd != null && start.isBefore(previousEnd)) {
+                reasons.add("invalid or overlapping evidence measurement window: " + report.runId());
+            }
+            if (previousEnd == null || end.isAfter(previousEnd)) {
+                previousEnd = end;
+            }
+        }
         Map<String, List<CapacityReport>> byPattern =
                 sorted.stream().collect(Collectors.groupingBy(CapacityReport::pattern));
+        if (sorted.stream().map(CapacityReport::metadata).distinct().count() > 1) {
+            reasons.add("deployment, resources and authentication must match across evidence runs");
+        }
+        if (sorted.stream().map(CapacityReport::scenario).distinct().count() > 1
+                || sorted.stream().map(CapacityReport::dataModel).distinct().count() > 1) {
+            reasons.add("scenario, data cardinalities and traffic mix must match across evidence runs");
+        }
+        if (sorted.stream().map(CapacityReport::thresholds).distinct().count() > 1 || sorted.stream().map(report -> {
+            var model = report.capacityModel();
+            return new WorkerReport.CapacityInputs(model.projectedCells(), model.scalingEfficiency(), model.headroom(),
+                    model.targetPeakConcurrency(), model.sessionThinkSeconds());
+        }).distinct().count() > 1) {
+            reasons.add("SLO thresholds and projection assumptions must match across evidence runs");
+        }
+        byPattern.forEach((pattern, runs) -> {
+            if (runs.stream().map(report -> List.of(report.expectedWorkers(), report.maxInflightPerWorker(),
+                    report.globalTargetQps())).distinct().count() > 1) {
+                reasons.add(pattern + " repetitions must use the same generator configuration and target QPS");
+            }
+        });
         Set<String> missingPatterns = new LinkedHashSet<>(REQUIRED_PATTERNS);
         missingPatterns.removeAll(byPattern.keySet());
         if (!missingPatterns.isEmpty()) {

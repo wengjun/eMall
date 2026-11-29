@@ -67,7 +67,7 @@ reports:
 
 saturationMetrics:
   enabled: false
-  file: /reports/saturation-metrics.json
+  file: /reports/saturation
 
 resources:
   requests:

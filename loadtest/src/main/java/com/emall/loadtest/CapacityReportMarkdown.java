@@ -36,7 +36,7 @@ final class CapacityReportMarkdown {
         tableRow(text, "P50", micros(report.metrics().p50Micros()));
         tableRow(text, "P95", micros(report.metrics().p95Micros()));
         tableRow(text, "P99", micros(report.metrics().p99Micros()));
-        tableRow(text, "Peak in-flight", report.metrics().peakInflight());
+        tableRow(text, "In-flight upper bound (sum of worker peaks)", report.metrics().peakInflight());
         tableRow(text, "Maximum scheduler lag", micros(report.metrics().maxSchedulerLagMicros()));
 
         text.append("\n## Data and resources\n\n");

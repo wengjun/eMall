@@ -9,6 +9,7 @@ public record CapacityReport(int schemaVersion, String runId, String status, Lis
         String histogram, List<StageAggregate> stages, GeneratorSummary generator, WorkerReport.RunMetadata metadata,
         WorkerReport.DataModel dataModel, Map<String, Double> saturationMetrics, WorkerReport.Thresholds thresholds,
         CapacityModel capacityModel, String faultExperiment) {
+    static final int CURRENT_SCHEMA = 2;
 
     public record AggregateMetrics(long attempted, long completed, long success, long failed, long backpressureRejected,
             double errorRate, double measuredQps, long p50Micros, long p95Micros, long p99Micros, long maxMicros,

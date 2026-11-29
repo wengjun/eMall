@@ -140,14 +140,19 @@ java -jar loadtest/target/loadtest-0.1.0-SNAPSHOT-all.jar
 
 实际报告还应增加 MySQL 慢 SQL、锁等待、复制延迟，Redis 内存、热 key、命中率，Kafka 生产/消费速率和 DLT，
 JVM GC/堆/线程池队列，Outbox、补偿、对账和 Saga 积压。coordinator 通过
-`EMALL_LOAD_SATURATION_FILE` 读取文件，缺少最小字段时只能生成 `BASELINE_ONLY`。
+`EMALL_LOAD_SATURATION_FILE` 可指向存放 `<runId>.json` 的目录。汇总多轮时不能共用一个指标文件；
+如果 Worker 已按各自运行窗口记录了指标，可以不另提供协调器快照。单轮仍可显式指定一个文件。缺少最小字段只能生成 `BASELINE_ONLY`。
 
 ## 报告状态
 
 - `INVALID`：worker 不完整、索引重复、压测端背压拒绝、生成器 CPU/堆或调度滞后成为瓶颈。
 - `BASELINE_ONLY`：请求可执行，但缺少预生产、完整 Git SHA、资源清单、数据规模、饱和指标或场景验收证据。
 - `PREPRODUCTION_RUN_ELIGIBLE`：单轮预生产测试通过，可以进入重复证据套件。
-- `VERIFIED`：六种负载模式均达到配置的重复次数、使用同一 Git 和环境、基线波动不超过 10%，且容量模型达到目标。
+- `VERIFIED`：六种模式每种至少两轮，且达到配置的重复次数；各轮时间不重叠、声明的部署和负载规格一致、基线吞吐变异系数不超过 10%，容量模型达标。
+
+v2 汇总按最早 Worker 启动到最晚 Worker 结束的墙钟跨度计算成功吞吐，分母不小于最长 Worker 自报耗时。
+所有 Worker 的公共测量窗口不足该时长的 90% 时，本轮不能参与容量认证。请同步发压机器时钟；各 Worker 的局部在途峰值之和只是上界。
+旧版 Worker 原始文件可重新汇总；不可直接沿用 v1 汇总的吞吐结论。
 
 工具不会因为配置了 `1000000` 就输出 `VERIFIED`。默认本地运行必然是 `UNVERIFIED`，这是防止错误容量声明的保护机制。
 
@@ -169,4 +174,8 @@ projectedPeakConcurrency = projectedQps * sessionThinkSeconds
 
 一次可信容量验收至少包含：环境名称、完整 Git SHA、服务实例和资源、数据集规模、场景比例、目标和实测 QPS、峰值
 在途、P50/P95/P99、错误率、429/5xx/超时、生成器资源、各层饱和指标、单 Cell 安全容量、扩展效率和故障恢复结果。
-只有 `capacity-evidence.json` 为 `VERIFIED` 时，才能对对应 Git 版本和部署规格声明目标容量已验证。
+`capacity-evidence.json` 的 `VERIFIED` 表示所提交的一组运行符合工具的重复性和**容量模型**条件，不代表直接观测到百万连接或百万在途请求。
+汇总器比较 Git、环境、资源声明、实例数、数据基数、流量配比、SLO 和容量模型输入；同一模式重跑时还要求发压配置一致。
+这些是报告中的声明，仍需用部署清单、数据库统计和监控核对实际机器、数据规模和 Cell 拓扑。
+不要把多 Cell 的合计吞吐当作单 Cell 基线再乘一次 Cell 数。只有同时附上对应部署下实测的连接数、在途数、成功业务吞吐、
+SLO 及故障后对账，才能对外声明相应口径的容量；模型推算应单列，并注明假设。

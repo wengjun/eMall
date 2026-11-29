@@ -27,6 +27,24 @@ class CapacityEvidenceVerifierTest {
     }
 
     @Test
+    void rejectsMixedProfilesLegacyQpsAndOverlappingRunsEvenWithDistinctIds() {
+        var baseline = report("constant-1", "constant", 1000.0);
+        var changed = new CapacityReport(1, "different-id", baseline.status(), List.of(), "read-heavy",
+                baseline.pattern(), baseline.startedAt(), baseline.finishedAt(), 8, 8, true, 4_000, 1_000,
+                baseline.metrics(), baseline.histogram(), baseline.stages(), baseline.generator(),
+                new WorkerReport.RunMetadata("preprod-a", "preproduction", baseline.metadata().gitCommit(),
+                        "multi-cell", "32C64G", 8, "per-user-fixture"),
+                baseline.dataModel(), Map.of(), new WorkerReport.Thresholds(0.99, 100_000L, 250_000L, 0.85),
+                baseline.capacityModel(), "");
+        var result = new CapacityEvidenceVerifier().verify(List.of(baseline, changed), 1);
+        assertThat(result.status()).isEqualTo("UNVERIFIED");
+        assertThat(result.reasons()).anyMatch(s -> s.contains("unsupported capacity report schema"))
+                .anyMatch(s -> s.contains("overlapping evidence")).anyMatch(s -> s.contains("deployment, resources"))
+                .anyMatch(s -> s.contains("scenario, data")).anyMatch(s -> s.contains("SLO thresholds"))
+                .anyMatch(s -> s.contains("generator configuration")).anyMatch(s -> s.contains("at least two"));
+    }
+
+    @Test
     void shouldNotVerifyMissingOrIneligibleEvidence() {
         CapacityReport baseline = report("constant-1", "constant", 1_000.0);
 
@@ -49,9 +67,11 @@ class CapacityEvidenceVerifierTest {
         WorkerReport.Thresholds thresholds = new WorkerReport.Thresholds(0.01, 100_000L, 250_000L, 0.85);
         CapacityReport.CapacityModel model = new CapacityReport.CapacityModel(qps, qps * 0.7, 100, 0.8, 0.7, qps * 56.0,
                 30.0, 1_000_000L, qps * 1_680.0, true, "test formula");
-        return new CapacityReport(1, runId, "PREPRODUCTION_RUN_ELIGIBLE", List.of(), "checkout", pattern,
-                "2026-01-01T00:00:00Z", "2026-01-01T00:10:00Z", 4, 4, true, 1_000, 2_000, metrics, "", List.of(),
-                generator, metadata, dataModel, Map.of(), thresholds, model,
+        var start = java.time.Instant.parse("2026-01-01T00:00:00Z")
+                .plusSeconds((PATTERNS.indexOf(pattern) * 2L + (runId.endsWith("-2") ? 1 : 0)) * 600);
+        return new CapacityReport(CapacityReport.CURRENT_SCHEMA, runId, "PREPRODUCTION_RUN_ELIGIBLE", List.of(),
+                "checkout", pattern, start.toString(), start.plusSeconds(600).toString(), 4, 4, true, 1_000, 2_000,
+                metrics, "", List.of(), generator, metadata, dataModel, Map.of(), thresholds, model,
                 pattern.equals("fault_recovery") ? "chaos-1" : "");
     }
 }

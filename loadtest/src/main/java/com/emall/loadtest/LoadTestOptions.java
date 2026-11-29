@@ -183,7 +183,7 @@ record LoadTestOptions(String baseUrl, int ratePerSecond, Duration duration, int
         return normalized;
     }
 
-    private static String sanitizeRunId(String value) {
+    static String sanitizeRunId(String value) {
         String normalized = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
         if (normalized.isBlank() || !normalized.matches("[a-z0-9._-]+")) {
             throw new IllegalArgumentException("run ID may contain only letters, digits, '.', '_' and '-'");

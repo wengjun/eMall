@@ -54,7 +54,7 @@ kubectl wait --for=condition=complete job/capacity-constant-001-checkout-constan
 ## 收集饱和指标
 
 worker 结束后，根据准确的开始/结束时间从 Prometheus 和各中间件导出指标，写入共享卷的
-`/reports/saturation-metrics.json`。字段与单位见[容量验证说明](../../docs/capacity-verification.md#饱和指标)。
+`/reports/saturation/<runId>.json`，一轮一份。字段与单位见[容量验证说明](../../docs/capacity-verification.md#饱和指标)。
 
 ## 启动 coordinator
 
@@ -64,10 +64,9 @@ coordinator 必须在所有 worker 和指标采集结束后单独启动。将所
 helm upgrade --install capacity-evidence ops/loadtest `
   --namespace emall-loadtest `
   --set mode=coordinator `
-  --set runId=evidence-001 `
+  --set runId=all `
   --set reports.existingClaim=emall-capacity-reports `
   --set saturationMetrics.enabled=true `
-  --set evidence.runIds='checkout-constant-001,checkout-step-001' `
   --set evidence.requireVerified=true
 ```
 

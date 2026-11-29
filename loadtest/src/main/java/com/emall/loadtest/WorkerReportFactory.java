@@ -42,7 +42,8 @@ final class WorkerReportFactory {
                 options.pattern().name().toLowerCase(), startedAt.toString(), finishedAt.toString(), elapsed.toMillis(),
                 options.ratePerSecond(), options.localRate(options.ratePerSecond()), options.maxInflight(),
                 requestMetrics, HistogramCodec.encode(snapshot.histogram()), stageReports(options, snapshot.stages()),
-                generator, metadata, dataModel, SaturationMetricsReader.read(options.saturationFile()), thresholds,
+                generator, metadata, dataModel,
+                SaturationMetricsReader.readForRun(options.saturationFile(), options.runId(), false), thresholds,
                 capacityInputs, options.faultExperiment());
     }
 

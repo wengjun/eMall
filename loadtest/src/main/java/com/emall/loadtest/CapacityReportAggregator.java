@@ -53,7 +53,7 @@ final class CapacityReportAggregator {
                 capacityModel(first, metrics, complete && simultaneous, generator.bottleneck());
         String status = status(complete, generator, reasons);
 
-        return new CapacityReport(1, first.runId(), status, List.copyOf(reasons),
+        return new CapacityReport(CapacityReport.CURRENT_SCHEMA, first.runId(), status, List.copyOf(reasons),
                 first.scenario(), first.pattern(), earliest.toString(), latest.toString(), first.workerCount(),
                 workers.size(), complete, first.globalTargetQps(), first.maxInflight(), metrics,
                 HistogramCodec.encode(latency), stages, generator, first.metadata(), first.dataModel(), saturation,
@@ -72,6 +72,8 @@ final class CapacityReportAggregator {
             }
             if (!worker.runId().equals(first.runId()) || worker.workerCount() != first.workerCount()
                     || worker.globalTargetQps() != first.globalTargetQps()
+                    || worker.maxInflight() != first.maxInflight()
+                    || !worker.faultExperiment().equals(first.faultExperiment())
                     || !worker.scenario().equals(first.scenario()) || !worker.pattern().equals(first.pattern())
                     || !worker.thresholds().equals(first.thresholds())
                     || !worker.capacityInputs().equals(first.capacityInputs())

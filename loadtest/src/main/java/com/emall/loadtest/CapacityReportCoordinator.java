@@ -25,8 +25,9 @@ final class CapacityReportCoordinator {
         }
         Map<String, List<WorkerReport>> byRun = workers.stream().collect(Collectors.groupingBy(WorkerReport::runId));
         List<CapacityReport> reports = new ArrayList<>();
-        Map<String, Double> coordinatorSaturation = SaturationMetricsReader.read(options.saturationFile());
         byRun.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+            var coordinatorSaturation =
+                    SaturationMetricsReader.readForRun(options.saturationFile(), entry.getKey(), byRun.size() > 1);
             CapacityReport report = aggregator.aggregate(entry.getValue(), coordinatorSaturation);
             reportStore.writeCapacity(report);
             reports.add(report);

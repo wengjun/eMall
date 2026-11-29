@@ -1,6 +1,7 @@
 package com.emall.loadtest;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -17,6 +18,27 @@ import org.junit.jupiter.api.io.TempDir;
 class DistributedLoadTestIT {
     @TempDir
     Path reportDirectory;
+
+    @Test
+    void coordinatorPersistsButDoesNotCertifyTimeSkewedWorkerFiles() throws Exception {
+        var store = new LoadTestReportStore(reportDirectory);
+        store.writeWorker(CapacityReportAggregatorTest.worker(0, 2, 1000));
+        store.writeWorker(
+                CapacityReportAggregatorTest.worker(1, 2, 1000, "2026-01-01T00:00:04Z", "2026-01-01T00:00:05Z"));
+        var env = LoadTestOptionsTest.environment();
+        env.put("EMALL_LOAD_RUN_ID", "aggregate-test");
+        env.put("EMALL_LOAD_REQUIRE_VERIFIED_EVIDENCE", "true");
+        var coordinator = new CapacityReportCoordinator(LoadTestOptions.from(new String[0], env), store);
+        assertThatThrownBy(coordinator::aggregate).hasMessageContaining("capacity evidence gate failed");
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var result = mapper.readValue(reportDirectory.resolve("aggregate-test.capacity.json").toFile(),
+                CapacityReport.class);
+        assertThat(result.schemaVersion()).isEqualTo(CapacityReport.CURRENT_SCHEMA);
+        assertThat(result.metrics().measuredQps()).isEqualTo(0.4);
+        assertThat(result.reasons()).anyMatch(reason -> reason.contains("measurement windows"));
+        assertThat(mapper.readTree(reportDirectory.resolve("capacity-evidence.json").toFile()).get("status").asText())
+                .isEqualTo("UNVERIFIED");
+    }
 
     @Test
     void shouldDriveRealHttpTrafficWithBoundedInflightAndPersistReport() throws Exception {
