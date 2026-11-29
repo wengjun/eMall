@@ -243,6 +243,16 @@ class KubernetesRuntimeManifestIT {
     private record Render(int exitCode, String output) {
     }
 
+    @Test
+    void rejectsSharedWitnessCredentials() throws Exception {
+        var exposed = render("--set-string", "global.env.EMALL_ROUTING_WITNESS_URL=placeholder");
+        assertThat(exposed.exitCode()).isNotZero();
+        assertThat(exposed.output()).contains("must not be placed in the shared environment");
+        var shared = render("--set", "database.witnessSecretName=emall-runtime-secret");
+        assertThat(shared.exitCode()).isNotZero();
+        assertThat(shared.output()).contains("must not be the shared runtime secret");
+    }
+
     private Render render(String... overrides) throws Exception {
         Path helm = helmExecutable();
         if (helm == null) {

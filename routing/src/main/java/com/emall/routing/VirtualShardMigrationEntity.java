@@ -38,6 +38,8 @@ public class VirtualShardMigrationEntity {
     // transitions.
     @TableField(exist = false)
     private VirtualShardMigrationEvidence switchEvidence;
+    @TableField(exist = false)
+    private String recoveryIncident;
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
     @TableField(value = "updated_at", fill = FieldFill.INSERT_UPDATE)

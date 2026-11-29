@@ -153,6 +153,15 @@ spec:
               value: {{ .name | quote }}
             - name: JAVA_TOOL_OPTIONS
               value: -Djava.io.tmpdir=/tmp
+            {{- if eq .name "routing" }}
+            {{- range $key := list "url" "username" "password" }}
+            - name: EMALL_ROUTING_WITNESS_{{ upper $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.database.witnessSecretName | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
             {{- if .sharding }}
             {{- $cfg := $.Values.database.shardConnections }}
             {{- $allocation := default $cfg.serviceBudget .shardConnectionBudget }}
@@ -191,6 +200,9 @@ spec:
               value: "0"
             {{- end }}
             {{- range $name, $value := .env }}
+            {{- if hasPrefix "EMALL_ROUTING_WITNESS_" (upper $name) }}
+            {{- fail "configure the independent witness through database.witnessSecretName" }}
+            {{- end }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}

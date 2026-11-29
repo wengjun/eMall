@@ -133,6 +133,35 @@ class DirectoryHttpTransportIT {
                 });
     }
 
+    @Test
+    void denialAtHeadersRevokesCachedPointEvenWhenTheErrorBodyStalls() {
+        var points = new AtomicInteger();
+        server.createContext("/internal/virtual-shards/verified/user", exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/1")) {
+                if (points.incrementAndGet() == 1) {
+                    String digest = exchange.getRequestHeaders().getFirst(VerifiedShardDirectory.LAYOUT_HEADER);
+                    send(exchange, 200, "{\"success\":true,\"data\":{\"namespace\":\"user\",\"requestedShard\":1,"
+                            + "\"virtualShardCount\":16,\"layoutSha256\":\"" + digest + "\",\"overrides\":[]}}");
+                } else {
+                    send(exchange, 409, "{}");
+                }
+            } else {
+                stalled(exchange, 409, "{", "}");
+            }
+        });
+        context.run(ctx -> {
+            var placements = ctx.getBean(VirtualShardPlacementProvider.class);
+            assertThat(placements.resolve("user", 1, ShardAccessMode.WRITE)).isNotNull();
+            var scan =
+                    executor.submit(() -> placements.activePhysicalPlacements("user", "users", ShardAccessMode.READ));
+            assertThat(received.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> scan.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(BusinessException.class);
+            assertThatThrownBy(() -> placements.resolve("user", 1, ShardAccessMode.READ))
+                    .isInstanceOf(BusinessException.class);
+            assertThat(points).hasValue(2);
+        });
+    }
+
     private void send(HttpExchange exchange, int status, String body) throws IOException {
         try (exchange) {
             exchange.getResponseHeaders().set("Content-Type", "application/json");

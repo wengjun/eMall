@@ -75,6 +75,7 @@ global:
     EMALL_INTERNAL_REQUIRE_APPROVAL: "true"
 
 database:
+  witnessSecretName: emall-routing-witness
   host: mysql
   port: 3306
   jdbcParameters: useUnicode=true&characterEncoding=utf8&serverTimezone=UTC

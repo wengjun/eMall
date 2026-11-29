@@ -7,13 +7,23 @@ import com.emall.common.exception.BusinessException;
 import com.emall.common.sharding.PhysicalShardPlacement;
 import com.emall.common.sharding.ShardMigrationState;
 import com.emall.common.sharding.VirtualShardPlacement;
+import com.emall.common.sharding.VerifiedShardDirectory;
+import com.emall.common.sharding.ShardBaseLayout;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -21,7 +31,9 @@ import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 @Service
@@ -31,40 +43,133 @@ public class VirtualShardMigrationService {
     private final VirtualShardMigrationProperties properties;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final VirtualShardVersionWitness witness;
+    private final TransactionTemplate local;
 
     @Autowired
     public VirtualShardMigrationService(VirtualShardMigrationMapper mapper,
             VirtualShardMigrationAuditMapper auditMapper, VirtualShardMigrationProperties properties,
-            ObjectMapper objectMapper) {
-        this(mapper, auditMapper, properties, objectMapper, Clock.systemUTC());
-    }
-
-    VirtualShardMigrationService(VirtualShardMigrationMapper mapper, VirtualShardMigrationAuditMapper auditMapper,
-            VirtualShardMigrationProperties properties, ObjectMapper objectMapper, Clock clock) {
+            ObjectMapper objectMapper, VirtualShardVersionWitness witness, PlatformTransactionManager transactions) {
         this.mapper = mapper;
         this.auditMapper = auditMapper;
         this.properties = properties;
         this.objectMapper = objectMapper;
-        this.clock = clock;
+        this.clock = Clock.systemUTC();
+        this.witness = witness;
+        local = new TransactionTemplate(transactions);
+        local.setTimeout(3);
         properties.validate();
     }
 
-    @Transactional(readOnly = true)
     public Optional<VirtualShardPlacement> resolve(String namespace, int virtualShard) {
         validateCoordinate(namespace, virtualShard);
-        return Optional.ofNullable(mapper.selectById(placementId(namespace, virtualShard))).map(this::toDomain);
+        return verifiedCoordinate(namespace, virtualShard, mapper.selectById(placementId(namespace, virtualShard)));
     }
 
-    @Transactional(readOnly = true)
     public List<VirtualShardPlacement> list(String namespace) {
-        validateNamespace(namespace);
-        return mapper
-                .selectList(new QueryWrapper<VirtualShardMigrationEntity>().eq("namespace", namespace)
-                        .orderByAsc("virtual_shard").last("LIMIT " + properties.getVirtualShardCount()))
-                .stream().map(this::toDomain).toList();
+        return directoryView(namespace, null).overrides();
     }
 
-    @Transactional
+    VerifiedShardDirectory directoryView(String namespace, Integer shard) {
+        requireNoAmbientTransaction();
+        validateNamespace(namespace);
+        List<VirtualShardPlacement> rows;
+        if (shard != null) {
+            validateCoordinate(namespace, shard);
+            rows = Optional.ofNullable(mapper.selectById(placementId(namespace, shard))).map(this::toDomain).stream()
+                    .toList();
+        } else {
+            rows = mapper
+                    .selectList(new QueryWrapper<VirtualShardMigrationEntity>().eq("namespace", namespace)
+                            .orderByAsc("virtual_shard").last("LIMIT " + properties.getVirtualShardCount()))
+                    .stream().map(this::toDomain).toList();
+        }
+        var digest = witness.verify(namespace, shard, virtualShardCount(), rows);
+        return new VerifiedShardDirectory(namespace, virtualShardCount(), shard, digest, rows);
+    }
+
+    int virtualShardCount() {
+        return properties.getVirtualShardCount();
+    }
+
+    public void enrollWitness(Path file, String approvedSha256) throws IOException {
+        enrollWitness(file, approvedSha256, false);
+    }
+
+    void enrollWitness(Path file, String approvedSha256, boolean attach) throws IOException {
+        requireNoAmbientTransaction();
+        if (approvedSha256 == null || !approvedSha256.matches("[a-fA-F0-9]{64}")) {
+            throw badRequest("an independently approved SHA-256 is required");
+        }
+        byte[] bytes;
+        int maximumBytes = 64 * 1024 * 1024;
+        try (var input = Files.newInputStream(file)) {
+            bytes = input.readNBytes(maximumBytes + 1);
+        }
+        if (bytes.length > maximumBytes) {
+            throw badRequest("witness inventory exceeds its size limit");
+        }
+        String approvedFileDigest = sha256(bytes);
+        if (!approvedFileDigest.equalsIgnoreCase(approvedSha256)) {
+            throw badRequest("witness inventory does not match the approved digest");
+        }
+        var inventory = objectMapper.readerFor(WitnessInventory.class)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .<WitnessInventory>readValue(bytes);
+        validateNamespace(inventory.namespace());
+        if (inventory.baseLayout() == null || inventory.baseLayout().virtualShardCount() != virtualShardCount()) {
+            throw badRequest("approved base layout with matching virtual shard count is required");
+        }
+        if (inventory.virtualShardCount() != virtualShardCount() || inventory.placements() == null
+                || inventory.placements().size() > virtualShardCount()) {
+            throw badRequest("invalid witness inventory topology");
+        }
+        var seen = new HashSet<Integer>();
+        var entries = new ArrayList<VirtualShardVersionWitness.Entry>();
+        for (var row : inventory.placements()) {
+            if (row == null || row.getVirtualShard() == null || row.getMappingVersion() == null
+                    || row.getMappingVersion() < 2 || !inventory.namespace().equals(row.getNamespace())
+                    || !placementId(inventory.namespace(), row.getVirtualShard()).equals(row.getPlacementId())
+                    || !seen.add(row.getVirtualShard()) || row.getCreatedAt() == null || row.getUpdatedAt() == null
+                    || row.getCutoverCompleted() == null || !StringUtils.hasText(row.getOperatorName())
+                    || row.getOperatorName().length() > 128) {
+                throw badRequest("invalid or duplicate witness inventory coordinate");
+            }
+            validateCoordinate(inventory.namespace(), row.getVirtualShard());
+            var placement = toDomain(row);
+            var tables = inventory.baseLayout().tables().keySet();
+            if (!tables.equals(placement.primary().physicalTables().keySet()) || placement.migrationTarget() != null
+                    && !tables.equals(placement.migrationTarget().physicalTables().keySet())) {
+                throw badRequest("inventory placement does not cover the approved logical tables");
+            }
+            entries.add(new VirtualShardVersionWitness.Entry(placement, row));
+        }
+        witness.enroll(inventory.namespace(), inventory.baseLayout(), entries, attach, approvedFileDigest);
+    }
+
+    private record WitnessInventory(String namespace, int virtualShardCount, ShardBaseLayout baseLayout,
+            List<VirtualShardMigrationEntity> placements) {
+    }
+
+    private String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable", ex);
+        }
+    }
+
+    private Optional<VirtualShardPlacement> verifiedCoordinate(String namespace, int shard,
+            VirtualShardMigrationEntity entity) {
+        requireNoAmbientTransaction();
+        var result = Optional.ofNullable(entity).map(this::toDomain);
+        witness.verify(namespace, shard, virtualShardCount(), result.stream().toList());
+        return result;
+    }
+
     public VirtualShardPlacement start(String namespace, int virtualShard, PhysicalShardPlacement source,
             PhysicalShardPlacement target, Long expectedVersion, String operator) {
         validateCoordinate(namespace, virtualShard);
@@ -72,10 +177,17 @@ public class VirtualShardMigrationService {
         if (source == null || target == null || source.equals(target)) {
             throw badRequest("source and target placements must be present and different");
         }
+        if (!source.physicalTables().keySet().equals(target.physicalTables().keySet())) {
+            throw badRequest("migration source and target must cover the same logical tables");
+        }
         String id = placementId(namespace, virtualShard);
         VirtualShardMigrationEntity current = mapper.selectById(id);
+        verifiedCoordinate(namespace, virtualShard, current);
         Instant now = databasePrecision(clock.instant());
         if (current == null) {
+            if (!source.equals(witness.baseline(namespace, virtualShard))) {
+                throw conflict("migration source differs from the approved base placement");
+            }
             if (expectedVersion != null && expectedVersion != 1L) {
                 throw conflict("virtual shard mapping version changed; reload before retrying");
             }
@@ -93,12 +205,15 @@ public class VirtualShardMigrationService {
             created.setOperatorName(operator);
             created.setCreatedAt(databaseTime(now));
             created.setUpdatedAt(databaseTime(now));
-            try {
-                mapper.insert(created);
-            } catch (DuplicateKeyException exception) {
-                throw conflict("virtual shard migration was created concurrently");
-            }
-            audit(created, ShardMigrationState.STABLE, 1L, operator);
+            witness.advance(1L, toDomain(created), created);
+            local.executeWithoutResult(status -> {
+                try {
+                    mapper.insert(created);
+                } catch (DuplicateKeyException exception) {
+                    throw conflict("virtual shard migration was created concurrently");
+                }
+                audit(created, ShardMigrationState.STABLE, 1L, operator);
+            });
             return toDomain(created);
         }
         ShardMigrationState state = state(current);
@@ -122,7 +237,6 @@ public class VirtualShardMigrationService {
         return toDomain(current);
     }
 
-    @Transactional
     public VirtualShardPlacement advance(String namespace, int virtualShard, long expectedVersion,
             ShardMigrationState targetState, VirtualShardMigrationEvidence evidence, String operator) {
         VirtualShardMigrationEntity current = requireCurrent(namespace, virtualShard);
@@ -160,7 +274,6 @@ public class VirtualShardMigrationService {
         return toDomain(current);
     }
 
-    @Transactional
     public VirtualShardPlacement fail(String namespace, int virtualShard, long expectedVersion, String reason,
             String operator) {
         VirtualShardMigrationEntity current = requireCurrent(namespace, virtualShard);
@@ -177,7 +290,6 @@ public class VirtualShardMigrationService {
         return toDomain(current);
     }
 
-    @Transactional
     public VirtualShardPlacement rollback(String namespace, int virtualShard, long expectedVersion,
             VirtualShardMigrationEvidence evidence, String operator) {
         VirtualShardMigrationEntity current = requireCurrent(namespace, virtualShard);
@@ -219,24 +331,77 @@ public class VirtualShardMigrationService {
         entity.setMappingVersion(previousVersion + 1);
         entity.setOperatorName(operator);
         entity.setUpdatedAt(databaseTime(databasePrecision(clock.instant())));
-        int updated = mapper.update(null,
-                new UpdateWrapper<VirtualShardMigrationEntity>().set("mapping_version", entity.getMappingVersion())
-                        .set("epoch", entity.getEpoch()).set("migration_id", entity.getMigrationId())
-                        .set("state", entity.getState()).set("primary_placement_json", entity.getPrimaryPlacementJson())
-                        .set("target_placement_json", entity.getTargetPlacementJson())
-                        .set("cutover_not_before", entity.getCutoverNotBefore())
-                        .set("observation_until", entity.getObservationUntil())
-                        .set("copy_cursor", entity.getCopyCursor()).set("source_row_count", entity.getSourceRowCount())
-                        .set("target_row_count", entity.getTargetRowCount())
-                        .set("source_checksum", entity.getSourceChecksum())
-                        .set("target_checksum", entity.getTargetChecksum()).set("cdc_lag", entity.getCdcLag())
-                        .set("cutover_completed", entity.getCutoverCompleted()).set("operator_name", operator)
-                        .set("failure_reason", entity.getFailureReason()).set("updated_at", entity.getUpdatedAt())
-                        .eq("placement_id", entity.getPlacementId()).eq("mapping_version", previousVersion));
+        witness.advance(previousVersion, toDomain(entity), entity);
+        local.executeWithoutResult(status -> {
+            updateRow(entity, previousVersion);
+            audit(entity, fromState, previousVersion, operator);
+        });
+    }
+
+    public VirtualShardPlacement repairFromWitness(String namespace, int shard, long version, String operator,
+            String incident) {
+        requireNoAmbientTransaction();
+        validateCoordinate(namespace, shard);
+        requireOperator(operator);
+        if (version < 2 || incident == null || !incident.matches("[A-Za-z0-9._:-]{1,96}")) {
+            throw badRequest("a managed version and incident reference are required");
+        }
+        var id = placementId(namespace, shard);
+        var record = witness.recovery(namespace, shard, version);
+        if (!id.equals(record.getPlacementId()) || !namespace.equals(record.getNamespace())
+                || !Objects.equals(record.getVirtualShard(), shard)
+                || !Objects.equals(record.getMappingVersion(), version)) {
+            throw conflict("witness recovery coordinates do not match");
+        }
+        var restored = toDomain(record);
+        witness.verify(namespace, shard, virtualShardCount(), List.of(restored));
+        return local.execute(status -> repairLocal(record, restored, version, operator, incident));
+    }
+
+    private VirtualShardPlacement repairLocal(VirtualShardMigrationEntity record, VirtualShardPlacement restored,
+            long version, String operator, String incident) {
+        var local = mapper.selectOne(new QueryWrapper<VirtualShardMigrationEntity>()
+                .eq("placement_id", record.getPlacementId()).last("FOR UPDATE"));
+        long previous = local == null ? 1L : local.getMappingVersion();
+        if (previous == version && restored.equals(toDomain(local))) {
+            return restored;
+        }
+        if (previous >= version) {
+            throw conflict("repair will not overwrite a divergent or newer directory revision");
+        }
+        if (local == null) {
+            mapper.insert(record);
+        } else {
+            updateRow(record, previous);
+        }
+        record.setRecoveryIncident(incident);
+        audit(record, local == null ? null : state(local), previous, operator);
+        return restored;
+    }
+
+    private void updateRow(VirtualShardMigrationEntity entity, long previousVersion) {
+        int updated = mapper.update(null, new UpdateWrapper<VirtualShardMigrationEntity>()
+                .set("mapping_version", entity.getMappingVersion()).set("epoch", entity.getEpoch())
+                .set("migration_id", entity.getMigrationId()).set("state", entity.getState())
+                .set("primary_placement_json", entity.getPrimaryPlacementJson())
+                .set("target_placement_json", entity.getTargetPlacementJson())
+                .set("cutover_not_before", entity.getCutoverNotBefore())
+                .set("observation_until", entity.getObservationUntil()).set("copy_cursor", entity.getCopyCursor())
+                .set("source_row_count", entity.getSourceRowCount()).set("target_row_count", entity.getTargetRowCount())
+                .set("source_checksum", entity.getSourceChecksum()).set("target_checksum", entity.getTargetChecksum())
+                .set("cdc_lag", entity.getCdcLag()).set("cutover_completed", entity.getCutoverCompleted())
+                .set("operator_name", entity.getOperatorName()).set("failure_reason", entity.getFailureReason())
+                .set("updated_at", entity.getUpdatedAt()).eq("placement_id", entity.getPlacementId())
+                .eq("mapping_version", previousVersion));
         if (updated != 1) {
             throw conflict("virtual shard mapping changed concurrently; reload before retrying");
         }
-        audit(entity, fromState, previousVersion, operator);
+    }
+
+    private void requireNoAmbientTransaction() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("witness operations must not run inside a directory transaction");
+        }
     }
 
     private void audit(VirtualShardMigrationEntity entity, ShardMigrationState fromState, long previousVersion,
@@ -251,7 +416,7 @@ public class VirtualShardMigrationService {
         audit.setEpoch(entity.getEpoch());
         audit.setOperatorName(operator);
         audit.setSnapshotJson(writeJson(entity));
-        audit.setCreatedAt(entity.getUpdatedAt());
+        audit.setCreatedAt(databaseTime(databasePrecision(clock.instant())));
         auditMapper.insert(audit);
     }
 
@@ -376,6 +541,7 @@ public class VirtualShardMigrationService {
     private VirtualShardMigrationEntity requireCurrent(String namespace, int virtualShard) {
         validateCoordinate(namespace, virtualShard);
         VirtualShardMigrationEntity current = mapper.selectById(placementId(namespace, virtualShard));
+        verifiedCoordinate(namespace, virtualShard, current);
         if (current == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "virtual shard migration not found");
         }

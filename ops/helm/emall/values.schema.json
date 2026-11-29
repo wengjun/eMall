@@ -14,8 +14,9 @@
         },
         "database": {
             "type": "object",
-            "required": ["shardConnections"],
+            "required": ["shardConnections", "witnessSecretName"],
             "properties": {
+                "witnessSecretName": {"type": "string", "minLength": 1, "maxLength": 253},
                 "shardConnections": {
                     "type": "object",
                     "additionalProperties": false,

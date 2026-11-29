@@ -7,6 +7,7 @@ import com.emall.common.operations.InternalOperationAuthorizer;
 import com.emall.common.sharding.PhysicalShardPlacement;
 import com.emall.common.sharding.ShardMigrationState;
 import com.emall.common.sharding.VirtualShardPlacement;
+import com.emall.common.sharding.VerifiedShardDirectory;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -36,6 +37,30 @@ public class VirtualShardMigrationController {
         authorize(token);
         return ApiResponse.ok(service.resolve(namespace, virtualShard)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "virtual shard placement not found")));
+    }
+
+    @GetMapping("/verified/{namespace}/{virtualShard}")
+    public ApiResponse<VerifiedShardDirectory> verified(@PathVariable String namespace, @PathVariable int virtualShard,
+            @RequestHeader("X-Internal-Token") String token,
+            @RequestHeader(VerifiedShardDirectory.LAYOUT_HEADER) String layout) {
+        authorize(token);
+        return certifiedView(namespace, virtualShard, layout);
+    }
+
+    @GetMapping("/verified/{namespace}")
+    public ApiResponse<VerifiedShardDirectory> verified(@PathVariable String namespace,
+            @RequestHeader("X-Internal-Token") String token,
+            @RequestHeader(VerifiedShardDirectory.LAYOUT_HEADER) String layout) {
+        authorize(token);
+        return certifiedView(namespace, null, layout);
+    }
+
+    private ApiResponse<VerifiedShardDirectory> certifiedView(String ns, Integer shard, String layout) {
+        var view = service.directoryView(ns, shard);
+        if (!view.layoutSha256().equals(layout)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "client shard layout differs from the approved baseline");
+        }
+        return ApiResponse.ok(view);
     }
 
     @GetMapping

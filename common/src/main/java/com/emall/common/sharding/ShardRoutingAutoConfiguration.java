@@ -41,12 +41,12 @@ public class ShardRoutingAutoConfiguration {
     @ConditionalOnMissingBean
     public VirtualShardPlacementProvider virtualShardPlacementProvider(ShardRoutingProperties properties,
             ShardRouteDirectoryProperties directoryProperties, ObjectProvider<RestClient.Builder> builderProvider,
-            Environment environment) {
+            Environment environment, ObjectProvider<DirectoryHttpTransport> transports) {
         if (!StringUtils.hasText(properties.getMappingNamespace())) {
             properties.setMappingNamespace(environment.getProperty("spring.application.name",
                     properties.getDatabasePrefix().replace('_', '-')));
         }
-        VirtualShardPlacementProvider fallback = new StaticVirtualShardPlacementProvider(properties);
+        var fallback = new StaticVirtualShardPlacementProvider(properties);
         if (!StringUtils.hasText(directoryProperties.getEndpoint())) {
             return fallback;
         }
@@ -57,8 +57,16 @@ public class ShardRoutingAutoConfiguration {
         String internalKey = StringUtils.hasText(directoryProperties.getInternalOperationKey())
                 ? directoryProperties.getInternalOperationKey()
                 : environment.getProperty("emall.internal.operations-token", "");
-        return new HttpVirtualShardPlacementProvider(builder, directoryProperties.getEndpoint(), internalKey, fallback,
-                properties.getMappingCacheTtl(), properties.getStaleReadTtl(), properties.getVirtualShardCount());
+        var transport = transports.getObject();
+        var verified = new HttpVirtualShardPlacementProvider(transport.point(builder), transport.maintenance(builder),
+                directoryProperties.getEndpoint(), internalKey, fallback, properties.getMappingCacheTtl(),
+                properties.getStaleReadTtl(), properties.getVirtualShardCount(), System::nanoTime);
+        if (properties.isEnabled()) {
+            org.slf4j.LoggerFactory.getLogger(ShardRoutingAutoConfiguration.class).info(
+                    "Shard writer namespace={} layoutSha256={}", properties.mappingNamespace(),
+                    verified.layoutSha256());
+        }
+        return verified;
     }
 
     @Bean

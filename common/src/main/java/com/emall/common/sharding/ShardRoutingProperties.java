@@ -21,6 +21,10 @@ public class ShardRoutingProperties {
     }
 
     public int virtualShard(long key) {
+        return virtualShard(key, keyHash, virtualShardCount);
+    }
+
+    static int virtualShard(long key, KeyHash keyHash, int virtualShardCount) {
         if (keyHash == KeyHash.MIX64_V2) {
             // Mix the timestamp and worker bits as well as the Snowflake sequence.
             key = (key ^ (key >>> 30)) * 0xbf58476d1ce4e5b9L;

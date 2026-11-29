@@ -24,11 +24,18 @@ import org.springframework.boot.test.context.SpringBootTest;
         "spring.datasource.url=jdbc:h2:mem:virtual-shard;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
         "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.datasource.driver-class-name=org.h2.Driver", "spring.flyway.enabled=true",
-        "spring.cloud.nacos.discovery.enabled=false", "spring.cloud.nacos.config.enabled=false",
-        "emall.security.auth.enabled=false", "emall.routing.virtual-shard-migration.mapping-cache-ttl=1ms",
+        "emall.routing.witness.url=jdbc:h2:mem:migration_witness;MODE=MySQL;DB_CLOSE_DELAY=-1",
+        "emall.routing.witness.username=sa", "spring.cloud.nacos.discovery.enabled=false",
+        "spring.cloud.nacos.config.enabled=false", "emall.security.auth.enabled=false",
+        "emall.routing.virtual-shard-migration.mapping-cache-ttl=1ms",
         "emall.routing.virtual-shard-migration.minimum-cutover-delay=2ms",
         "emall.routing.virtual-shard-migration.observation-period=1ms"})
 class VirtualShardMigrationPersistenceTest {
+    @org.junit.jupiter.api.BeforeAll
+    static void initializeWitness() {
+        WitnessFixture.initialize("jdbc:h2:mem:migration_witness;MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "", "order",
+                "rollback", "payment");
+    }
     @Autowired
     private VirtualShardMigrationService service;
     @Autowired
@@ -40,7 +47,7 @@ class VirtualShardMigrationPersistenceTest {
         String ns = rollback ? "rollback" : "order";
         JdbcTemplate oldDb = dataShard();
         JdbcTemplate newDb = dataShard();
-        PhysicalShardPlacement source = placement("emall_order_00", 0, "cell-a", "orders_00");
+        PhysicalShardPlacement source = WitnessFixture.layout().placement(42);
         PhysicalShardPlacement target = placement("emall_order_08", 8, "cell-b", "orders_00");
 
         var preparing = service.start(ns, 42, source, target, 1L, "capacity-controller");
@@ -143,7 +150,7 @@ class VirtualShardMigrationPersistenceTest {
 
     @Test
     void rollsBackBeforeCutoverWithoutChangingEpoch() {
-        PhysicalShardPlacement source = placement("emall_payment_00", 0, "cell-a", "payments_00");
+        PhysicalShardPlacement source = WitnessFixture.layout().placement(7);
         PhysicalShardPlacement target = placement("emall_payment_08", 8, "cell-b", "payments_00");
 
         var preparing = service.start("payment", 7, source, target, 1L, "capacity-controller");
