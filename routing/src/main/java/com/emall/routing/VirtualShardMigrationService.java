@@ -143,6 +143,7 @@ public class VirtualShardMigrationService {
             }
             case OBSERVING -> {
                 requireDelayElapsed(current.getCutoverNotBefore(), "cutover propagation delay has not elapsed");
+                requireFenceEvidence(current, evidence);
                 swapPlacements(current);
                 current.setEpoch(current.getEpoch() + 1);
                 current.setCutoverCompleted(true);
@@ -177,7 +178,8 @@ public class VirtualShardMigrationService {
     }
 
     @Transactional
-    public VirtualShardPlacement rollback(String namespace, int virtualShard, long expectedVersion, String operator) {
+    public VirtualShardPlacement rollback(String namespace, int virtualShard, long expectedVersion,
+            VirtualShardMigrationEvidence evidence, String operator) {
         VirtualShardMigrationEntity current = requireCurrent(namespace, virtualShard);
         requireVersion(current, expectedVersion);
         requireOperator(operator);
@@ -198,6 +200,8 @@ public class VirtualShardMigrationService {
             current.setCutoverNotBefore(databaseTime(now.plus(properties.getMinimumCutoverDelay())));
         } else {
             requireDelayElapsed(current.getCutoverNotBefore(), "rollback propagation delay has not elapsed");
+            requireFenceEvidence(current, evidence);
+            applyEvidence(current, evidence);
             swapPlacements(current);
             current.setEpoch(current.getEpoch() + 1);
             current.setState(ShardMigrationState.ROLLED_BACK.name());
@@ -318,6 +322,25 @@ public class VirtualShardMigrationService {
         }
     }
 
+    private void requireFenceEvidence(VirtualShardMigrationEntity current, VirtualShardMigrationEvidence evidence) {
+        var fence = evidence == null ? null : evidence.fence();
+        if (fence == null || !fence.writesDrained() || !current.getMigrationId().equals(fence.migrationId())
+                || fence.mappingVersion() != current.getMappingVersion() || fence.sampledAt() == null
+                || fence.sampledAt().isBefore(domainTime(current.getCutoverNotBefore()))
+                || fence.sampledAt().isAfter(clock.instant())) {
+            throw conflict("current post-fence evidence and drained writers are required to switch the primary");
+        }
+        if (!StringUtils.hasText(evidence.copyCursor()) || evidence.copyCursor().length() > 512
+                || evidence.sourceRowCount() == null || evidence.sourceRowCount() < 0
+                || !evidence.sourceRowCount().equals(evidence.targetRowCount())
+                || !Objects.equals(evidence.cdcLag(), 0L) || !StringUtils.hasText(evidence.sourceChecksum())
+                || evidence.sourceChecksum().length() > 128
+                || !evidence.sourceChecksum().equals(evidence.targetChecksum())) {
+            throw conflict("post-fence counts and checksums must match with zero CDC lag");
+        }
+        current.setSwitchEvidence(evidence);
+    }
+
     private void requireDelayElapsed(LocalDateTime deadline, String message) {
         if (deadline == null || clock.instant().isBefore(domainTime(deadline))) {
             throw conflict(message);
@@ -396,7 +419,7 @@ public class VirtualShardMigrationService {
         return new VirtualShardPlacement(entity.getNamespace(), entity.getVirtualShard(), entity.getMappingVersion(),
                 entity.getEpoch(), state(entity), readPlacement(entity.getPrimaryPlacementJson()),
                 readNullablePlacement(entity.getTargetPlacementJson()), domainTime(entity.getCutoverNotBefore()),
-                domainTime(entity.getUpdatedAt()));
+                domainTime(entity.getUpdatedAt()), entity.getMigrationId());
     }
 
     private String writePlacement(PhysicalShardPlacement placement) {

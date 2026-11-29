@@ -4,7 +4,14 @@ import java.time.Instant;
 
 public record VirtualShardPlacement(String namespace, int virtualShard, long mappingVersion, long epoch,
         ShardMigrationState state, PhysicalShardPlacement primary, PhysicalShardPlacement migrationTarget,
-        Instant cutoverNotBefore, Instant updatedAt) {
+        Instant cutoverNotBefore, Instant updatedAt, String migrationId) {
+    public VirtualShardPlacement(String namespace, int virtualShard, long mappingVersion, long epoch,
+            ShardMigrationState state, PhysicalShardPlacement primary, PhysicalShardPlacement migrationTarget,
+            Instant cutoverNotBefore, Instant updatedAt) {
+        this(namespace, virtualShard, mappingVersion, epoch, state, primary, migrationTarget, cutoverNotBefore,
+                updatedAt, null);
+    }
+
     public VirtualShardPlacement {
         if (namespace == null || namespace.isBlank()) {
             throw new IllegalArgumentException("namespace must not be blank");

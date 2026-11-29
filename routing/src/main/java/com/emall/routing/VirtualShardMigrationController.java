@@ -73,7 +73,8 @@ public class VirtualShardMigrationController {
     public ApiResponse<VirtualShardPlacement> rollback(@PathVariable String namespace, @PathVariable int virtualShard,
             @RequestHeader("X-Internal-Token") String token, @RequestBody RollbackMigrationRequest request) {
         authorize(token);
-        return ApiResponse.ok(service.rollback(namespace, virtualShard, request.expectedVersion(), request.operator()));
+        return ApiResponse.ok(service.rollback(namespace, virtualShard, request.expectedVersion(), request.evidence(),
+                request.operator()));
     }
 
     private void authorize(String token) {
@@ -91,6 +92,7 @@ public class VirtualShardMigrationController {
     public record FailMigrationRequest(long expectedVersion, String reason, String operator) {
     }
 
-    public record RollbackMigrationRequest(long expectedVersion, String operator) {
+    public record RollbackMigrationRequest(long expectedVersion, VirtualShardMigrationEvidence evidence,
+            String operator) {
     }
 }

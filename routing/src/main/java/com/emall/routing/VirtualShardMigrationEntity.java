@@ -34,6 +34,10 @@ public class VirtualShardMigrationEntity {
     private Boolean cutoverCompleted;
     private String operatorName;
     private String failureReason;
+    // Persisted in the transition audit snapshot, not reused as evidence for later
+    // transitions.
+    @TableField(exist = false)
+    private VirtualShardMigrationEvidence switchEvidence;
     @TableField(value = "created_at", fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
     @TableField(value = "updated_at", fill = FieldFill.INSERT_UPDATE)
