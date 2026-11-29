@@ -30,6 +30,30 @@ class ShardRouteIndexTest {
     }
 
     @Test
+    void unsuccessfulRedisWriteCannotCertifyRebuildButNormalReadsStillUseTheDirectory() {
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        var directory = new InMemoryShardRouteDirectory();
+        var index = new ShardRouteIndex(redis, true, directory, new ShardRouteDirectoryProperties(), Clock.systemUTC());
+        index.bindUnique("order-id", "123", 12);
+        org.mockito.Mockito.doThrow(new IllegalStateException("cache offline")).when(values).set(
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(Duration.class));
+        assertThat(index.resolveRequired("order-id", "123", -1)).isEqualTo(12);
+        assertThatThrownBy(index::rebuildCache).hasRootCauseMessage("cache offline");
+    }
+
+    @Test
+    void rejectsAnEmptyPageClaimingMoreResults() {
+        var directory = mock(ShardRouteDirectory.class);
+        when(directory.scan(null, 10)).thenReturn(new ShardRoutePage(java.util.List.of(), "again"));
+        var index = new ShardRouteIndex(mock(StringRedisTemplate.class), true, directory,
+                new ShardRouteDirectoryProperties(), Clock.systemUTC());
+        assertThatThrownBy(() -> index.rebuildCache(null, 10)).hasMessage("directory scan failed to advance");
+    }
+    @Test
     void mutationCannotTrustAStaleRedisHintOrGuessAnOwnerAfterAuthoritativeAbsence() {
         var redis = mock(StringRedisTemplate.class);
         @SuppressWarnings("unchecked")

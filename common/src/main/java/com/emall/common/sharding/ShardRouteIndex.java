@@ -231,21 +231,40 @@ public class ShardRouteIndex {
 
     public ShardRouteCacheRebuildResult rebuildCache(String startCursor, int requestedLimit) {
         if (redisTemplate == null) {
+            if (distributedRequired) {
+                throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "no Redis cache available for rebuild");
+            }
             return new ShardRouteCacheRebuildResult(0, startCursor, true);
         }
         int limit = Math.max(1, Math.min(requestedLimit, MAXIMUM_REBUILD_RECORDS));
         int rebuilt = 0;
+        int scanned = 0;
         String cursor = startCursor;
         String nextCursor;
+        var cursors = new java.util.HashSet<String>();
+        cursors.add(startCursor);
         do {
-            ShardRoutePage page = directory.scan(cursor, Math.min(1000, limit - rebuilt));
-            for (ShardRouteRecord route : page.routes()) {
-                cache(cacheKey(route.namespace(), route.lookupHash()), route);
-                rebuilt++;
+            int pageLimit = Math.min(1000, limit - scanned);
+            ShardRoutePage page = directory.scan(cursor, pageLimit);
+            if (page == null || page.routes().size() > pageLimit) {
+                throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "directory returned an invalid page");
             }
             nextCursor = page.nextCursor();
+            if (nextCursor != null) {
+                var last = page.routes().isEmpty() ? null : page.routes().get(page.routes().size() - 1);
+                if (last == null || !nextCursor.equals(last.namespace() + ':' + last.lookupHash())
+                        || !cursors.add(nextCursor)) {
+                    throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "directory scan failed to advance");
+                }
+            }
+            for (ShardRouteRecord route : page.routes()) {
+                if (cache(cacheKey(route.namespace(), route.lookupHash()), route, true)) {
+                    rebuilt++;
+                }
+            }
+            scanned += page.routes().size();
             cursor = nextCursor;
-        } while (nextCursor != null && rebuilt < limit);
+        } while (nextCursor != null && scanned < limit);
         metrics.recordGauge(BusinessMetricNames.SHARD_ROUTE_CACHE_REBUILT, rebuilt);
         return new ShardRouteCacheRebuildResult(rebuilt, nextCursor, nextCursor == null);
     }
@@ -283,15 +302,18 @@ public class ShardRouteIndex {
     }
 
     private void cache(String key, ShardRouteRecord route) {
+        cache(key, route, false);
+    }
+
+    private boolean cache(String key, ShardRouteRecord route, boolean requireWrite) {
         if (redisTemplate == null) {
-            return;
+            return false;
         }
         Duration ttl = properties.getCacheTtl();
         if (route.expiresAt() != null) {
             Duration remaining = Duration.between(clock.instant(), route.expiresAt());
             if (remaining.isNegative() || remaining.isZero()) {
-                evict(key);
-                return;
+                return false;
             }
             if (ttl == null || remaining.compareTo(ttl) < 0) {
                 ttl = remaining;
@@ -302,8 +324,15 @@ public class ShardRouteIndex {
         }
         try {
             redisTemplate.opsForValue().set(key, Long.toString(route.shardKey()), ttl);
-        } catch (RuntimeException ignored) {
-            // Redis is a cache; the persistent route directory remains authoritative.
+            return true;
+        } catch (RuntimeException ex) {
+            if (requireWrite) {
+                var unavailable =
+                        new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "Redis cache rebuild write failed");
+                unavailable.initCause(ex);
+                throw unavailable;
+            }
+            return false;
         }
     }
 
