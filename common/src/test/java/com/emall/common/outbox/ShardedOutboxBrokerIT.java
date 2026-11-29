@@ -26,7 +26,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.sql.DataSource;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -42,6 +45,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 
@@ -54,6 +58,59 @@ class ShardedOutboxBrokerIT {
     static Path work;
     @RegisterExtension
     static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
+
+    @Test
+    void lockedReceiptRowDoesNotBlockAcknowledgmentsOnTheSharedKafkaProducer() throws Exception {
+        var db = MYSQL.dataSource();
+        Flyway.configure().dataSource(db).locations("filesystem:../order/src/main/resources/db/migration").load()
+                .migrate();
+        String topic = "outbox-receipt-lock";
+        KafkaContractBroker.run(work.resolve("receipt-lock-broker"), bootstrap -> {
+            try (var admin = Admin.create(Map.of("bootstrap.servers", bootstrap))) {
+                admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(20, TimeUnit.SECONDS);
+            }
+            var producers = new DefaultKafkaProducerFactory<String, String>(
+                    Map.of("bootstrap.servers", bootstrap, "acks", "all", "linger.ms", 150, "key.serializer",
+                            StringSerializer.class, "value.serializer", StringSerializer.class));
+            var kafka = new KafkaTemplate<>(producers);
+            var worker = Executors.newSingleThreadExecutor();
+            try (var blocker = db.getConnection()) {
+                blocker.setAutoCommit(false);
+                var locking = new JdbcTemplate(new SingleConnectionDataSource(blocker, true));
+                var held = new CountDownLatch(1);
+                var repository = repository(db, outcome -> {
+                    assertThat(locking.queryForObject("SELECT status FROM outbox_event WHERE event_id=? FOR UPDATE",
+                            String.class, outcome.eventId())).isEqualTo("PROCESSING");
+                    held.countDown();
+                });
+                String eventId = repository.save(event(4)).eventId();
+                var publisher = new OutboxPublisherSupport(repository, kafka, json, "product", topic,
+                        new InMemoryDistributedTaskLock(Clock.systemUTC(), "test")) {
+                };
+                var batch = worker.submit(() -> publisher.publishBatch(1));
+                try {
+                    assertThat(held.await(15, TimeUnit.SECONDS)).isTrue();
+                    var probe = kafka.send(topic, "probe", "independent record").get(5, TimeUnit.SECONDS);
+                    assertThat(probe.getRecordMetadata().offset()).isEqualTo(1);
+                    assertThat(batch.isDone()).isFalse();
+                    assertThat(status(db, eventId)).isEqualTo("PROCESSING");
+                } finally {
+                    blocker.rollback();
+                    publisher.close();
+                }
+                assertThat(batch.get(10, TimeUnit.SECONDS)).isOne();
+                assertThat(status(db, eventId)).isEqualTo("PUBLISHED");
+            } finally {
+                worker.shutdownNow();
+                producers.destroy();
+            }
+        });
+    }
+
+    private String status(DataSource db, String id) {
+        return new JdbcTemplate(db).queryForObject("SELECT status FROM outbox_event WHERE event_id=?", String.class,
+                id);
+    }
 
     @Test
     void acknowledgesHealthyClaimsAndRetriesFailedWorkOnItsOwnPhysicalShard() throws Exception {
@@ -131,6 +188,11 @@ class ShardedOutboxBrokerIT {
     }
 
     private OutboxRepository repository(DataSource db) throws Exception {
+        return repository(db, ignored -> {
+        });
+    }
+
+    private OutboxRepository repository(DataSource db, Consumer<OutboxEvent> beforeFinish) throws Exception {
         var configuration = new MybatisConfiguration();
         configuration.addMapper(OutboxEventMapper.class);
         var plugin = new MybatisPlusInterceptor();
@@ -141,6 +203,11 @@ class ShardedOutboxBrokerIT {
         factory.setPlugins(plugin);
         var mapper = new SqlSessionTemplate(factory.getObject()).getMapper(OutboxEventMapper.class);
         return new MybatisPlusOutboxRepositorySupport(mapper, json) {
+            @Override
+            public boolean finishClaim(String token, OutboxEvent outcome) {
+                beforeFinish.accept(outcome);
+                return super.finishClaim(token, outcome);
+            }
         };
     }
 

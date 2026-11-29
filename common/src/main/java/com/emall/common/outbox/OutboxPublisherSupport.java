@@ -8,6 +8,7 @@ import com.emall.common.task.DistributedTaskLock;
 import com.emall.common.sharding.ShardRoutingOperations;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -29,6 +30,7 @@ public abstract class OutboxPublisherSupport {
     private final ShardRoutingOperations shardRoutingOperations;
     private final String scanLogicalTable;
     private final AtomicInteger nextShard = new AtomicInteger();
+    private final OutboxReceiptWriters receiptWriters;
     private final Duration claimLeaseTtl = Duration.ofSeconds(30);
     private final int maxRetryAttempts = 12;
 
@@ -52,6 +54,7 @@ public abstract class OutboxPublisherSupport {
         this.objectMapper = objectMapper;
         this.serviceName = serviceName;
         this.topic = topic;
+        this.receiptWriters = new OutboxReceiptWriters(serviceName, 2, 1000);
         this.businessMetrics = businessMetrics;
         this.shardRoutingOperations = shardRoutingOperations;
         this.scanLogicalTable = scanLogicalTable;
@@ -70,7 +73,24 @@ public abstract class OutboxPublisherSupport {
     }
 
     private int publishAcrossShards(int requested, boolean retryFailed) {
-        int limit = Math.max(1, Math.min(requested, 1000));
+        int limit = receiptWriters.reserve(Math.max(1, Math.min(requested, 1000)));
+        if (limit == 0) {
+            businessMetrics.increment("emall.outbox.receipts.busy", "service", serviceName);
+            return 0;
+        }
+        try {
+            return publishReserved(limit, retryFailed);
+        } finally {
+            receiptWriters.release(limit);
+        }
+    }
+
+    @PreDestroy
+    public void close() {
+        receiptWriters.close();
+    }
+
+    private int publishReserved(int limit, boolean retryFailed) {
         List<String> keys = shardRoutingOperations.writablePhysicalKeys(scanLogicalTable);
         int shardCount = keys.size();
         if (shardCount == 0) {
@@ -78,39 +98,15 @@ public abstract class OutboxPublisherSupport {
         }
         int shardsToScan = Math.min(shardCount, 8);
         int perShardLimit = Math.max(1, (int) Math.ceil((double) limit / shardsToScan));
-        int rescheduled = 0;
         List<CompletableFuture<Boolean>> sends = new ArrayList<>(limit);
         RuntimeException scanFailure = null;
-        for (int offset = 0; offset < shardsToScan && sends.size() < limit; offset++) {
-            int shardIndex = Math.floorMod(nextShard.getAndIncrement(), shardCount);
-            String key = keys.get(shardIndex);
-            String token = UUID.randomUUID().toString();
-            int claimLimit = Math.min(limit - sends.size(), perShardLimit);
-            int retryLimit = retryFailed ? Math.min(limit - rescheduled, perShardLimit) : 0;
-            ShardBatch batch;
-            try {
-                batch = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, key, () -> {
-                    int resumed = retryLimit > 0 ? outboxRepository.rescheduleFailed(Instant.now(), retryLimit) : 0;
-                    return new ShardBatch(resumed,
-                            outboxRepository.claimPublishable(token, Instant.now(), claimLeaseTtl, claimLimit));
-                }, ShardBatch.EMPTY);
-            } catch (RuntimeException ex) {
-                scanFailure = ex;
-                break;
-            }
-            rescheduled += batch.rescheduled();
-            // An unavailable later shard must not strand leases already acquired on healthy
-            // ones.
-            for (var event : batch.events()) {
-                try {
-                    sends.add(publishOne(new RoutedOutboxEvent(key, token, event)));
-                } catch (RuntimeException ex) {
-                    sends.add(CompletableFuture.failedFuture(ex));
-                }
-            }
+        try {
+            collectSends(limit, retryFailed, keys, shardsToScan, perShardLimit, sends);
+            businessMetrics.increment(BusinessMetricNames.OUTBOX_CLAIMED, "service", serviceName, "topic", topic);
+            businessMetrics.recordGauge("emall_outbox_claimed_batch_size", sends.size(), "service", serviceName);
+        } catch (RuntimeException ex) {
+            scanFailure = ex;
         }
-        businessMetrics.increment(BusinessMetricNames.OUTBOX_CLAIMED, "service", serviceName, "topic", topic);
-        businessMetrics.recordGauge("emall_outbox_claimed_batch_size", sends.size(), "service", serviceName);
         try {
             CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).join();
         } catch (CompletionException ex) {
@@ -127,6 +123,35 @@ public abstract class OutboxPublisherSupport {
         return (int) sends.stream().filter(future -> Boolean.TRUE.equals(future.join())).count();
     }
 
+    private void collectSends(int limit, boolean retryFailed, List<String> keys, int shardsToScan, int perShardLimit,
+            List<CompletableFuture<Boolean>> sends) {
+        int rescheduled = 0;
+        for (int offset = 0; offset < shardsToScan && sends.size() < limit; offset++) {
+            int shardIndex = Math.floorMod(nextShard.getAndIncrement(), keys.size());
+            String key = keys.get(shardIndex);
+            String token = UUID.randomUUID().toString();
+            int claimLimit = Math.min(limit - sends.size(), perShardLimit);
+            int retryLimit = retryFailed ? Math.min(limit - rescheduled, perShardLimit) : 0;
+            ShardBatch batch = shardRoutingOperations.withWritablePhysicalKey(scanLogicalTable, key, () -> {
+                int resumed = retryLimit > 0 ? outboxRepository.rescheduleFailed(Instant.now(), retryLimit) : 0;
+                return new ShardBatch(resumed,
+                        outboxRepository.claimPublishable(token, Instant.now(), claimLeaseTtl, claimLimit));
+            }, ShardBatch.EMPTY);
+            if (batch.events().size() > claimLimit) {
+                throw new IllegalStateException("outbox repository exceeded the claim limit");
+            }
+            rescheduled += batch.rescheduled();
+            // Dispatch each shard before another claim can block.
+            for (var event : batch.events()) {
+                try {
+                    sends.add(publishOne(new RoutedOutboxEvent(key, token, event)));
+                } catch (RuntimeException ex) {
+                    sends.add(CompletableFuture.failedFuture(ex));
+                }
+            }
+        }
+    }
+
     private CompletableFuture<Boolean> publishOne(RoutedOutboxEvent routedEvent) {
         OutboxEvent event = routedEvent.event();
         try {
@@ -138,10 +163,10 @@ public abstract class OutboxPublisherSupport {
         try {
             CompletableFuture<SendResult<String, String>> send =
                     kafkaTemplate.send(topic, event.aggregateId(), serialize(event));
-            return send.handle((result, error) -> {
+            return send.handleAsync((result, error) -> {
                 boolean won = finish(routedEvent, error == null ? event.published() : failedEvent(event, error));
                 return won && error == null;
-            });
+            }, receiptWriters);
         } catch (JsonProcessingException | RuntimeException ex) {
             finish(routedEvent, failedEvent(event, ex));
             return CompletableFuture.completedFuture(false);

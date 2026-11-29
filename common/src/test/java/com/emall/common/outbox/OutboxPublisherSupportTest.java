@@ -25,6 +25,10 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.time.Duration;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
@@ -35,6 +39,62 @@ class OutboxPublisherSupportTest {
     private final KafkaTemplate<String, String> kafkaTemplate = mock(KafkaTemplate.class);
     private final TestOutboxRepository repository = new TestOutboxRepository();
     private final TestPublisher publisher = new TestPublisher(repository, kafkaTemplate);
+
+    @Test
+    void slowReceiptStorageNeverRunsOnTheProducerCompletionThread() throws Exception {
+        var storage = mock(OutboxRepository.class);
+        var first = orderEvent("slow", "1", 1).withAggregateVersion(1);
+        var second = orderEvent("healthy", "2", 2).withAggregateVersion(1);
+        var subscribed = new CountDownLatch(1);
+        when(storage.claimPublishable(anyString(), any(), any(), anyInt())).thenAnswer(call -> {
+            String table = ShardContext.resolveTableName("outbox_event");
+            if (table.endsWith("_00")) {
+                return List.of(first, second);
+            }
+            subscribed.countDown();
+            return List.of();
+        });
+        var writing = new CountDownLatch(1);
+        var healthy = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var threads = new CopyOnWriteArrayList<String>();
+        when(storage.finishClaim(anyString(), any())).thenAnswer(call -> {
+            threads.add(Thread.currentThread().getName());
+            if (call.getArgument(1, OutboxEvent.class).eventId().equals("slow")) {
+                writing.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            } else {
+                healthy.countDown();
+            }
+            return true;
+        });
+        var a = new CompletableFuture<SendResult<String, String>>();
+        var b = new CompletableFuture<SendResult<String, String>>();
+        when(kafkaTemplate.send(anyString(), anyString(), anyString())).thenReturn(a, b);
+        var worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "outbox-test-worker"));
+        var producer = Executors.newSingleThreadExecutor(r -> new Thread(r, "producer-test-io"));
+        var target = sharded(storage);
+        try {
+            var batch = worker.submit(() -> target.publishBatch(1000));
+            assertThat(subscribed.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(target.retryFailedNow(10)).isZero();
+            org.mockito.Mockito.verify(storage, org.mockito.Mockito.never()).rescheduleFailed(any(), anyInt());
+            target.close();
+            assertThatThrownBy(() -> target.publishBatch(1)).hasMessage("outbox publisher is closed");
+            producer.submit(() -> a.complete(null));
+            assertThat(writing.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(producer.submit(() -> b.complete(null)).get(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(healthy.await(2, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            assertThat(batch.get(5, TimeUnit.SECONDS)).isEqualTo(2);
+            assertThat(threads).hasSize(2).allMatch(name -> name.startsWith("outbox-receipts-order-"));
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            producer.shutdownNow();
+            target.close();
+        }
+    }
 
     @Test
     void failureClaimingALaterShardDoesNotDiscardEarlierClaims() throws Exception {
