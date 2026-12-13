@@ -551,15 +551,28 @@ public class PaymentService {
         if (payment.status() != PaymentStatus.SUCCEEDED || payment.orderConfirmed()) {
             return payment;
         }
-        if (orderClient.confirmPayment(payment.orderId(), payment.paymentId(), payment.amount(), "CNY",
-                payment.channelTradeNo())) {
+        boolean acknowledged;
+        OrderPaymentSnapshot snapshot;
+        try {
+            acknowledged = orderClient.confirmPayment(payment.orderId(), payment.paymentId(), payment.amount(), "CNY",
+                    payment.channelTradeNo());
+            snapshot = acknowledged ? null : orderClient.paymentSnapshot(payment.orderId());
+        } catch (RuntimeException failure) {
+            if (!OrderClient.isTemporaryFailure(failure)) {
+                throw failure;
+            }
+            // Settlement is committed. A lost confirmation response is not evidence for a
+            // refund.
+            acknowledged = false;
+            snapshot = null;
+        }
+        if (acknowledged) {
             PaymentOrder confirmed = payment.confirmOrder();
             return paymentRepository.markOrderConfirmed(payment.paymentId(), PaymentStatus.SUCCEEDED, confirmed)
                     ? confirmed
                     : currentPayment(payment.paymentId());
         }
         businessMetrics.increment(BusinessMetricNames.PAYMENT_ORDER_CONFIRM_FAILED, "channel", payment.channel());
-        OrderPaymentSnapshot snapshot = orderClient.paymentSnapshot(payment.orderId());
         if (snapshot != null && "CANCELLED".equals(snapshot.status()) && snapshot.orderId() == payment.orderId()
                 && snapshot.userId() == payment.userId() && "CNY".equals(snapshot.currency())
                 && payment.amount().compareTo(snapshot.payableAmount()) == 0) {

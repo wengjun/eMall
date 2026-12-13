@@ -2,6 +2,8 @@ package com.emall.payment.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
@@ -30,9 +32,38 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
 class PaymentServiceTest {
+    @Test
+    void committedPaymentSurvivesLostConfirmationAndUnavailableRecoverySnapshot() {
+        var client = mock(OrderClient.class);
+        var amount = new BigDecimal("21.00");
+        var service = newPaymentServiceWithOrderClient(client);
+        when(client.paymentSnapshot(1010L)).thenReturn(new OrderPaymentSnapshot(1010, 2010, amount, "CNY", "CREATED"))
+                .thenThrow(new ResourceAccessException("snapshot timeout"));
+        var payment = service.create("unavailable-confirmation", 1010, 2010, amount, "alipay");
+        when(client.confirmPayment(1010, payment.paymentId(), amount, "CNY", payment.channelTradeNo()))
+                .thenThrow(new HttpServerErrorException(HttpStatus.SERVICE_UNAVAILABLE)).thenReturn(false, true);
+        var accepted = service.callback(payment.channelTradeNo(), payment.paymentId(), amount);
+        assertThat(accepted.status()).isEqualTo(PaymentStatus.SUCCEEDED);
+        assertThat(accepted.orderConfirmed()).isFalse();
+        assertThat(service.retryOrderConfirmation(payment.paymentId()).orderConfirmed()).isFalse();
+        assertThat(service.findCreatedRefunds(10)).isEmpty();
+        assertThat(service.retryOrderConfirmation(payment.paymentId()).orderConfirmed()).isTrue();
+    }
+
+    @Test
+    void doesNotClassifyARejectedOrBrokenCommandAsATemporaryOutage() {
+        assertThat(OrderClient.isTemporaryFailure(new HttpClientErrorException(HttpStatus.FORBIDDEN))).isFalse();
+        assertThat(OrderClient.isTemporaryFailure(new BusinessException(ErrorCode.CONFLICT, "mismatch"))).isFalse();
+        assertThat(OrderClient.isTemporaryFailure(new IllegalStateException("bad configuration"))).isFalse();
+    }
+
     @Test
     void recoversLostCreateResponseWithoutOpeningASecondChannelPayment() {
         ControlledPaymentChannelClient channel = new ControlledPaymentChannelClient();

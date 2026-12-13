@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
@@ -23,6 +24,7 @@ public class PaymentCallbackReplayGuard {
     private final PaymentSecurityProperties properties;
     private final Map<String, LocalNonce> localNonces = new ConcurrentHashMap<>();
 
+    @Autowired
     public PaymentCallbackReplayGuard(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
             PaymentSecurityProperties properties) {
         this.redisTemplate = redisTemplateProvider.getIfAvailable();

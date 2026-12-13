@@ -9,14 +9,19 @@ import com.emall.common.rpc.OrderPaymentCommand;
 import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import com.emall.common.rpc.OrderPaymentSnapshot;
 import com.emall.common.rpc.OrderRpcService;
+import com.emall.common.web.OutboundClientErrorCategory;
+import com.emall.common.web.OutboundClientException;
 import java.math.BigDecimal;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.apache.dubbo.rpc.RpcException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientResponseException;
 
 @Service
 public class OrderClient {
@@ -43,6 +48,21 @@ public class OrderClient {
 
     public OrderClient(RestClient orderRestClient) {
         this(orderRestClient, "http", "");
+    }
+
+    public static boolean isTemporaryFailure(RuntimeException failure) {
+        if (failure instanceof RestClientResponseException response) {
+            var status = response.getStatusCode();
+            return status.is5xxServerError() || status.value() == 408 || status.value() == 429;
+        }
+        if (failure instanceof OutboundClientException outbound) {
+            return outbound.category() != OutboundClientErrorCategory.BUSINESS_REJECTED;
+        }
+        if (failure instanceof RpcException rpc) {
+            return rpc.isNetwork() || rpc.isTimeout();
+        }
+        return failure instanceof ResourceAccessException || failure instanceof BusinessException business
+                && business.errorCode() == ErrorCode.DOWNSTREAM_UNAVAILABLE;
     }
 
     @SentinelResource(value = "payment.order.snapshot", fallback = "fallbackSnapshot")
