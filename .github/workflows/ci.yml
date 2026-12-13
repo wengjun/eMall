@@ -51,6 +51,59 @@ jobs:
         if: always()
         run: docker compose -f compose.yml -f ops/test/reservation-response-loss.yml down
 
+  rolling-trade-events:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Build historical producer and consumer artifacts
+        run: |
+          set -euo pipefail
+          build_previous() {
+            local module="$1" revision="$2" dir="$RUNNER_TEMP/previous-$1"
+            mkdir "$dir"
+            git archive "$revision" | tar -x -C "$dir"
+            if [[ "$module" = order ]]; then
+              (cd "$dir" && git apply "$GITHUB_WORKSPACE/ops/test/previous-payment-bootstrap.patch")
+            elif [[ "$module" = analytics ]]; then
+              git archive 67523a31672be290df073ad3d8846903591c0b3d \
+                common/src/main/java/com/emall/common/messaging/MessagingAutoConfiguration.java | tar -x -C "$dir"
+              (cd "$dir" && git apply "$GITHUB_WORKSPACE/ops/test/previous-analytics-bootstrap.patch")
+            fi
+            mvn -B -f "$dir/pom.xml" -Pall-modules -pl "${3:-$module}" -am -DskipTests package
+          }
+          build_previous inventory 6144e10139c714dbc35e6e704208cf0c5c7aadac
+          build_previous order a0f7bf33778dc9c780d04cec7633dab704d19f2f inventory,order,payment
+          build_previous analytics 540bdcc6e8f7ef6c9bc7db35858b7957dce090ef
+      - name: Verify the packaged services on isolated Kafka and MySQL
+        run: >-
+          mvn -B -pl product,inventory,order,payment -am -DskipITs=false -Demall.integration.require-docker=true
+          -Dit.test=OrderProducerRollIT,InventoryRollingUpgradeIT,InventoryPublisherReplayIT,PaymentEventRollIT
+          -Dfailsafe.failIfNoSpecifiedTests=false
+          "-Demall.inventory.previous-jar=$RUNNER_TEMP/previous-inventory/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
+          "-Demall.inventory.publisher-previous-jar=$RUNNER_TEMP/previous-order/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
+          "-Demall.analytics.previous-jar=$RUNNER_TEMP/previous-analytics/analytics/target/analytics-0.1.0-SNAPSHOT.jar"
+          "-Demall.order.previous-jar=$RUNNER_TEMP/previous-order/order/target/order-0.1.0-SNAPSHOT.jar"
+          "-Demall.payment.previous-jar=$RUNNER_TEMP/previous-order/payment/target/payment-0.1.0-SNAPSHOT.jar" verify
+      - name: Require all rollout tests to have executed
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for module, test in (("inventory", "InventoryRollingUpgradeIT"), ("inventory", "InventoryPublisherReplayIT"),
+                               ("order", "OrderProducerRollIT"),
+                               ("payment", "PaymentEventRollIT")):
+              report = ET.parse(f"{module}/target/failsafe-reports/TEST-com.emall.{module}.messaging.{test}.xml")
+              if [report.getroot().get(k) for k in ("tests", "skipped", "errors", "failures")] != ["1", "0", "0", "0"]:
+                  raise SystemExit(f"{test} did not pass without skips")
+          PY
+
   integration-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60

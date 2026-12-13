@@ -1,0 +1,8 @@
+diff --git a/analytics/src/main/java/com/emall/analytics/AnalyticsApplication.java b/analytics/src/main/java/com/emall/analytics/AnalyticsApplication.java
+--- a/analytics/src/main/java/com/emall/analytics/AnalyticsApplication.java
++++ b/analytics/src/main/java/com/emall/analytics/AnalyticsApplication.java
+@@ -6,3 +6,3 @@
+-@SpringBootApplication(scanBasePackages = {"com.emall.analytics", "com.emall.common"})
++@SpringBootApplication
+ public class AnalyticsApplication {
+     public static void main(String[] args) {

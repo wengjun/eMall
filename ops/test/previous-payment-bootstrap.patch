@@ -1,0 +1,8 @@
+diff --git a/payment/src/main/java/com/emall/payment/security/PaymentCallbackReplayGuard.java b/payment/src/main/java/com/emall/payment/security/PaymentCallbackReplayGuard.java
+--- a/payment/src/main/java/com/emall/payment/security/PaymentCallbackReplayGuard.java
++++ b/payment/src/main/java/com/emall/payment/security/PaymentCallbackReplayGuard.java
+@@ -25,3 +25,4 @@ public class PaymentCallbackReplayGuard {
++    @org.springframework.beans.factory.annotation.Autowired
+     public PaymentCallbackReplayGuard(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+             PaymentSecurityProperties properties) {
+         this.redisTemplate = redisTemplateProvider.getIfAvailable();

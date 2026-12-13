@@ -46,6 +46,18 @@ Saga 在哪一步落库、不同库存结果是否发出订单事件，见[下�
 
 切换时先更新并排空旧消费者，再启用新版生产者；旧进程不会因为新进程已部署就自动获得版本保护。MySQL 守卫只保护写入同一消费分片的事务。它不为跨分片写入、独立外部调用或两代服务混跑提供额外保证。
 
+[库存消费者升级用例](../inventory/src/test/java/com/emall/inventory/messaging/InventoryRollingUpgradeIT.java)让两份服务 JAR 加入同一 Kafka 消费组，观察分区归属、提交位点和重复消息的库存流水。它使用测试构造的历史消息，不验证订单服务能否实际发布这些消息。
+
+[订单生产者切换用例](../order/src/test/java/com/emall/order/messaging/OrderProducerRollIT.java)让两代订单进程使用独立的发号器编号，共享订单库。升级时由新版取消旧版创建的订单，回退时由旧版确认新版创建的订单；两次都从即将退出的实例读取状态后才停止它。用例核对 Kafka 中的四个业务事件和 Outbox 回执，再用旧库存 JAR 从明确提交的位点 0 重放同一分区，检查消费位点、死信和库存流水。支付确认来自内部 HTTP 命令，不涉及真实支付渠道。
+
+[支付事件回放用例](../payment/src/test/java/com/emall/payment/messaging/PaymentEventRollIT.java)用真实下单取得快照，只向支付进程开放快照查询，不转发 HTTP 确认。这样订单变为 `PAID` 时可以核对支付 Kafka 消息、订单收件箱、确认绑定和库存流水，不会把 HTTP 补偿当成消费成功。退款只核对支付账本，不把退款自动当成退货入库。支付渠道是进程内测试适配器。
+
+复验时将 `emall.inventory.previous-jar`、`emall.order.previous-jar`、`emall.payment.previous-jar` 指向对应历史 JAR。历史支付提交 `a0f7bf33` 的原包不能启动：Spring 无法从防重放组件的两个构造器中选择。构建历史支付变体时仅回移[构造器注入注解](../ops/test/previous-payment-bootstrap.patch)，不改历史事件或账务代码；原包不能作为可回退版本。四个当前服务由同一轮 Maven `verify` 打包。固定提交、构建顺序、用例筛选和容器参数见 [CI 的 rolling-trade-events 作业](../.github/workflows/ci.yml)。本地也可指定 `emall.mysql.home` 和 `emall.kafka.home` 启动隔离的原生进程；默认构建跳过这些跨版本用例。
+
+[库存发布与指标重放用例](../inventory/src/test/java/com/emall/inventory/messaging/InventoryPublisherReplayIT.java)只隔断库存生产者到 Kafka 的连接，不阻断测试对 Kafka 的观测。库存旧包留下的两笔待发事件由新包补发，新包留下的两笔由回退的旧包补发。参数 `emall.inventory.publisher-previous-jar` 指向旧发布器（`a0f7bf33`），与测试旧消费者的参数不同。
+
+库存指标的实际订阅者已不在交易核心部署内。测试参数 `emall.analytics.previous-jar` 使用归档分析服务（`540bdcc6`）的 MySQL 模式。原包第一次读数正确，冷启动从位点 0 重放时却会重复计数。重放候选包只回移 `67523a3` 的持久化收件箱配置，并[缩小启动扫描范围](../ops/test/previous-analytics-bootstrap.patch)，不改指标业务代码。旧库若已有指标而没有对应的消费回执，不要直接在原表上从头重放；应从完整事件记录重建到空库，核对业务维度和数值后再切读。Kafka 保留期不足时，需要先找回缺失事件，不能靠重置位点修复。
+
 ## 下游平滑恢复
 
 `governance` 模块中的 `AdaptiveRecoveryController` 用于表达下游故障后的平滑恢复思路：
