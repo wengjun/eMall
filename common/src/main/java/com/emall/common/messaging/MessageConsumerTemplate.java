@@ -100,23 +100,19 @@ public class MessageConsumerTemplate {
                     event.eventType());
             return ConsumerExecutionResult.DUPLICATED;
         }
-        AggregateVersionClaim versionClaim = aggregateVersionGuard.tryAdvance(consumerName, event);
-        if (!versionClaim.accepted()) {
-            repository.markProcessed(event.eventId());
-            businessMetrics.increment(BusinessMetricNames.MESSAGE_STALE, "consumer", consumerName, "event_type",
-                    event.eventType());
-            return ConsumerExecutionResult.STALE;
-        }
-        try {
+        return aggregateVersionGuard.withClaim(consumerName, event, claim -> {
+            if (!claim.accepted()) {
+                repository.markProcessed(event.eventId());
+                businessMetrics.increment(BusinessMetricNames.MESSAGE_STALE, "consumer", consumerName, "event_type",
+                        event.eventType());
+                return ConsumerExecutionResult.STALE;
+            }
             handler.accept(event);
             repository.markProcessed(event.eventId());
             businessMetrics.increment(BusinessMetricNames.MESSAGE_CONSUMED, "consumer", consumerName, "event_type",
                     event.eventType());
             return ConsumerExecutionResult.PROCESSED;
-        } catch (RuntimeException exception) {
-            aggregateVersionGuard.rollback(versionClaim);
-            throw exception;
-        }
+        });
     }
 
     private int recordFailure(OutboxEvent event, RuntimeException ex) {

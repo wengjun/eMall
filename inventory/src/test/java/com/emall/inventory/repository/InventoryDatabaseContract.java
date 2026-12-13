@@ -474,12 +474,15 @@ abstract class InventoryDatabaseContract {
         OutboxEvent versionTwo = inventoryEvent("it-consume-2").withAggregateVersion(2);
         OutboxEvent versionThree = inventoryEvent("it-consume-3").withAggregateVersion(3);
 
-        assertThat(aggregateVersionGuard.tryAdvance("inventory-it", versionOne).accepted()).isTrue();
-        assertThatThrownBy(() -> aggregateVersionGuard.tryAdvance("inventory-it", versionThree))
-                .isInstanceOf(EventVersionGapException.class);
-        assertThat(aggregateVersionGuard.tryAdvance("inventory-it", versionTwo).accepted()).isTrue();
-        assertThat(aggregateVersionGuard.tryAdvance("inventory-it", versionOne).accepted()).isFalse();
-        assertThat(aggregateVersionGuard.tryAdvance("inventory-it", versionThree).accepted()).isTrue();
+        assertThat(accepted(versionOne)).isTrue();
+        assertThatThrownBy(() -> accepted(versionThree)).isInstanceOf(EventVersionGapException.class);
+        assertThat(accepted(versionTwo)).isTrue();
+        assertThat(accepted(versionOne)).isFalse();
+        assertThat(accepted(versionThree)).isTrue();
+    }
+
+    private boolean accepted(OutboxEvent event) {
+        return aggregateVersionGuard.withClaim("inventory-it", event, claim -> claim.accepted());
     }
 
     private OutboxEvent inventoryEvent(String eventId) {

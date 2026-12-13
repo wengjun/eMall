@@ -102,6 +102,23 @@ class MessageConsumerTemplateTest {
     }
 
     @Test
+    void unsequencedReplayCannotRunAfterTheFirstVersionedDelivery() {
+        var handled = new ArrayList<String>();
+        java.util.function.Consumer<OutboxEvent> handler = e -> handled.add(e.eventId());
+        var fields = event("unused", 1).payload();
+        var early = OutboxEvent.create("old-1", "Order", "1001", EventTypes.ORDER_PAID, fields);
+        var late = OutboxEvent.create("old-2", "Order", "1001", EventTypes.ORDER_PAID, fields);
+        assertThat(template.consume(early, EventTypes.ORDER_PAID, handler))
+                .isEqualTo(ConsumerExecutionResult.PROCESSED);
+        template.consume(event("modern", 8), EventTypes.ORDER_PAID, handler);
+        assertThat(template.consume(early, EventTypes.ORDER_PAID, handler))
+                .isEqualTo(ConsumerExecutionResult.DUPLICATED);
+        assertThatThrownBy(() -> template.consume(late, EventTypes.ORDER_PAID, handler))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        assertThat(handled).containsExactly("old-1", "modern");
+    }
+
+    @Test
     void shouldRetryAnEventWhenAggregateVersionHasGap() {
         AtomicInteger handled = new AtomicInteger();
         template.consume(event("event-1001", 1), EventTypes.ORDER_PAID, event -> handled.incrementAndGet());

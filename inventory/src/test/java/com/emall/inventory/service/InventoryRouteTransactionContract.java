@@ -174,6 +174,57 @@ abstract class InventoryRouteTransactionContract {
     }
 
     @Test
+    void delayedUnsequencedCancellationCannotReleaseAReservationAfterVersionedCutover() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var json = new ObjectMapper().findAndRegisterModules();
+        var service = service(db, ShardRouteIndex.local(), mock(OutboxRepository.class));
+        var session = session(db);
+        var inbox = new MybatisPlusProcessedMessageRepositorySupport(
+                session.getMapper(ProcessedMessageRecordMapper.class)) {
+        };
+        var listener = new OrderFailureEventConsumer(json, service, BusinessMetrics.noop(), inbox, 3,
+                new DataSourceTransactionManager(db), ShardRoutingOperations.noop(), OwnershipGuard.noop(),
+                new MybatisPlusAggregateVersionGuard(session.getMapper(AggregateVersionRecordMapper.class)));
+        service.addStock("migration-seed", 972, 10);
+        for (String key : java.util.List.of("before", "cutover", "delayed")) {
+            service.reserve(key, 972, 2);
+        }
+        String before = cancellation(json, "before", true);
+        listener.onOrderEvent(before);
+        assertThat(service.get(972).reserved()).isEqualTo(4);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM consumed_aggregate_version WHERE aggregate_id='9721'",
+                Long.class)).as("No zero baseline visible to an older consumer").isZero();
+        listener.onOrderEvent(cancellation(json, "cutover", false));
+        listener.onOrderEvent(before);
+        assertThatThrownBy(() -> listener.onOrderEvent(cancellation(json, "delayed", true)))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        assertThat(service.get(972).reserved()).isEqualTo(2);
+        assertThat(sql.queryForObject(
+                "SELECT aggregate_version FROM consumed_aggregate_version WHERE aggregate_id='9721'", Long.class))
+                .isEqualTo(8);
+        assertThat(sql.queryForObject("SELECT status FROM processed_message WHERE message_id='cancel-delayed'",
+                String.class)).isEqualTo("FAILED");
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM inventory_stock_ledger WHERE request_id='delayed' AND operation='STOCK_RELEASED'
+                """, Long.class)).isZero();
+    }
+
+    private String cancellation(ObjectMapper json, String key, boolean legacy) throws Exception {
+        var payload = new OrderEventPayload(9721, 81, 972, 2, "WEB", "test", "test", BigDecimal.ONE, BigDecimal.TEN,
+                BigDecimal.ZERO, BigDecimal.TEN, "CNY", 1, "", key, "CANCELLED");
+        var event =
+                OutboxEvent.create("cancel-" + key, "Order", "9721", EventTypes.ORDER_CANCELLED, "order", "1", payload)
+                        .withAggregateVersion(8);
+        com.fasterxml.jackson.databind.node.ObjectNode wire = json.valueToTree(event);
+        if (legacy) {
+            wire.remove(java.util.List.of("schemaVersion", "aggregateVersion", "producer", "producerVersion",
+                    "occurredAt"));
+        }
+        return json.writeValueAsString(wire);
+    }
+
+    @Test
     void expiredWorkSurvivesRestartAndDirectoryFailureWithoutStarvingLaterHolds() throws Exception {
         var config = new HikariConfig();
         config.setDataSource(database());
@@ -271,7 +322,7 @@ abstract class InventoryRouteTransactionContract {
         }
     }
 
-    private SqlSessionTemplate session(DataSource db) throws Exception {
+    final SqlSessionTemplate session(DataSource db) throws Exception {
         var cfg = new MybatisConfiguration();
         cfg.addMapper(InventoryItemMapper.class);
         cfg.addMapper(InventoryBucketMapper.class);

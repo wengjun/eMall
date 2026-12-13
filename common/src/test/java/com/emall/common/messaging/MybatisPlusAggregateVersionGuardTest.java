@@ -22,7 +22,7 @@ class MybatisPlusAggregateVersionGuardTest {
         when(mapper.selectById("consumer-a:Order:1001")).thenReturn(null);
         when(mapper.insert(any(AggregateVersionRecord.class))).thenReturn(1);
 
-        AggregateVersionClaim claim = guard.tryAdvance("consumer-a", event("event-5", 5));
+        AggregateVersionClaim claim = claim("event-5", 5);
 
         assertThat(claim.accepted()).isTrue();
         assertThat(claim.inserted()).isTrue();
@@ -35,7 +35,7 @@ class MybatisPlusAggregateVersionGuardTest {
         when(mapper.selectById("consumer-a:Order:1001")).thenReturn(record(5));
         when(mapper.update(nullable(AggregateVersionRecord.class), any())).thenReturn(1);
 
-        AggregateVersionClaim claim = guard.tryAdvance("consumer-a", event("event-6", 6));
+        AggregateVersionClaim claim = claim("event-6", 6);
 
         assertThat(claim.accepted()).isTrue();
         assertThat(claim.previousVersion()).isEqualTo(5);
@@ -46,9 +46,13 @@ class MybatisPlusAggregateVersionGuardTest {
     void shouldRejectStaleVersionAndFailOnGap() {
         when(mapper.selectById("consumer-a:Order:1001")).thenReturn(record(5));
 
-        assertThat(guard.tryAdvance("consumer-a", event("event-4", 4)).accepted()).isFalse();
-        assertThatThrownBy(() -> guard.tryAdvance("consumer-a", event("event-7", 7)))
-                .isInstanceOf(EventVersionGapException.class).hasMessageContaining("current=5, requested=7");
+        assertThat(claim("event-4", 4).accepted()).isFalse();
+        assertThatThrownBy(() -> claim("event-7", 7)).isInstanceOf(EventVersionGapException.class)
+                .hasMessageContaining("current=5, requested=7");
+    }
+
+    private AggregateVersionClaim claim(String id, long version) {
+        return guard.withClaim("consumer-a", event(id, version), java.util.function.Function.identity());
     }
 
     private AggregateVersionRecord record(long version) {

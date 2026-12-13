@@ -6,7 +6,9 @@ import com.emall.common.event.OutboxEvent;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.function.Function;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
     private static final int MAXIMUM_CAS_ATTEMPTS = 8;
@@ -23,11 +25,31 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
     }
 
     @Override
-    public AggregateVersionClaim tryAdvance(String consumerName, OutboxEvent event) {
+    public <T> T withClaim(String consumerName, OutboxEvent event, Function<AggregateVersionClaim, T> action) {
         String claimId = claimId(consumerName, event);
-        if (event.aggregateVersion() <= 0) {
-            return new AggregateVersionClaim(claimId, event.eventId(), 0L, 0L, false, true);
+        if (event.aggregateVersion() == 0) {
+            if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+                throw new IllegalStateException("unsequenced delivery requires a business transaction");
+            }
+            // Lock even an absent baseline. Do not leave a zero revision for older
+            // consumers to observe.
+            mapper.lockUnsequenced(record(claimId, consumerName, event));
+            var claim = AggregateVersionClaim.unsequenced(claimId, event.eventId(), mapper.lockedVersion(claimId));
+            T result = action.apply(claim);
+            mapper.delete(new QueryWrapper<AggregateVersionRecord>().eq("consumer_aggregate_id", claimId)
+                    .eq("aggregate_version", 0));
+            return result;
         }
+        var claim = advanceVersioned(claimId, consumerName, event);
+        try {
+            return action.apply(claim);
+        } catch (RuntimeException failure) {
+            rollback(claim);
+            throw failure;
+        }
+    }
+
+    private AggregateVersionClaim advanceVersioned(String claimId, String consumerName, OutboxEvent event) {
         for (int attempt = 0; attempt < MAXIMUM_CAS_ATTEMPTS; attempt++) {
             AggregateVersionRecord current = mapper.selectById(claimId);
             if (current == null) {
@@ -59,8 +81,7 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
         throw new IllegalStateException("consumer aggregate version changed too frequently");
     }
 
-    @Override
-    public void rollback(AggregateVersionClaim claim) {
+    private void rollback(AggregateVersionClaim claim) {
         if (!claim.accepted() || claim.claimedVersion() <= 0) {
             return;
         }
