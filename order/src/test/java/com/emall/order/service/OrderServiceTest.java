@@ -120,6 +120,60 @@ class OrderServiceTest {
     }
 
     @Test
+    void mismatchedReserveRepliesCannotCreateAnOrderOrCancelAnotherReservation() {
+        inventoryClient.replyOverride = reply("other", 3, 2, "RESERVED");
+        Order order = orderService.create("own", 7L, 3L, 2);
+        assertThat(order.status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(order.inventoryReservationId()).isEqualTo("own");
+        inventoryClient.replyOverride = reply("own", 4, 2, "REJECTED");
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        inventoryClient.replyOverride = reply("own", 3, 1, "RESERVED");
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(inventoryClient.releasedRequestId).isNull();
+        assertThat(drainOutbox()).isEmpty();
+
+        inventoryClient.replyOverride = null;
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.created");
+    }
+
+    @Test
+    void onlyTheBoundReservationMayConfirmOrInvalidateAPayment() {
+        Order order = orderService.create("payment", 7L, 3L, 2);
+        inventoryClient.replyOverride = reply("other", 3, 2, "CONFIRMED");
+        assertThat(orderService.pay(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        inventoryClient.replyOverride = reply("payment", 4, 2, "RELEASED");
+        assertThat(orderService.retryPending(order.orderId()).failureReason()).isEqualTo("payment confirm pending");
+        inventoryClient.replyOverride = reply("payment", 3, 1, "CONFIRMED");
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(inventoryClient.releasedRequestId).isNull();
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.created");
+
+        inventoryClient.replyOverride = null;
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.PAID);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.paid");
+    }
+
+    @Test
+    void mismatchedReleaseDoesNotAuthorizeCancellationButAPreReserveFenceDoes() {
+        inventoryClient.reserveStatus = "UNAVAILABLE";
+        Order order = orderService.create("cancel", 7L, 3L, 2);
+        inventoryClient.replyOverride = reply("cancel", 3, 1, "RELEASED");
+        assertThat(orderService.cancel(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        inventoryClient.replyOverride = reply("cancel", 3, 0, "RELEASED");
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.PENDING_RETRY);
+        assertThat(drainOutbox()).isEmpty();
+        inventoryClient.replyOverride =
+                new InventoryReservation("cancel", 3, 0, "RELEASED", "CANCELLED_BEFORE_RESERVE", null, null, null);
+        assertThat(orderService.retryPending(order.orderId()).status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("order.cancelled");
+    }
+
+    private static InventoryReservation reply(String requestId, long skuId, int quantity, String status) {
+        return new InventoryReservation(requestId, skuId, quantity, status, null, null, null, null);
+    }
+
+    @Test
     void finalInventoryDenialCancelsExactlyOnceEvenWhenReasonLooksTransient() {
         inventoryClient.reserveStatus = "REJECTED";
         var order = orderService.create("out-of-stock", 7L, 3L, 1);
@@ -288,6 +342,8 @@ class OrderServiceTest {
     }
 
     private static final class FakeInventoryClient extends InventoryClient {
+        private ReserveInventoryRequest lastReserve;
+        private InventoryReservation replyOverride;
         private String confirmedRequestId;
         private String releasedRequestId;
         private Long cancelResponseSku;
@@ -302,6 +358,10 @@ class OrderServiceTest {
 
         @Override
         public InventoryReservation reserve(ReserveInventoryRequest request) {
+            lastReserve = request;
+            if (replyOverride != null) {
+                return replyOverride;
+            }
             Instant now = Instant.now();
             return new InventoryReservation(request.requestId(), request.skuId(), request.quantity(), reserveStatus,
                     "RESERVED".equals(reserveStatus) ? null : "DOWNSTREAM_UNAVAILABLE", now.plusSeconds(900), now, now);
@@ -314,7 +374,10 @@ class OrderServiceTest {
                 throw confirmFailure;
             }
             Instant now = Instant.now();
-            return new InventoryReservation(requestId, 30001L, 2, confirmStatus, null, now, now, now);
+            return replyOverride != null
+                    ? replyOverride
+                    : new InventoryReservation(requestId, lastReserve.skuId(), lastReserve.quantity(), confirmStatus,
+                            null, now, now, now);
         }
 
         @Override
@@ -324,8 +387,10 @@ class OrderServiceTest {
                 throw releaseFailure;
             }
             Instant now = Instant.now();
-            return new InventoryReservation(requestId, cancelResponseSku == null ? skuId : cancelResponseSku, 0,
-                    "RELEASED", null, now, now, now);
+            return replyOverride != null
+                    ? replyOverride
+                    : new InventoryReservation(requestId, cancelResponseSku == null ? skuId : cancelResponseSku,
+                            lastReserve.quantity(), "RELEASED", null, now, now, now);
         }
     }
 

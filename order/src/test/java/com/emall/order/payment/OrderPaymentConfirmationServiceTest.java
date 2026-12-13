@@ -3,10 +3,12 @@ package com.emall.order.payment;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.emall.common.exception.BusinessException;
+import com.emall.common.region.OwnershipGuard;
 import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
@@ -14,6 +16,7 @@ import com.emall.order.domain.Order;
 import com.emall.order.domain.OrderClientType;
 import com.emall.order.domain.OrderStatus;
 import com.emall.order.service.OrderService;
+import com.emall.order.transaction.OrderLocalTransaction;
 import java.math.BigDecimal;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
@@ -34,6 +37,8 @@ class OrderPaymentConfirmationServiceTest {
     @Test
     void bindsOrderToOneExactPaymentAndTreatsExactRetryAsIdempotent() {
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PAID));
+        when(orderService.deferPaymentConfirmation(1001L)).thenReturn(order(OrderStatus.PENDING_RETRY),
+                order(OrderStatus.PAID));
         when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED), order(OrderStatus.PAID));
         OrderPaymentConfirmationCommand command = command(2001L, new BigDecimal("99.00"), "trade-1");
 
@@ -46,6 +51,7 @@ class OrderPaymentConfirmationServiceTest {
     @Test
     void rejectsAmountMismatchAndDifferentPaymentRebinding() {
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PAID));
+        when(orderService.deferPaymentConfirmation(1001L)).thenReturn(order(OrderStatus.PENDING_RETRY));
         when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED));
 
         assertThat(service.confirm(command(2001L, new BigDecimal("98.00"), "trade-1"))).isFalse();
@@ -57,8 +63,24 @@ class OrderPaymentConfirmationServiceTest {
     @Test
     void doesNotAcknowledgeAnOrderStillWaitingForInventory() {
         when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED));
+        when(orderService.deferPaymentConfirmation(1001L)).thenReturn(order(OrderStatus.PENDING_RETRY));
         when(orderService.pay(1001L)).thenReturn(order(OrderStatus.PENDING_RETRY));
         assertThat(service.confirm(command(2001L, new BigDecimal("99.00"), "trade-1"))).isFalse();
+    }
+
+    @Test
+    void checksWriteOwnershipBeforeCreatingThePaymentBinding() {
+        var guard = mock(OwnershipGuard.class);
+        var bindings = new InMemoryOrderPaymentConfirmationRepository();
+        var guarded = new OrderPaymentConfirmationService(orderService, bindings, ShardRoutingOperations.noop(),
+                ShardRouteIndex.local(), OrderLocalTransaction.direct(), guard);
+        when(orderService.findInCurrentShard(1001L)).thenReturn(order(OrderStatus.CREATED));
+        when(guard.checkWrite("order", 3001L)).thenThrow(new IllegalStateException("not writable"));
+        assertThatThrownBy(() -> guarded.confirm(command(2001L, new BigDecimal("99.00"), "trade-1")))
+                .hasMessageContaining("not writable");
+        assertThat(bindings.findByOrderId(1001L)).isEmpty();
+        verify(orderService, never()).deferPaymentConfirmation(1001L);
+        verify(orderService, never()).pay(1001L);
     }
 
     private OrderPaymentConfirmationCommand command(long paymentId, BigDecimal amount, String tradeNo) {

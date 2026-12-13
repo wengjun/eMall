@@ -31,6 +31,7 @@ import com.emall.common.messaging.ProcessedMessageRepository;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.outbox.OutboxRepository;
 import com.emall.common.region.OwnershipGuard;
+import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
@@ -177,6 +178,70 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("outbox_event")).isOne();
         verify(inventory, times(1)).confirm("reservation-1");
+    }
+
+    @Test
+    void synchronousConfirmationRollsBackBindingTogetherWithPaymentIntent() throws Exception {
+        var rpc = new OrderPaymentConfirmationService(service, bindings, routing, ShardRouteIndex.local(),
+                localTransaction, OwnershipGuard.noop());
+        AtomicBoolean failOnce = new AtomicBoolean(true);
+        doAnswer(call -> {
+            var saved = call.callRealMethod();
+            if (failOnce.getAndSet(false)) {
+                assertThat(saved).isEqualTo(true);
+                assertThat(count("order_payment_confirmation")).isOne();
+                throw new IllegalStateException("payment intent write aborted");
+            }
+            return saved;
+        }).when(orders).updateStatus(any(Order.class), any(Order.class));
+        assertThatThrownBy(() -> rpc.confirm(paymentCommand())).hasMessageContaining("payment intent write aborted");
+        assertThat(count("order_payment_confirmation")).isZero();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(count("outbox_event")).isZero();
+        verify(inventory, never()).confirm(anyString());
+
+        assertThat(rpc.confirm(paymentCommand())).isTrue();
+        consumer(newService()).onPaymentEvent(message());
+        assertThat(rpc.confirm(paymentCommand())).isTrue();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(count("order_payment_confirmation")).isOne();
+        assertThat(count("outbox_event")).isOne();
+        verify(inventory, times(1)).confirm("reservation-1");
+    }
+
+    @Test
+    void cancellationWinningDuringSynchronousBindingLeavesNoOrphanPayment() throws Exception {
+        var delayed = spy(bindings);
+        var bound = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        doAnswer(call -> {
+            var result = call.callRealMethod();
+            bound.countDown();
+            assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            return result;
+        }).when(delayed).saveIfAbsent(any());
+        var rpc = new OrderPaymentConfirmationService(service, delayed, routing, ShardRouteIndex.local(),
+                localTransaction, OwnershipGuard.noop());
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var payment = executor.submit(() -> rpc.confirm(paymentCommand()));
+            assertThat(bound.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(service.cancel(ORDER_ID).status()).isEqualTo(OrderStatus.CANCELLED);
+            cancelled.countDown();
+            assertThatThrownBy(() -> payment.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(BusinessException.class);
+            assertThat(rpc.confirm(paymentCommand())).isFalse();
+            assertThat(count("order_payment_confirmation")).isZero();
+            assertThat(count("outbox_event")).isOne();
+            verify(inventory, never()).confirm(anyString());
+            verify(inventory).cancelReservation("reservation-1", 30001L);
+        } finally {
+            cancelled.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private OrderPaymentConfirmationCommand paymentCommand() {
+        return new OrderPaymentConfirmationCommand(ORDER_ID, 80001L, new BigDecimal("99.00"), "CNY", "trade-1");
     }
 
     @Test
@@ -357,7 +422,12 @@ abstract class PaymentConsumerTransactionContract {
 
     @Test
     void rejectsOrchestrationInsideRealDatabaseTransaction() {
+        var rpc = new OrderPaymentConfirmationService(service, bindings, routing, ShardRouteIndex.local(),
+                localTransaction, OwnershipGuard.noop());
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            assertThatThrownBy(() -> rpc.confirm(paymentCommand()))
+                    .hasMessageContaining("outside a database transaction");
+            assertThat(count("order_payment_confirmation")).isZero();
             assertThatThrownBy(() -> service.pay(ORDER_ID)).hasMessageContaining("outside a database transaction");
             assertThatThrownBy(() -> service.cancel(ORDER_ID)).hasMessageContaining("outside a database transaction");
             assertThatThrownBy(() -> service.retryPending(ORDER_ID))
@@ -404,7 +474,8 @@ abstract class PaymentConsumerTransactionContract {
             assertOutsideTransaction();
             return null;
         });
-        var confirmation = new OrderPaymentConfirmationService(target, bindings, routing, routes, localTransaction);
+        var confirmation =
+                new OrderPaymentConfirmationService(target, bindings, routing, routes, localTransaction, ownership);
         return new PaymentEventConsumer(json, confirmation, BusinessMetrics.noop(), processed, 4, transactionManager,
                 routing, routes, new MybatisPlusAggregateVersionGuard(versionMapper), ownership, 3);
     }
@@ -414,7 +485,8 @@ abstract class PaymentConsumerTransactionContract {
         var routes = com.emall.testsupport.StaleRouteHint.withCachedOwner(USER_ID + 1);
         var ordersWithHint = newService(routes);
         var listener = consumer(ordersWithHint, routes);
-        var rpc = new OrderPaymentConfirmationService(ordersWithHint, bindings, routing, routes, localTransaction);
+        var rpc = new OrderPaymentConfirmationService(ordersWithHint, bindings, routing, routes, localTransaction,
+                OwnershipGuard.noop());
         var command = new com.emall.common.rpc.OrderPaymentConfirmationCommand(ORDER_ID, 989L, new BigDecimal("99.00"),
                 "CNY", "route-proof");
         assertThat(routes.resolveRequired("order-id", Long.toString(ORDER_ID), ORDER_ID)).isEqualTo(USER_ID + 1);

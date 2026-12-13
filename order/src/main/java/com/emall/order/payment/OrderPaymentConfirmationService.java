@@ -2,6 +2,7 @@ package com.emall.order.payment;
 
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
+import com.emall.common.region.OwnershipGuard;
 import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import com.emall.common.sharding.ShardRouteIndex;
 import com.emall.common.sharding.ShardRoutingOperations;
@@ -12,6 +13,7 @@ import com.emall.order.transaction.OrderLocalTransaction;
 import java.time.Instant;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class OrderPaymentConfirmationService {
@@ -20,24 +22,30 @@ public class OrderPaymentConfirmationService {
     private final ShardRoutingOperations shardRoutingOperations;
     private final ShardRouteIndex shardRouteIndex;
     private final OrderLocalTransaction localTransaction;
+    private final OwnershipGuard ownershipGuard;
 
     public OrderPaymentConfirmationService(OrderService orderService, OrderPaymentConfirmationRepository repository,
             ShardRoutingOperations shardRoutingOperations, ShardRouteIndex shardRouteIndex) {
-        this(orderService, repository, shardRoutingOperations, shardRouteIndex, OrderLocalTransaction.direct());
+        this(orderService, repository, shardRoutingOperations, shardRouteIndex, OrderLocalTransaction.direct(),
+                OwnershipGuard.noop());
     }
 
     @Autowired
     public OrderPaymentConfirmationService(OrderService orderService, OrderPaymentConfirmationRepository repository,
             ShardRoutingOperations shardRoutingOperations, ShardRouteIndex shardRouteIndex,
-            OrderLocalTransaction localTransaction) {
+            OrderLocalTransaction localTransaction, OwnershipGuard ownershipGuard) {
         this.orderService = orderService;
         this.repository = repository;
         this.shardRoutingOperations = shardRoutingOperations;
         this.shardRouteIndex = shardRouteIndex;
         this.localTransaction = localTransaction;
+        this.ownershipGuard = ownershipGuard;
     }
 
     public boolean confirm(OrderPaymentConfirmationCommand command) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("payment confirmation must run outside a database transaction");
+        }
         validate(command);
         long routeKey = shardRouteIndex.ownerBeforeMutation("order-id", command.orderId());
         return shardRoutingOperations.execute("order_record", routeKey, () -> confirmInShard(command));
@@ -53,11 +61,14 @@ public class OrderPaymentConfirmationService {
                 && order.status() != OrderStatus.PAID) {
             return false;
         }
-        bind(command);
-        if (order.status() == OrderStatus.PAID) {
-            return true;
-        }
-        return orderService.pay(command.orderId()).status() == OrderStatus.PAID;
+        ownershipGuard.checkWrite("order", order.userId());
+        // Bind and claim the payment direction together. Never wait for inventory in
+        // this transaction.
+        Order claimed = localTransaction.execute("payment-confirmation", () -> {
+            bind(command);
+            return orderService.deferPaymentConfirmation(command.orderId());
+        });
+        return claimed.status() == OrderStatus.PAID || orderService.pay(command.orderId()).status() == OrderStatus.PAID;
     }
 
     // The consumer establishes the shard and a local transaction before calling
@@ -76,8 +87,7 @@ public class OrderPaymentConfirmationService {
     private void bind(OrderPaymentConfirmationCommand command) {
         OrderPaymentConfirmation supplied = new OrderPaymentConfirmation(command.orderId(), command.paymentId(),
                 command.paidAmount(), command.currency(), command.channelTradeNo(), Instant.now());
-        OrderPaymentConfirmation persisted =
-                localTransaction.execute("payment-confirmation", () -> repository.saveIfAbsent(supplied));
+        OrderPaymentConfirmation persisted = repository.saveIfAbsent(supplied);
         if (!persisted.matches(command)) {
             throw new BusinessException(ErrorCode.CONFLICT, "order is already bound to another payment");
         }

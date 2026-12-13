@@ -64,10 +64,10 @@ public class OrderCreateWorkflow {
                     trustContext.deviceId(), trustContext.sourceIp(), priceQuote.subtotal(), quantity));
             saga = sagaCoordinator.advance(saga, OrderSagaStage.VALIDATED, null, requestId);
             saga = sagaCoordinator.advance(saga, OrderSagaStage.INVENTORY_RESERVING, null, requestId);
-            InventoryReservation reservation =
-                    inventoryClient.reserve(new ReserveInventoryRequest(requestId, skuId, quantity));
+            var request = new ReserveInventoryRequest(requestId, skuId, quantity);
+            InventoryReservation reservation = request.correlate(inventoryClient.reserve(request));
             if (reservation.reserved()) {
-                saga = sagaCoordinator.advance(saga, OrderSagaStage.INVENTORY_RESERVED, null, reservation.requestId());
+                saga = sagaCoordinator.advance(saga, OrderSagaStage.INVENTORY_RESERVED, null, requestId);
             }
             if (reservation.released()) {
                 saga = sagaCoordinator.advance(saga, OrderSagaStage.RESOURCES_RELEASED, "", requestId);
@@ -82,8 +82,8 @@ public class OrderCreateWorkflow {
             OrderCreateSaga expected = saga;
             CommittedOrder committed = localTransaction.execute("create", () -> {
                 // The versioned write fences compensation until the order and outbox commit.
-                OrderCreateSaga persisted = sagaCoordinator.advance(expected, OrderSagaStage.ORDER_PERSISTED, null,
-                        reservation.requestId());
+                OrderCreateSaga persisted =
+                        sagaCoordinator.advance(expected, OrderSagaStage.ORDER_PERSISTED, null, requestId);
                 Order saved = orderRepository.save(new Order(orderId, requestId, userId, skuId, quantity,
                         clientContext.clientType(), clientContext.deviceId(), clientContext.channel(),
                         priceQuote.unitPrice(), priceQuote.subtotal(), BigDecimal.ZERO, priceQuote.subtotal(),

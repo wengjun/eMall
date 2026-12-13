@@ -56,12 +56,9 @@ public class InventoryClient {
                 InventoryApiResponse response = inventoryRestClient.post().uri("/api/inventory/reservations")
                         .header("Idempotency-Key", request.requestId()).body(request).retrieve()
                         .body(InventoryApiResponse.class);
-                result = response == null ? null : response.data();
+                result = successful(response);
             }
-            return result == null
-                    ? InventoryReservation.unavailable(request.requestId(), request.skuId(), request.quantity(),
-                            "EMPTY_RESPONSE")
-                    : result;
+            return request.correlate(result);
         }, result -> !"UNAVAILABLE".equals(result.status()), () -> InventoryReservation.unavailable(request.requestId(),
                 request.skuId(), request.quantity(), "DOWNSTREAM_RECOVERING"));
     }
@@ -78,13 +75,11 @@ public class InventoryClient {
 
     public InventoryReservation getReservation(String requestId) {
         try {
-            if (dubboEnabled()) {
-                return rpc(() -> inventoryRpcService.getReservation(requestId));
-            }
-            InventoryApiResponse response =
-                    inventoryRestClient.get().uri("/api/inventory/reservations/{requestId}", requestId).retrieve()
-                            .body(InventoryApiResponse.class);
-            return response == null ? null : response.data();
+            InventoryReservation result = dubboEnabled()
+                    ? rpc(() -> inventoryRpcService.getReservation(requestId))
+                    : successful(inventoryRestClient.get().uri("/api/inventory/reservations/{requestId}", requestId)
+                            .retrieve().body(InventoryApiResponse.class));
+            return result != null && requestId.equals(result.requestId()) ? result : null;
         } catch (HttpClientErrorException.NotFound ex) {
             return InventoryReservation.missing(requestId);
         }
@@ -101,9 +96,9 @@ public class InventoryClient {
                 InventoryApiResponse response =
                         inventoryRestClient.post().uri("/api/inventory/reservations/{requestId}/confirm", requestId)
                                 .retrieve().body(InventoryApiResponse.class);
-                result = response == null ? null : response.data();
+                result = successful(response);
             }
-            return result == null ? InventoryReservation.unavailable(requestId, 0L, 0, "EMPTY_RESPONSE") : result;
+            return correlate(requestId, result);
         }, result -> !"UNAVAILABLE".equals(result.status()),
                 () -> InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING"));
     }
@@ -127,9 +122,9 @@ public class InventoryClient {
                 InventoryApiResponse response =
                         inventoryRestClient.post().uri("/api/inventory/reservations/{requestId}/release", requestId)
                                 .retrieve().body(InventoryApiResponse.class);
-                result = response == null ? null : response.data();
+                result = successful(response);
             }
-            return result == null ? InventoryReservation.unavailable(requestId, 0L, 0, "EMPTY_RESPONSE") : result;
+            return correlate(requestId, result);
         }, result -> !"UNAVAILABLE".equals(result.status()),
                 () -> InventoryReservation.unavailable(requestId, 0L, 0, "DOWNSTREAM_RECOVERING"));
     }
@@ -145,14 +140,24 @@ public class InventoryClient {
     public InventoryReservation cancelReservation(String requestId, long skuId) {
         requireTime(OutboundDeadline.remainingMillis(2000));
         return recoveryController.execute(true, () -> {
-            if (dubboEnabled()) {
-                return rpc(() -> inventoryRpcService.cancelReservation(requestId, skuId));
-            }
-            InventoryApiResponse response = inventoryRestClient.post()
-                    .uri("/api/inventory/reservations/{requestId}/cancel/{skuId}", requestId, skuId).retrieve()
-                    .body(InventoryApiResponse.class);
-            return response == null ? null : response.data();
+            InventoryReservation result = dubboEnabled()
+                    ? rpc(() -> inventoryRpcService.cancelReservation(requestId, skuId))
+                    : successful(inventoryRestClient.post()
+                            .uri("/api/inventory/reservations/{requestId}/cancel/{skuId}", requestId, skuId).retrieve()
+                            .body(InventoryApiResponse.class));
+            return result != null && requestId.equals(result.requestId()) && skuId == result.skuId() ? result : null;
         }, result -> result != null && result.released(), () -> null);
+    }
+
+    private static InventoryReservation successful(InventoryApiResponse response) {
+        return response != null && response.success() ? response.data() : null;
+    }
+
+    private static InventoryReservation correlate(String requestId, InventoryReservation result) {
+        if (result == null || !requestId.equals(result.requestId())) {
+            return InventoryReservation.unavailable(requestId, 0L, 0, "INVALID_RESPONSE");
+        }
+        return result;
     }
 
     private InventoryReservation rpc(Supplier<InventoryReservationView> call) {
@@ -202,10 +207,21 @@ public class InventoryClient {
     }
 
     public record ReserveInventoryRequest(String requestId, long skuId, int quantity) {
+        public InventoryReservation correlate(InventoryReservation result) {
+            return result != null && result.matches(requestId, skuId, quantity)
+                    ? result
+                    : InventoryReservation.unavailable(requestId, skuId, quantity, "INVALID_RESPONSE");
+        }
     }
 
     public record InventoryReservation(String requestId, long skuId, int quantity, String status, String reason,
             Instant expiresAt, Instant createdAt, Instant updatedAt) {
+        public boolean matches(String expectedId, long expectedSku, int expectedQuantity) {
+            // A cancellation that beats the reserve creates a zero-quantity fence.
+            boolean fence = quantity == 0 && "RELEASED".equals(status) && "CANCELLED_BEFORE_RESERVE".equals(reason);
+            return expectedId.equals(requestId) && skuId == expectedSku && (quantity == expectedQuantity || fence);
+        }
+
         public boolean reserved() {
             return "RESERVED".equals(status);
         }

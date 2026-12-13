@@ -276,8 +276,8 @@ public class OrderService {
         if (isPendingRelease(order)) {
             return cancelAfterRetry(order);
         }
-        InventoryReservation reservation = inventoryClient
-                .reserve(new ReserveInventoryRequest(order.inventoryReservationId(), order.skuId(), order.quantity()));
+        var request = new ReserveInventoryRequest(order.inventoryReservationId(), order.skuId(), order.quantity());
+        InventoryReservation reservation = request.correlate(inventoryClient.reserve(request));
         if (reservation.reserved()) {
             Order created = order.markCreated();
             return persistTransition("retry-reserve", order, created, EventTypes.ORDER_CREATED);
@@ -308,12 +308,15 @@ public class OrderService {
 
     private Order payAfterRetry(Order order) {
         InventoryReservation reservation = inventoryClient.confirm(order.inventoryReservationId());
-        if (reservation != null && reservation.released()) {
+        if (!matchesOrder(order, reservation)) {
+            return order;
+        }
+        if (reservation.released()) {
             Order releasing = persistTransition("cancel-unfulfillable-payment", order,
                     order.markPendingRetry("inventory release pending"), null);
             return isPendingRelease(releasing) ? cancelAfterRetry(releasing) : releasing;
         }
-        if (reservation != null && reservation.confirmed()) {
+        if (reservation.confirmed()) {
             Order paid = order.markPaid();
             Order persisted = persistTransition("retry-pay", order, paid, EventTypes.ORDER_PAID);
             if (persisted.equals(paid)) {
@@ -327,8 +330,7 @@ public class OrderService {
     private Order cancelAfterRetry(Order order) {
         InventoryReservation reservation =
                 inventoryClient.cancelReservation(order.inventoryReservationId(), order.skuId());
-        if (reservation != null && reservation.released() && reservation.skuId() == order.skuId()
-                && order.inventoryReservationId().equals(reservation.requestId())) {
+        if (matchesOrder(order, reservation) && reservation.released()) {
             Order cancelled = order.markCancelled();
             Order persisted = persistTransition("retry-cancel", order, cancelled, EventTypes.ORDER_CANCELLED);
             if (persisted.equals(cancelled)) {
@@ -337,6 +339,11 @@ public class OrderService {
             return persisted;
         }
         return order;
+    }
+
+    private boolean matchesOrder(Order order, InventoryReservation reservation) {
+        return reservation != null
+                && reservation.matches(order.inventoryReservationId(), order.skuId(), order.quantity());
     }
 
     private Order persistTransition(String operation, Order current, Order next, String eventType) {
