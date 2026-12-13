@@ -125,6 +125,14 @@ public final class LocalMySql implements AutoCloseable {
         return password;
     }
 
+    /** Terminates only this fixture's server, without the normal SQL shutdown. */
+    public void crash() throws InterruptedException {
+        if (server == null || !server.isAlive()) {
+            throw new IllegalStateException("no live fixture server to crash");
+        }
+        stop(server);
+    }
+
     private Process launch(String log, String... flags) throws IOException {
         String executable = System.getProperty("os.name").startsWith("Windows") ? "mysqld.exe" : "mysqld";
         var command = new ArrayList<>(List.of(home.resolve("bin").resolve(executable).toString(), "--no-defaults",
