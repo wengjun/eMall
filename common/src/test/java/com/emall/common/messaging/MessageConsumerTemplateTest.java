@@ -81,8 +81,9 @@ class MessageConsumerTemplateTest {
             throw new IllegalStateException("downstream unavailable");
         })).isInstanceOf(DeadMessageException.class);
 
-        assertThat(template.consume(message, EventTypes.ORDER_PAID, event -> {
-        })).isEqualTo(ConsumerExecutionResult.DUPLICATED);
+        assertThatThrownBy(() -> template.consume(message, EventTypes.ORDER_PAID, event -> {
+            throw new AssertionError("the terminal handler must not run again");
+        })).isInstanceOf(DeadMessageException.class);
     }
 
     @Test

@@ -26,6 +26,9 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
         Instant now = clock.instant();
         AtomicBoolean claimed = new AtomicBoolean();
         messages.compute(messageId, (ignored, existing) -> {
+            if (existing != null && existing.status() == ProcessedMessageStatus.DEAD) {
+                throw new DeadMessageException(messageId, null);
+            }
             if (existing == null || existing.status() == ProcessedMessageStatus.FAILED
                     || processingLeaseExpired(existing, now)) {
                 claimed.set(true);

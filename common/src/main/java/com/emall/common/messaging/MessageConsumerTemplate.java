@@ -85,6 +85,8 @@ public class MessageConsumerTemplate {
                 EventContractRegistry.validate(event);
                 return consumeInTransaction(event, handler);
             });
+        } catch (DeadMessageException terminal) {
+            throw terminal;
         } catch (RuntimeException ex) {
             int retryCount = executeFailure(() -> recordFailure(event, ex));
             if (retryCount >= maxAttempts) {

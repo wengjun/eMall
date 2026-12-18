@@ -45,6 +45,7 @@ public class MessagingAutoConfiguration {
     CommonErrorHandler databaseRetryAwareKafkaErrorHandler(KafkaTemplate<Object, Object> kafkaTemplate) {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(kafkaTemplate,
                 (record, exception) -> new TopicPartition(record.topic() + ".dlt", record.partition()));
+        recoverer.setFailIfSendResultIsError(true);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, Long.MAX_VALUE));
         errorHandler.addNotRetryableExceptions(DeadMessageException.class, EventContractException.class,
                 JsonProcessingException.class);

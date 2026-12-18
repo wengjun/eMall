@@ -34,7 +34,16 @@ public abstract class MybatisPlusProcessedMessageRepositorySupport implements Pr
             processedMessageMapper.insert(record);
             return true;
         } catch (DuplicateKeyException ex) {
-            return reclaimFailed(messageId, now);
+            if (reclaimFailed(messageId, now)) {
+                return true;
+            }
+            var existing = processedMessageMapper.selectById(messageId);
+            if (existing != null && ProcessedMessageStatus.DEAD.name().equals(existing.getStatus())) {
+                // A terminal database receipt is not a broker acknowledgment of the dead
+                // letter.
+                throw new DeadMessageException(messageId, null);
+            }
+            return false;
         }
     }
 

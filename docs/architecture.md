@@ -48,6 +48,8 @@ Saga 在哪一步落库、不同库存结果是否发出订单事件，见[下�
 
 [库存消费者升级用例](../inventory/src/test/java/com/emall/inventory/messaging/InventoryRollingUpgradeIT.java)让两份服务 JAR 加入同一 Kafka 消费组，观察分区归属、提交位点和重复消息的库存流水。它使用测试构造的历史消息，不验证订单服务能否实际发布这些消息。
 
+收件箱 `DEAD` 表示不再重跑业务，**不表示死信主题已收到消息**。此状态重新投递时继续走死信处理，直到发送成功才推进消费位点。发送成功后、提交位点前若进程退出，死信仍可能重复；处理死信时要按原主题、分区和位点去重。
+
 [订单生产者切换用例](../order/src/test/java/com/emall/order/messaging/OrderProducerRollIT.java)让两代订单进程使用独立的发号器编号，共享订单库。升级时由新版取消旧版创建的订单，回退时由旧版确认新版创建的订单；两次都从即将退出的实例读取状态后才停止它。用例核对 Kafka 中的四个业务事件和 Outbox 回执，再用旧库存 JAR 从明确提交的位点 0 重放同一分区，检查消费位点、死信和库存流水。支付确认来自内部 HTTP 命令，不涉及真实支付渠道。
 
 [支付事件回放用例](../payment/src/test/java/com/emall/payment/messaging/PaymentEventRollIT.java)用真实下单取得快照，只向支付进程开放快照查询，不转发 HTTP 确认。这样订单变为 `PAID` 时可以核对支付 Kafka 消息、订单收件箱、确认绑定和库存流水，不会把 HTTP 补偿当成消费成功。退款只核对支付账本，不把退款自动当成退货入库。支付渠道是进程内测试适配器。
