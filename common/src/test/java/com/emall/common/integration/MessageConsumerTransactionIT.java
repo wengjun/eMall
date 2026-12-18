@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
+import com.emall.common.messaging.ConsumerExecutionResult;
 import com.emall.common.messaging.DeadMessageException;
 import com.emall.common.messaging.MessageConsumerTemplate;
 import com.emall.common.messaging.MybatisPlusProcessedMessageRepositorySupport;
@@ -17,6 +18,10 @@ import com.emall.testsupport.MySqlContractDatabase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
@@ -32,6 +37,7 @@ class MessageConsumerTransactionIT {
     @RegisterExtension
     static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
     private static JdbcTemplate jdbcTemplate;
+    private static ProcessedMessageRecordMapper mapper;
     private static MybatisPlusProcessedMessageRepositorySupport receipts;
 
     @BeforeAll
@@ -55,7 +61,7 @@ class MessageConsumerTransactionIT {
         var factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(MYSQL.dataSource());
         factory.setConfiguration(cfg);
-        var mapper = new SqlSessionTemplate(factory.getObject()).getMapper(ProcessedMessageRecordMapper.class);
+        mapper = new SqlSessionTemplate(factory.getObject()).getMapper(ProcessedMessageRecordMapper.class);
         receipts = new MybatisPlusProcessedMessageRepositorySupport(mapper) {
         };
     }
@@ -70,16 +76,20 @@ class MessageConsumerTransactionIT {
 
         assertThatThrownBy(() -> template.consume(message, EventTypes.ORDER_PAID, this::writeThenFail))
                 .isInstanceOf(IllegalStateException.class);
-        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM message_side_effect", Integer.class)).isZero();
+        assertThat(sideEffects("event-transaction-1")).isZero();
         assertThat(status()).isEqualTo("FAILED:1");
 
         assertThatThrownBy(() -> template.consume(message, EventTypes.ORDER_PAID, this::writeThenFail))
                 .isInstanceOf(DeadMessageException.class);
-        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM message_side_effect", Integer.class)).isZero();
+        assertThat(sideEffects("event-transaction-1")).isZero();
         assertThat(status()).isEqualTo("DEAD:2");
         assertThatThrownBy(() -> template.consume(message, EventTypes.ORDER_PAID, ignored -> {
             throw new AssertionError("must not repeat side effects");
         })).isInstanceOf(DeadMessageException.class);
+        assertThat(status()).isEqualTo("DEAD:2");
+        receipts.markFailed("event-transaction-1", "late", "previous failure");
+        assertThatThrownBy(() -> receipts.markProcessed("event-transaction-1"))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(status()).isEqualTo("DEAD:2");
     }
 
@@ -93,9 +103,53 @@ class MessageConsumerTransactionIT {
         assertThat(status("dlt-healthy")).isEqualTo("PROCESSED:0");
     }
 
+    @Test
+    void failureRecordingCannotReopenAConcurrentlyCommittedReceipt() throws Exception {
+        var rolledBack = new CompletableFuture<Void>();
+        var resume = new CompletableFuture<Void>();
+        var delayed = new MybatisPlusProcessedMessageRepositorySupport(mapper) {
+            @Override
+            public int markFailed(String messageId, String errorCode, String lastError) {
+                // Pause between the business rollback and the first write in the failure
+                // transaction.
+                rolledBack.complete(null);
+                resume.orTimeout(30, TimeUnit.SECONDS).join();
+                return super.markFailed(messageId, errorCode, lastError);
+            }
+        };
+        var manager = new DataSourceTransactionManager(MYSQL.dataSource());
+        var json = new ObjectMapper().findAndRegisterModules();
+        var first = new MessageConsumerTemplate(json, delayed, BusinessMetrics.noop(), 1, "race", manager);
+        var second = new MessageConsumerTemplate(json, receipts, BusinessMetrics.noop(), 1, "race", manager);
+        var message = OutboxEvent.create("winner", "Order", "1002", EventTypes.ORDER_PAID, Map.of("orderId", 1002L));
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var failure = executor.submit(() -> first.consume(message, EventTypes.ORDER_PAID, this::writeThenFail));
+            rolledBack.get(30, TimeUnit.SECONDS);
+            assertThat(second.consume(message, EventTypes.ORDER_PAID, event -> jdbcTemplate
+                    .update("INSERT INTO message_side_effect (event_id) VALUES (?)", event.eventId())))
+                    .isEqualTo(ConsumerExecutionResult.PROCESSED);
+            resume.complete(null);
+            assertThatThrownBy(() -> failure.get(30, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class).hasRootCauseMessage("injected business failure");
+            receipts.markDead("winner", "late", "late failure");
+            assertThat(status("winner")).isEqualTo("PROCESSED:0");
+            assertThat(receipts.markProcessing("winner")).isFalse();
+            assertThat(sideEffects("winner")).isOne();
+        } finally {
+            resume.complete(null);
+            executor.shutdownNow();
+        }
+    }
+
     private void writeThenFail(OutboxEvent event) {
         jdbcTemplate.update("INSERT INTO message_side_effect(event_id) VALUES (?)", event.eventId());
         throw new IllegalStateException("injected business failure");
+    }
+
+    private int sideEffects(String id) {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM message_side_effect WHERE event_id = ?", Integer.class,
+                id);
     }
 
     private String status() {

@@ -60,6 +60,31 @@ class MessageConsumerTemplateTest {
     }
 
     @Test
+    void lateFailureDoesNotReopenAProcessedMessage() {
+        var message = event("processed", 1);
+        var calls = new AtomicInteger();
+        assertThat(template.consume(message, EventTypes.ORDER_PAID, ignored -> calls.incrementAndGet()))
+                .isEqualTo(ConsumerExecutionResult.PROCESSED);
+
+        assertThat(repository.markFailed(message.eventId(), "late", "older attempt")).isZero();
+        repository.markDead(message.eventId(), "late", "older attempt");
+        assertThat(template.consume(message, EventTypes.ORDER_PAID, ignored -> calls.incrementAndGet()))
+                .isEqualTo(ConsumerExecutionResult.DUPLICATED);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void lateCompletionCannotReplaceADeadReceipt() {
+        assertThat(repository.markProcessing("dead")).isTrue();
+        assertThat(repository.markFailed("dead", "failed", "first attempt")).isOne();
+        repository.markDead("dead", "failed", "first attempt");
+
+        assertThatThrownBy(() -> repository.markProcessed("dead")).isInstanceOf(IllegalStateException.class);
+        assertThat(repository.markFailed("dead", "late", "older attempt")).isOne();
+        assertThatThrownBy(() -> repository.markProcessing("dead")).isInstanceOf(DeadMessageException.class);
+    }
+
+    @Test
     void shouldIgnoreUnexpectedEventTypeWithoutClaimingMessage() throws Exception {
         AtomicInteger handled = new AtomicInteger();
 

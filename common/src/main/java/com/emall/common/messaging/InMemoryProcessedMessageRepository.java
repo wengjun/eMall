@@ -44,14 +44,23 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
     @Override
     public void markProcessed(String messageId) {
         Instant now = clock.instant();
-        messages.compute(messageId, (ignored, existing) -> new ProcessedMessage(messageId,
-                ProcessedMessageStatus.PROCESSED, existing == null ? 0 : existing.retryCount(), null, null, now, null));
+        messages.compute(messageId, (ignored, existing) -> {
+            if (existing == null || existing.status() != ProcessedMessageStatus.PROCESSING) {
+                throw new IllegalStateException("message claim changed before completion");
+            }
+            return new ProcessedMessage(messageId, ProcessedMessageStatus.PROCESSED, existing.retryCount(), null, null,
+                    now, null);
+        });
     }
 
     @Override
     public int markFailed(String messageId, String errorCode, String lastError) {
         Instant now = clock.instant();
         ProcessedMessage result = messages.compute(messageId, (ignored, existing) -> {
+            if (existing != null && (existing.status() == ProcessedMessageStatus.PROCESSED
+                    || existing.status() == ProcessedMessageStatus.DEAD)) {
+                return existing;
+            }
             int retryCount = existing == null ? 1 : existing.retryCount() + 1;
             return new ProcessedMessage(messageId, ProcessedMessageStatus.FAILED, retryCount, errorCode, lastError, now,
                     null);
@@ -62,8 +71,11 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
     @Override
     public void markDead(String messageId, String errorCode, String lastError) {
         Instant now = clock.instant();
-        messages.compute(messageId, (ignored, existing) -> new ProcessedMessage(messageId, ProcessedMessageStatus.DEAD,
-                existing == null ? 0 : existing.retryCount(), errorCode, lastError, now, now));
+        messages.computeIfPresent(messageId,
+                (ignored, existing) -> existing.status() == ProcessedMessageStatus.FAILED
+                        ? new ProcessedMessage(messageId, ProcessedMessageStatus.DEAD, existing.retryCount(), errorCode,
+                                lastError, now, now)
+                        : existing);
     }
 
     private boolean processingLeaseExpired(ProcessedMessage message, Instant now) {

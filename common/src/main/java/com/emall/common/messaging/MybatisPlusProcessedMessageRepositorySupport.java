@@ -50,19 +50,20 @@ public abstract class MybatisPlusProcessedMessageRepositorySupport implements Pr
     @Override
     public void markProcessed(String messageId) {
         LocalDateTime now = now();
-        processedMessageMapper.update(null,
+        int changed = processedMessageMapper.update(null,
                 new UpdateWrapper<ProcessedMessageRecord>().set("status", ProcessedMessageStatus.PROCESSED.name())
                         .set("processed_at", now).set("last_error_code", null).set("last_error", null)
-                        .set("updated_at", now).eq("message_id", messageId));
+                        .set("updated_at", now).eq("message_id", messageId)
+                        .eq("status", ProcessedMessageStatus.PROCESSING.name()));
+        if (changed != 1) {
+            throw new IllegalStateException("message claim changed before completion");
+        }
     }
 
     @Override
     public int markFailed(String messageId, String errorCode, String lastError) {
         LocalDateTime now = now();
-        int updated = processedMessageMapper.update(null,
-                new UpdateWrapper<ProcessedMessageRecord>().set("status", ProcessedMessageStatus.FAILED.name())
-                        .setSql("retry_count = COALESCE(retry_count, 0) + 1").set("last_error_code", errorCode)
-                        .set("last_error", lastError).set("updated_at", now).eq("message_id", messageId));
+        int updated = recordRetry(messageId, errorCode, lastError, now);
         if (updated == 0) {
             insertFirstFailure(messageId, errorCode, lastError, now);
         }
@@ -76,7 +77,8 @@ public abstract class MybatisPlusProcessedMessageRepositorySupport implements Pr
         processedMessageMapper.update(null,
                 new UpdateWrapper<ProcessedMessageRecord>().set("status", ProcessedMessageStatus.DEAD.name())
                         .set("last_error_code", errorCode).set("last_error", lastError).set("dead_at", now)
-                        .set("updated_at", now).eq("message_id", messageId));
+                        .set("updated_at", now).eq("message_id", messageId)
+                        .eq("status", ProcessedMessageStatus.FAILED.name()));
     }
 
     private boolean reclaimFailed(String messageId, LocalDateTime now) {
@@ -105,11 +107,16 @@ public abstract class MybatisPlusProcessedMessageRepositorySupport implements Pr
         try {
             processedMessageMapper.insert(failed);
         } catch (DuplicateKeyException ex) {
-            processedMessageMapper.update(null,
-                    new UpdateWrapper<ProcessedMessageRecord>().set("status", ProcessedMessageStatus.FAILED.name())
-                            .setSql("retry_count = COALESCE(retry_count, 0) + 1").set("last_error_code", errorCode)
-                            .set("last_error", lastError).set("updated_at", now).eq("message_id", messageId));
+            recordRetry(messageId, errorCode, lastError, now);
         }
+    }
+
+    private int recordRetry(String messageId, String errorCode, String lastError, LocalDateTime now) {
+        return processedMessageMapper.update(null,
+                new UpdateWrapper<ProcessedMessageRecord>().set("status", ProcessedMessageStatus.FAILED.name())
+                        .setSql("retry_count = COALESCE(retry_count, 0) + 1").set("last_error_code", errorCode)
+                        .set("last_error", lastError).set("updated_at", now).eq("message_id", messageId)
+                        .in("status", ProcessedMessageStatus.PROCESSING.name(), ProcessedMessageStatus.FAILED.name()));
     }
 
     private LocalDateTime now() {
