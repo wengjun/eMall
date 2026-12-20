@@ -5,6 +5,10 @@ public interface InventoryRpcService {
 
     InventoryReservationView getReservation(String requestId);
 
+    InventoryMutationResult confirmMatching(String requestId, long skuId, int quantity);
+
+    InventoryMutationResult cancelMatching(String requestId, long skuId, int quantity);
+
     InventoryReservationView confirm(String requestId);
 
     InventoryReservationView release(String requestId);

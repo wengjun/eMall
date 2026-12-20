@@ -25,8 +25,8 @@ class OrderSagaRecoveryJobTest {
         PartitionedShardWorkCoordinator workCoordinator = mock(PartitionedShardWorkCoordinator.class);
         DistributedTaskLock sagaLease = mock(DistributedTaskLock.class);
         PartitionLease lease = mock(PartitionLease.class);
-        OrderCreateSaga first = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, Instant.now());
-        OrderCreateSaga second = OrderCreateSaga.start(2L, "request-2", 102L, 202L, 302L, Instant.now());
+        OrderCreateSaga first = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, 1, Instant.now());
+        OrderCreateSaga second = OrderCreateSaga.start(2L, "request-2", 102L, 202L, 302L, 1, Instant.now());
         when(stateService.recoverable(any(), any(), eq(1))).thenReturn(List.of(first, second));
         when(workCoordinator.execute(eq("order.saga.recover"), eq("order_create_saga"), eq(8),
                 eq(Duration.ofSeconds(30)), any()))

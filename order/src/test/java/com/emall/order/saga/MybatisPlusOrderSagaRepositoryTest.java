@@ -16,7 +16,7 @@ class MybatisPlusOrderSagaRepositoryTest {
     void updateMustFailWhenTheExpectedDatabaseVersionWasAlreadyReplaced() {
         OrderSagaMapper mapper = mock(OrderSagaMapper.class);
         MybatisPlusOrderSagaRepository repository = new MybatisPlusOrderSagaRepository(mapper);
-        OrderCreateSaga transition = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, Instant.now())
+        OrderCreateSaga transition = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, 1, Instant.now())
                 .advance(OrderSagaStage.VALIDATED, null, "request-1");
         when(mapper.update(isNull(), any(Wrapper.class))).thenReturn(0);
 
@@ -28,7 +28,7 @@ class MybatisPlusOrderSagaRepositoryTest {
     void successfulCompareAndSetReturnsTheNewVersion() {
         OrderSagaMapper mapper = mock(OrderSagaMapper.class);
         MybatisPlusOrderSagaRepository repository = new MybatisPlusOrderSagaRepository(mapper);
-        OrderCreateSaga transition = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, Instant.now())
+        OrderCreateSaga transition = OrderCreateSaga.start(1L, "request-1", 101L, 201L, 301L, 1, Instant.now())
                 .advance(OrderSagaStage.VALIDATED, null, "request-1");
         when(mapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 

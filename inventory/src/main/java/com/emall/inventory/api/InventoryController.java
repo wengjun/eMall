@@ -67,6 +67,18 @@ public class InventoryController {
         return ApiResponse.ok(inventoryService.reservation(requestId));
     }
 
+    @PostMapping("/reservations/{requestId}/confirm/{skuId}/{quantity}")
+    public ApiResponse<InventoryReservation> confirmMatching(@PathVariable String requestId,
+            @PathVariable @Positive long skuId, @PathVariable @Positive int quantity) {
+        return ApiResponse.ok(inventoryService.confirmMatching(requestId, skuId, quantity));
+    }
+
+    @PostMapping("/reservations/{requestId}/cancel/{skuId}/{quantity}")
+    public ApiResponse<InventoryReservation> cancelMatching(@PathVariable String requestId,
+            @PathVariable @Positive long skuId, @PathVariable @Positive int quantity) {
+        return ApiResponse.ok(inventoryService.cancelMatching(requestId, skuId, quantity));
+    }
+
     @PostMapping("/reservations/{requestId}/confirm")
     public ApiResponse<InventoryReservation> confirm(@PathVariable String requestId) {
         return ApiResponse.ok(inventoryService.confirm(requestId));

@@ -66,6 +66,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                 case "order_record", "order_record_archive" -> Set.of("retry_attempts", "next_retry_at");
                 case "idempotency_record", "idempotency_record_archive" -> Set.of("attempt_id");
                 case "order_route_index" -> Set.of("publish_due_at");
+                case "order_create_saga" -> Set.of("quantity");
                 case "payment_refund_order" -> Set.of("next_attempt_at");
                 case "payment_channel_statement", "payment_channel_statement_archive" ->
                     Set.of("reconcile_attempt", "review_required", "next_attempt_at");
@@ -114,6 +115,8 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                         "ADD INDEX idx_user_release_due (release_due_at, user_id)");
             } else if (source.equals("idempotency_record") || source.equals("idempotency_record_archive")) {
                 addMissing(additions, columns, current.columns, "attempt_id", "ADD COLUMN attempt_id CHAR(36) NULL");
+            } else if (source.equals("order_create_saga")) {
+                addMissing(additions, columns, current.columns, "quantity", "ADD COLUMN quantity INT NULL");
             } else if (source.equals("order_route_index")) {
                 addMissing(additions, columns, current.columns, "publish_due_at",
                         "ADD COLUMN publish_due_at TIMESTAMP(6) NULL");

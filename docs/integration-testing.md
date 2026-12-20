@@ -95,16 +95,22 @@ mvn -pl common -am "-DskipITs=false" "-Dit.test=ShardBacklogMySqlIT" "-Dfailsafe
 校验测试未跳过，且 `Backlog drill` 日志明确为 1024 个目标。16 个业务库在同一 MySQL 实例上，
 点查不经过网关；不能把这个延迟当作线上接口 SLO，也不能推算多机容量。
 
-## 复现支付消费者接管
+## 复现库存竞争与支付接管
 
-无 Docker 时，校验并解压 Kafka 3.7.1 和 MySQL 8.4.4 二进制发行包。将下面两个目录换成发行包根目录，不要指向开发库的数据目录。测试会启动临时 MySQL 和独立的 Kafka JVM；只有 MySQL 时，只能验证数据库用例，不能验证同组接管。
+将下面两个路径换成 MySQL 8.4.4 和 Kafka 3.7.1 的发行包根目录，不要指向已有数据目录。测试只在本机启动临时实例，并会强制结束测试进程。双 MySQL 和三节点 Kafka 用例需要本机发行包，不能用单容器测试的结果代替。
 
 ```powershell
-mvn -Pall-modules -pl order -am "-DskipITs=false" "-Dit.test=PaymentEventConsumerMySqlIT" `
+mvn -Pall-modules -pl inventory,order,payment -am "-DskipITs=false" `
+  "-Dit.test=InventoryLocalMySqlIT,PaymentPrimaryFailoverIT,PaymentEventConsumerMySqlIT" `
   "-Dfailsafe.failIfNoSpecifiedTests=false" "-Demall.mysql.home=D:\tools\mysql-8.4.4-winx64" `
   "-Demall.kafka.home=D:\tools\kafka_2.13-3.7.1" verify
 ```
 
-在 Failsafe 报告中核对 `brokerRedeliversAfterAbruptExit` 的两个参数用例均通过、未跳过：消费者在 MySQL 提交前或提交后退出时，Kafka 位点都尚未推进；同组接管后重读原记录及重复记录，位点最终为 2，业务结果不重复。
+在三个模块的 `target/failsafe-reports` 中逐类核对：失败、错误、跳过都应为零。
+
+- `InventoryLocalMySqlIT`：确认与取消竞争不影响其他预占。64 个请求争抢 16 件库存，释放 1 件后，原先被拒绝的请求仍不能占用它，新请求可以。容器验收另跑 `InventoryRepositoryIT`。
+- `PaymentPrimaryFailoverIT`：等待从库执行完主库的 GTID 集合，终止主库并手动提升从库。两个支付实例并发重试后，支付和退款各只有一对借贷分录。订单和渠道使用测试替身，不验证自动选主或渠道扣款。
+- `PaymentEventConsumerMySqlIT`：消费者在 MySQL 提交前后退出时，位点均未推进。另在提交后同时失去消费者和分区主节点，等待其余两个副本选主，再核对同组重读位点 0、1，提交到 2，业务结果不重复。
+
 订单新消费组从最早**仍保留**的支付消息开始，已有有效位点则从位点继续。
 若位点已落后于保留窗口，不能靠重置位点找回已删除的支付消息，须核对渠道账单、支付记录和订单。

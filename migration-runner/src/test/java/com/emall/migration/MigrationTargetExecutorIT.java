@@ -100,6 +100,31 @@ class MigrationTargetExecutorIT {
     }
 
     @Test
+    void upgradingSagaShardsDoesNotInventLegacyReservationQuantities() throws SQLException {
+        try (Connection db = connection(); Statement sql = db.createStatement()) {
+            try {
+                sql.execute("CREATE TABLE order_create_saga (saga_id BIGINT PRIMARY KEY)");
+                sql.execute("CREATE TABLE order_create_saga_01 LIKE order_create_saga");
+                sql.execute("INSERT INTO order_create_saga_01 VALUES (1)");
+                sql.execute("ALTER TABLE order_create_saga ADD COLUMN quantity INT NULL");
+                var template = PhysicalTableSchema.inspect(db, "order_create_saga");
+                template.ensure(db, "order_create_saga", "order_create_saga_01");
+                sql.execute("INSERT INTO order_create_saga_01 VALUES (2, 7)");
+                template.ensure(db, "order_create_saga", "order_create_saga_01");
+                try (var rows = sql.executeQuery("SELECT quantity FROM order_create_saga_01 ORDER BY saga_id")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject(1)).isNull();
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isEqualTo(7);
+                    assertThat(rows.next()).isFalse();
+                }
+            } finally {
+                sql.execute("DROP TABLE IF EXISTS order_create_saga_01, order_create_saga");
+            }
+        }
+    }
+
+    @Test
     void upgradesPopulatedOrderAndPaymentTablesWithoutSilentlyAcceptingDrift() throws SQLException {
         try (Connection connection = connection(); Statement sql = connection.createStatement()) {
             try {

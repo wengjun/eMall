@@ -307,7 +307,8 @@ public class OrderService {
     }
 
     private Order payAfterRetry(Order order) {
-        InventoryReservation reservation = inventoryClient.confirm(order.inventoryReservationId());
+        InventoryReservation reservation =
+                inventoryClient.confirm(order.inventoryReservationId(), order.skuId(), order.quantity());
         if (!matchesOrder(order, reservation)) {
             return order;
         }
@@ -329,7 +330,7 @@ public class OrderService {
 
     private Order cancelAfterRetry(Order order) {
         InventoryReservation reservation =
-                inventoryClient.cancelReservation(order.inventoryReservationId(), order.skuId());
+                inventoryClient.cancelReservation(order.inventoryReservationId(), order.skuId(), order.quantity());
         if (matchesOrder(order, reservation) && reservation.released()) {
             Order cancelled = order.markCancelled();
             Order persisted = persistTransition("retry-cancel", order, cancelled, EventTypes.ORDER_CANCELLED);

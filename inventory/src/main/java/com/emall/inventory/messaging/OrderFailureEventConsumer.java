@@ -1,6 +1,7 @@
 package com.emall.inventory.messaging;
 
 import com.emall.common.event.EventContractRegistry;
+import com.emall.common.event.EventContractException;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.OrderEventPayload;
@@ -58,6 +59,11 @@ public class OrderFailureEventConsumer {
         }
         EventContractRegistry.validate(event);
         var payload = OrderEventPayload.from(event);
+        if (!"Order".equals(event.aggregateType()) || !Long.toString(payload.orderId()).equals(event.aggregateId())
+                || (!event.legacyContract() || event.payload().containsKey("status"))
+                        && !"CANCELLED".equals(payload.status())) {
+            throw new EventContractException("order cancellation does not match its envelope or status");
+        }
         String reservationId = payload.inventoryReservationId();
         if (reservationId.isBlank()) {
             consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, ignored -> {
@@ -65,14 +71,16 @@ public class OrderFailureEventConsumer {
             return;
         }
         long skuId = inventoryService.reservationSku(reservationId);
-        if (payload.skuId() > 0 && payload.skuId() != skuId) {
+        if ((!event.legacyContract() || event.payload().containsKey("skuId")) && payload.skuId() != skuId) {
             throw new com.emall.common.exception.BusinessException(com.emall.common.api.ErrorCode.CONFLICT,
                     "order cancellation SKU does not match reservation route");
         }
+        Integer quantity =
+                event.legacyContract() && !event.payload().containsKey("quantity") ? null : payload.quantity();
         shardRoutingOperations.execute("processed_message", skuId, () -> {
             ownership.checkWrite("inventory", skuId);
             return consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED,
-                    ignored -> inventoryService.releaseInCurrentShard(reservationId, skuId));
+                    ignored -> inventoryService.releaseInCurrentShard(reservationId, skuId, quantity));
         });
     }
 }

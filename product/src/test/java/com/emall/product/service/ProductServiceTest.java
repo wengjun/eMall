@@ -67,6 +67,81 @@ class ProductServiceTest {
     }
 
     @Test
+    void laterChangesKeepQuoteRevisionsIncreasingEvenIfTheClockMovesBackwards() {
+        var prior = Instant.now().plusSeconds(60);
+        var product =
+                new Product(10, 20, "phone", "digital", new BigDecimal("1.00"), ProductStatus.DRAFT, prior, prior);
+        var changed = product.changePrice(new BigDecimal("1.01")).rename("phone 2").changeStatus(ProductStatus.ON_SALE);
+        assertThat(changed.updatedAt().toEpochMilli()).isGreaterThanOrEqualTo(prior.toEpochMilli() + 3);
+    }
+
+    @Test
+    void duplicateGeneratedSkuCannotBeTreatedAsAnUpdate() {
+        var ids = org.mockito.Mockito.mock(SnowflakeIdGenerator.class);
+        org.mockito.Mockito.when(ids.nextId()).thenReturn(10001L);
+        var service = new ProductService(new InMemoryProductRepository(), outboxRepository, ids);
+        assertThatThrownBy(() -> service.create(1, "collision", "sample", BigDecimal.ONE))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThat(service.get(10001L).title()).isEqualTo("flagship phone");
+        assertThat(drainOutbox()).isEmpty();
+    }
+
+    @Test
+    void staleDisplayCacheCannotRevertAnIndependentUpdate() {
+        var repository = new InMemoryProductRepository();
+        var cache = new TwoLevelCache<Long, ProductCacheEntry>(new ExpiringMapCacheStore<>(Duration.ofMinutes(1)),
+                new ExpiringMapCacheStore<>(Duration.ofMinutes(1)));
+        var cached = new ProductService(repository, outboxRepository, new SnowflakeIdGenerator(2),
+                ShardRoutingOperations.noop(), OwnershipGuard.noop(), provider(cache));
+        var other = new ProductService(repository, outboxRepository, new SnowflakeIdGenerator(3));
+        assertThat(cached.get(10001).title()).isEqualTo("flagship phone");
+        other.rename(10001, "new title");
+        var changed = cached.changePrice(10001, new BigDecimal("11.00"));
+        assertThat(changed.title()).isEqualTo("new title");
+        assertThat(cached.get(10001)).isEqualTo(changed);
+        assertThat(drainOutbox()).extracting(e -> e.payload().get("title")).containsExactly("new title", "new title");
+    }
+
+    @Test
+    void displayCacheFailuresDoNotStopCommandsOrHideSuccessfulWrites() {
+        @SuppressWarnings("unchecked")
+        TwoLevelCache<Long, ProductCacheEntry> broken = org.mockito.Mockito.mock(TwoLevelCache.class, call -> {
+            throw new org.springframework.dao.DataAccessResourceFailureException("cache offline");
+        });
+        var service = new ProductService(new InMemoryProductRepository(), outboxRepository, new SnowflakeIdGenerator(2),
+                ShardRoutingOperations.noop(), OwnershipGuard.noop(), provider(broken));
+        var saved = service.changePrice(10001, new BigDecimal("12.50"));
+        assertThat(service.quote(10001, 1).unitPrice()).isEqualByComparingTo("12.50");
+        assertThat(service.get(10001)).isEqualTo(saved);
+        assertThat(drainOutbox()).hasSize(1);
+    }
+
+    @Test
+    void eventsCannotCarryPricesThatTheBusinessTableWouldRoundOrReject() {
+        for (String value : List.of("1.239", "10000000000000000.00")) {
+            assertThatThrownBy(() -> productService.create(1, "test", "sample", new BigDecimal(value)))
+                    .isInstanceOf(BusinessException.class);
+            assertThatThrownBy(() -> productService.changePrice(10001, new BigDecimal(value)))
+                    .isInstanceOf(BusinessException.class);
+        }
+        assertThat(drainOutbox()).isEmpty();
+        assertThat(productService.changePrice(10001, new BigDecimal("1.2300")).price())
+                .isEqualTo(new BigDecimal("1.23"));
+    }
+
+    @Test
+    void aProductWriteMustChooseTheDatabaseBeforeStartingTheTransaction() {
+        org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertThatThrownBy(() -> productService.rename(10001, "wrong shard"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("transaction");
+            assertThat(drainOutbox()).isEmpty();
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clear();
+        }
+    }
+
+    @Test
     void checkoutUsesStoredPriceAndRejectsUnavailableProducts() {
         Product product = productService.create(1001L, "keyboard", "office", new BigDecimal("39.99"));
         long skuId = product.skuId();

@@ -3,6 +3,7 @@ package com.emall.order.messaging;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -15,6 +16,7 @@ import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.emall.common.event.EventContractException;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.OrderEventPayload;
@@ -141,8 +143,9 @@ abstract class PaymentConsumerTransactionContract {
         beans.registerSingleton("transactionManager", transactionManager);
         localTransaction = new OrderLocalTransaction(beans.getBeanProvider(PlatformTransactionManager.class),
                 beans.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), 3);
-        when(inventory.confirm(anyString())).thenAnswer(call -> reservation(call.getArgument(0), "CONFIRMED"));
-        when(inventory.cancelReservation(anyString(), anyLong()))
+        when(inventory.confirm(anyString(), anyLong(), anyInt()))
+                .thenAnswer(call -> reservation(call.getArgument(0), "CONFIRMED"));
+        when(inventory.cancelReservation(anyString(), anyLong(), anyInt()))
                 .thenAnswer(call -> reservation(call.getArgument(0), "RELEASED"));
         service = newService();
     }
@@ -177,7 +180,7 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(runRecovery(newService())).isZero();
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("outbox_event")).isOne();
-        verify(inventory, times(1)).confirm("reservation-1");
+        verify(inventory, times(1)).confirm("reservation-1", 30001L, 1);
     }
 
     @Test
@@ -198,7 +201,7 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(count("order_payment_confirmation")).isZero();
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
         assertThat(count("outbox_event")).isZero();
-        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
 
         assertThat(rpc.confirm(paymentCommand())).isTrue();
         consumer(newService()).onPaymentEvent(message());
@@ -206,7 +209,7 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("order_payment_confirmation")).isOne();
         assertThat(count("outbox_event")).isOne();
-        verify(inventory, times(1)).confirm("reservation-1");
+        verify(inventory, times(1)).confirm("reservation-1", 30001L, 1);
     }
 
     @Test
@@ -232,8 +235,8 @@ abstract class PaymentConsumerTransactionContract {
             assertThat(rpc.confirm(paymentCommand())).isFalse();
             assertThat(count("order_payment_confirmation")).isZero();
             assertThat(count("outbox_event")).isOne();
-            verify(inventory, never()).confirm(anyString());
-            verify(inventory).cancelReservation("reservation-1", 30001L);
+            verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
+            verify(inventory).cancelReservation("reservation-1", 30001L, 1);
         } finally {
             cancelled.countDown();
             executor.shutdownNow();
@@ -261,7 +264,7 @@ abstract class PaymentConsumerTransactionContract {
             assertThat(event.eventType()).isEqualTo(EventTypes.ORDER_PAID);
             assertThat(OrderEventPayload.from(event).payableAmount()).isEqualByComparingTo(amount);
         });
-        verify(inventory, times(1)).confirm("reservation-1");
+        verify(inventory, times(1)).confirm("reservation-1", 30001L, 1);
     }
 
     @Test
@@ -280,19 +283,39 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     @Test
+    void mismatchedAggregateCannotConsumeTheCorrectPaymentsReceiptOrVersion() throws Exception {
+        var wire = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(message());
+        wire.put("aggregateType", "Order");
+        assertThatThrownBy(() -> consumer(service).onPaymentEvent(wire.toString()))
+                .isInstanceOf(EventContractException.class);
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(count("order_payment_confirmation")).isZero();
+        assertThat(count("processed_message")).isZero();
+        assertThat(count("consumed_aggregate_version")).isZero();
+
+        consumer(newService()).onPaymentEvent(message());
+        assertThat(messageStatus()).isEqualTo("PROCESSED");
+        assertThat(count("order_payment_confirmation")).isOne();
+        assertThat(count("consumed_aggregate_version")).isOne();
+        assertThat(runRecovery(newService())).isOne();
+        assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
+        verify(inventory).confirm("reservation-1", 30001L, 1);
+    }
+
+    @Test
     void commitsIntentAndReceiptThenRecoversAfterConsumerRestart() throws Exception {
         consumer(service).onPaymentEvent(message());
         consumer(newService()).onPaymentEvent(message());
 
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThat(messageStatus()).isEqualTo("PROCESSED");
-        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
 
         assertThat(runRecovery(newService())).isEqualTo(1);
         assertThat(runRecovery(newService())).isZero();
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
         assertThat(count("outbox_event")).isEqualTo(1);
-        verify(inventory, times(1)).confirm("reservation-1");
+        verify(inventory, times(1)).confirm("reservation-1", 30001L, 1);
     }
 
     @Test
@@ -311,7 +334,7 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
         assertThat(messageStatus()).isEqualTo("FAILED");
         assertThat(count("consumed_aggregate_version")).isZero();
-        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
 
         consumer(newService()).onPaymentEvent(message());
         assertThat(messageStatus()).isEqualTo("PROCESSED");
@@ -328,7 +351,7 @@ abstract class PaymentConsumerTransactionContract {
 
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);
         assertThatThrownBy(() -> service.cancel(ORDER_ID)).hasMessageContaining("refund flow");
-        verify(inventory, never()).cancelReservation(anyString(), anyLong());
+        verify(inventory, never()).cancelReservation(anyString(), anyLong(), anyInt());
         assertThat(count("outbox_event")).isZero();
 
         unavailable.set(false);
@@ -346,7 +369,7 @@ abstract class PaymentConsumerTransactionContract {
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(messageStatus()).isEqualTo("FAILED");
         assertThat(count("consumed_aggregate_version")).isZero();
-        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
     }
 
     @Test
@@ -382,12 +405,12 @@ abstract class PaymentConsumerTransactionContract {
             assertThat(List.of(payment.get(10, TimeUnit.SECONDS), cancellation.get(10, TimeUnit.SECONDS)))
                     .containsExactlyInAnyOrder(true, false);
             if (currentOrder().status() == OrderStatus.PAID) {
-                verify(inventory, times(1)).confirm("reservation-1");
-                verify(inventory, never()).cancelReservation(anyString(), anyLong());
+                verify(inventory, times(1)).confirm("reservation-1", 30001L, 1);
+                verify(inventory, never()).cancelReservation(anyString(), anyLong(), anyInt());
             } else {
                 assertThat(currentOrder().status()).isEqualTo(OrderStatus.CANCELLED);
-                verify(inventory, times(1)).cancelReservation("reservation-1", 30001L);
-                verify(inventory, never()).confirm(anyString());
+                verify(inventory, times(1)).cancelReservation("reservation-1", 30001L, 1);
+                verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
             }
             assertThat(count("outbox_event")).isEqualTo(1);
         } finally {
@@ -433,8 +456,8 @@ abstract class PaymentConsumerTransactionContract {
             assertThatThrownBy(() -> service.retryPending(ORDER_ID))
                     .hasMessageContaining("outside a database transaction");
         });
-        verify(inventory, never()).confirm(anyString());
-        verify(inventory, never()).cancelReservation(anyString(), anyLong());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
+        verify(inventory, never()).cancelReservation(anyString(), anyLong(), anyInt());
     }
 
     private boolean attempt(CountDownLatch start, Supplier<Order> action) throws InterruptedException {
@@ -502,7 +525,7 @@ abstract class PaymentConsumerTransactionContract {
                 "outbox_event")) {
             assertThat(count(table)).as(table).isZero();
         }
-        verify(inventory, never()).confirm(anyString());
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
         routes.bindUnique("order-id", Long.toString(ORDER_ID), USER_ID);
         listener.onPaymentEvent(message());
         listener.onPaymentEvent(message());

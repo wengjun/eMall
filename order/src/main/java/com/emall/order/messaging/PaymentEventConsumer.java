@@ -1,5 +1,6 @@
 package com.emall.order.messaging;
 
+import com.emall.common.event.EventContractException;
 import com.emall.common.event.EventContractRegistry;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
@@ -68,18 +69,17 @@ public class PaymentEventConsumer {
         if (payload.channelTradeNo() == null) {
             return;
         }
+        if (!"Payment".equals(event.aggregateType()) || !Long.toString(payload.paymentId()).equals(event.aggregateId())
+                || !"SUCCEEDED".equals(payload.status())) {
+            throw new EventContractException("payment success does not match its envelope or status");
+        }
         long orderId = payload.orderId();
         long userId = shardRouteIndex.ownerBeforeMutation("order-id", orderId);
         ownershipGuard.checkWrite("order", userId);
         // Keep routing and ownership lookups outside the local consume transaction.
-        shardRoutingOperations.execute("order_record", userId,
-                () -> consumerTemplate.consume(event, EventTypes.PAYMENT_SUCCEEDED, ignored -> {
-                    if (!"SUCCEEDED".equals(payload.status())
-                            || !Long.toString(payload.paymentId()).equals(event.aggregateId())) {
-                        throw new IllegalArgumentException("payment event identity or status is inconsistent");
-                    }
-                    confirmations.defer(new OrderPaymentConfirmationCommand(orderId, payload.paymentId(),
-                            payload.amount(), payload.currency(), payload.channelTradeNo()), payload.userId());
-                }));
+        var command = new OrderPaymentConfirmationCommand(orderId, payload.paymentId(), payload.amount(),
+                payload.currency(), payload.channelTradeNo());
+        shardRoutingOperations.execute("order_record", userId, () -> consumerTemplate.consume(event,
+                EventTypes.PAYMENT_SUCCEEDED, ignored -> confirmations.defer(command, payload.userId())));
     }
 }

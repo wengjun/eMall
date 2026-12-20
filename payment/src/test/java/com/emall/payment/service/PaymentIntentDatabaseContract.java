@@ -303,7 +303,7 @@ abstract class PaymentIntentDatabaseContract {
                 "CAPTURE", reference, java.time.Instant.now());
     }
 
-    private MybatisPlusPaymentSettlementRepository settlement(DataSource db) throws Exception {
+    static MybatisPlusPaymentSettlementRepository settlement(DataSource db) throws Exception {
         var config = new MybatisConfiguration();
         config.addMapper(PaymentLedgerEntryMapper.class);
         config.addMapper(PaymentRefundOrderMapper.class);
@@ -534,6 +534,53 @@ abstract class PaymentIntentDatabaseContract {
             sql.update("DELETE FROM payment_refund_order WHERE payment_id=?", id);
             sql.update("DELETE FROM payment_route_index WHERE payment_id=?", id);
             sql.update("DELETE FROM payment_order WHERE payment_id=?", id);
+        }
+    }
+
+    @Test
+    void aDelayedCancellationCannotUndoAnotherWorkersConfirmation() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var delayed = mock(OrderClient.class);
+        var live = mock(OrderClient.class);
+        var channel = mock(PaymentChannelClient.class);
+        var first = service(db, channel, delayed);
+        var second = service(db, channel, live);
+        var reading = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var amount = new BigDecimal("2.00");
+        when(delayed.paymentSnapshot(832)).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            reading.countDown();
+            assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+            return new OrderPaymentSnapshot(832, 833, amount, "CNY", "CANCELLED");
+        });
+        when(live.confirmPayment(832, 831, amount, "CNY", "trade-831")).thenReturn(true);
+        sql.update("""
+                INSERT INTO payment_order (payment_id, request_id, order_id, user_id, amount, channel,
+                    channel_trade_no, status, order_confirmed, created_at, updated_at)
+                VALUES (831, 'confirmation-race', 832, 833, 2.00, 'test', 'trade-831', 'SUCCEEDED', false, NOW(), NOW())
+                """);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var response = worker.submit(() -> first.retryOrderConfirmation(831));
+            assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(second.retryOrderConfirmation(831).orderConfirmed()).isTrue();
+            resume.countDown();
+            var result = response.get(10, TimeUnit.SECONDS);
+            assertThat(result.status()).isEqualTo(PaymentStatus.SUCCEEDED);
+            assertThat(result.orderConfirmed()).isTrue();
+            assertThat(second.get(831)).isEqualTo(result);
+            assertThat(
+                    sql.queryForObject("SELECT COUNT(*) FROM payment_refund_order WHERE payment_id=831", Integer.class))
+                    .isZero();
+            assertThat(second.refund(831).status()).isEqualTo(PaymentStatus.REFUNDING);
+            assertThat(first.get(831).orderConfirmed()).isTrue();
+        } finally {
+            resume.countDown();
+            worker.shutdownNow();
+            sql.update("DELETE FROM payment_refund_order WHERE payment_id=831");
+            sql.update("DELETE FROM payment_order WHERE payment_id=831");
         }
     }
 

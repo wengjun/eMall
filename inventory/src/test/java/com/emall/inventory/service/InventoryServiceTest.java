@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.id.SnowflakeIdGenerator;
+import com.emall.inventory.domain.InventoryBucket;
 import com.emall.inventory.domain.InventoryItem;
 import com.emall.inventory.domain.InventoryLedgerOperation;
 import com.emall.inventory.domain.InventoryMode;
@@ -17,6 +18,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class InventoryServiceTest {
     private final InMemoryOutboxRepository outboxRepository = new InMemoryOutboxRepository();
@@ -45,12 +48,97 @@ class InventoryServiceTest {
     }
 
     @Test
+    void productionRequiresOptInForNewSplitHoldsButCanAlwaysSettleExistingOnes() {
+        long sku = 9705;
+        inventoryService.addStock("seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+        var production = new ApplicationContextRunner()
+                .withPropertyValues("spring.profiles.active=production", "emall.storage=memory")
+                .withInitializer(new ConfigDataApplicationContextInitializer()).withBean(InventoryService.class,
+                        () -> new InventoryService(inventoryRepository, outboxRepository, new SnowflakeIdGenerator(2)));
+        production.run(context -> {
+            var service = context.getBean(InventoryService.class);
+            assertThatThrownBy(() -> service.reserve("upgrade", sku, 6)).isInstanceOfSatisfying(
+                    com.emall.common.exception.BusinessException.class,
+                    ex -> assertThat(ex.errorCode()).isEqualTo(com.emall.common.api.ErrorCode.SYSTEM_BUSY));
+            assertThat(inventoryRepository.findReservation("upgrade")).isEmpty();
+            assertThat(service.get(sku).available()).isEqualTo(10);
+        });
+        production.withPropertyValues("EMALL_INVENTORY_SPLIT_RESERVATIONS_ENABLED=true").run(context -> {
+            var service = context.getBean(InventoryService.class);
+            assertThat(service.reserve("upgrade", sku, 6).split()).isTrue();
+        });
+        production.run(context -> {
+            var service = context.getBean(InventoryService.class);
+            assertThat(service.cancelMatching("upgrade", sku, 6).status()).isEqualTo(ReservationStatus.RELEASED);
+            assertThat(service.get(sku).available()).isEqualTo(10);
+        });
+    }
+
+    @Test
+    void invalidBucketsCannotReceiveStockOrBecomeReservations() {
+        long sku = 9704;
+        inventoryService.addStock("seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+        var repository = org.mockito.Mockito.spy(inventoryRepository);
+        var service = new InventoryService(repository, outboxRepository, new SnowflakeIdGenerator(2));
+        var first = inventoryService.buckets(sku).get(0);
+        var ledger = inventoryRepository.findStockLedger(sku, 10);
+        for (var bad : List.of(first, new InventoryBucket(sku, -1, 5, 0, 0, Instant.now()),
+                new InventoryBucket(sku, 256, 5, 0, 0, Instant.now()),
+                new InventoryBucket(sku + 1, 1, 5, 0, 0, Instant.now()))) {
+            org.mockito.Mockito.doReturn(List.of(first, bad)).when(repository).findBuckets(sku);
+            String id = "invalid-" + bad.skuId() + "-" + bad.bucketNo();
+            assertThatThrownBy(() -> service.reserve(id, sku, 1)).hasMessageContaining("invalid stock bucket");
+            assertThatThrownBy(() -> service.addStock(id, sku, 1)).hasMessageContaining("invalid stock bucket");
+            assertThat(repository.findReservation(id)).isEmpty();
+        }
+        assertThat(inventoryService.get(sku).available()).isEqualTo(10);
+        assertThat(inventoryRepository.findStockLedger(sku, 10)).isEqualTo(ledger);
+        assertThat(drainOutbox()).isEmpty();
+    }
+
+    @Test
     void invalidReservationQuantityDoesNotChangeInventory() {
         inventoryService.addStock("seed", 9702, 1);
         assertThatThrownBy(() -> inventoryService.reserve("invalid", 9702, -1))
                 .isInstanceOf(com.emall.common.exception.BusinessException.class);
         assertThat(inventoryRepository.findReservation("invalid")).isEmpty();
         assertThat(inventoryService.get(9702).available()).isOne();
+    }
+
+    @Test
+    void checkedWritesRejectMismatchedCommandsBeforeChangingBucketStock() {
+        inventoryService.addStock("seed", 30001, 16);
+        inventoryService.initializeBuckets(30001, 2);
+        var held = inventoryService.reserve("held", 30001, 3);
+        var buckets = inventoryService.buckets(30001);
+        for (int wrong : new int[]{0, 1, 4}) {
+            assertThatThrownBy(() -> inventoryService.confirmMatching("held", 30001, wrong))
+                    .hasMessageContaining("quantity");
+            assertThatThrownBy(() -> inventoryService.cancelMatching("held", 30001, wrong))
+                    .hasMessageContaining("quantity");
+        }
+        assertThatThrownBy(() -> inventoryService.confirmMatching("held", 30002, 3)).hasMessageContaining("SKU");
+        assertThatThrownBy(() -> inventoryService.cancelMatching("held", 30002, 3))
+                .isInstanceOf(com.emall.common.exception.BusinessException.class);
+        assertThat(inventoryService.reservation("held")).isEqualTo(held);
+        assertThat(inventoryService.buckets(30001)).isEqualTo(buckets);
+        assertThat(inventoryService.confirmMatching("held", 30001, 3).status()).isEqualTo(ReservationStatus.CONFIRMED);
+        assertThatThrownBy(() -> inventoryService.confirmMatching("held", 30001, 2)).hasMessageContaining("quantity");
+        assertThat(inventoryService.confirmMatching("held", 30001, 3).status()).isEqualTo(ReservationStatus.CONFIRMED);
+        assertThat(inventoryService.get(30001).sold()).isEqualTo(3);
+    }
+
+    @Test
+    void onlyAValidCancellationCanCreateAnEarlyFence() {
+        assertThatThrownBy(() -> inventoryService.cancelMatching("late", 30001, 0)).hasMessageContaining("quantity");
+        assertThat(inventoryRepository.findReservation("late")).isEmpty();
+        var fence = inventoryService.cancelMatching("late", 30001, 3);
+        assertThat(fence.cancellationFence()).isTrue();
+        assertThat(inventoryService.reserve("late", 30001, 3)).isEqualTo(fence);
+        assertThat(inventoryService.confirmMatching("late", 30001, 3)).isEqualTo(fence);
+        assertThat(inventoryService.cancelMatching("late", 30001, 3)).isEqualTo(fence);
     }
 
     @Test
@@ -63,6 +151,33 @@ class InventoryServiceTest {
         inventoryService.cancelReservation("early", 30001);
         assertThat(inventoryService.reserve("early", 30001, 3).status()).isEqualTo(ReservationStatus.RELEASED);
         assertThat(inventoryService.get(30001).available()).isEqualTo(8);
+    }
+
+    @Test
+    void aSplitReservationReturnsEachUnitToItsOriginalBucketAndEmitsOneEventPerTransition() throws Exception {
+        long sku = 9710;
+        inventoryService.addStock("split-seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+
+        var held = inventoryService.reserve("split-hold", sku, 6);
+        assertThat(held.status()).isEqualTo(ReservationStatus.RESERVED);
+        assertThat(inventoryService.reserve("split-hold", sku, 6)).isEqualTo(held);
+        assertThat(inventoryService.get(sku).available()).isEqualTo(4);
+        assertThat(inventoryService.buckets(sku)).extracting(b -> b.reserved()).containsExactlyInAnyOrder(5L, 1L);
+        assertThat(inventoryService.reserve("over-capacity", sku, 5).status()).isEqualTo(ReservationStatus.REJECTED);
+        assertThatThrownBy(() -> inventoryService.cancelMatching("split-hold", sku, 5))
+                .hasMessageContaining("quantity");
+        assertThat(inventoryService.get(sku).reserved()).isEqualTo(6);
+        inventoryService.initializeBuckets(sku, 4);
+        inventoryService.cancelMatching("split-hold", sku, 6);
+        inventoryService.release("split-hold");
+        assertThat(inventoryService.confirm("split-hold").status()).isEqualTo(ReservationStatus.RELEASED);
+        assertThat(inventoryService.buckets(sku)).extracting(b -> b.available()).containsExactly(5L, 5L, 0L, 0L);
+
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        assertThat(json.valueToTree(held).path("bucketNo").isNull()).isTrue();
+        assertThat(drainOutbox()).extracting(OutboxEvent::eventType).containsExactly("inventory.reserved",
+                "inventory.released");
     }
 
     @Test

@@ -20,6 +20,7 @@ public interface PaymentRepository {
 
     Optional<Long> findRouteOrderIdByRequestId(String requestId);
 
+    // Only markOrderConfirmed may change the confirmation flag.
     boolean updateStatus(long paymentId, PaymentStatus expectedStatus, PaymentOrder payment);
 
     boolean markOrderConfirmed(long paymentId, PaymentStatus expectedStatus, PaymentOrder payment);

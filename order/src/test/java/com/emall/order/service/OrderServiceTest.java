@@ -368,7 +368,7 @@ class OrderServiceTest {
         }
 
         @Override
-        public InventoryReservation confirm(String requestId) {
+        public InventoryReservation confirm(String requestId, long skuId, int quantity) {
             confirmedRequestId = requestId;
             if (confirmFailure != null) {
                 throw confirmFailure;
@@ -381,7 +381,7 @@ class OrderServiceTest {
         }
 
         @Override
-        public InventoryReservation cancelReservation(String requestId, long skuId) {
+        public InventoryReservation cancelReservation(String requestId, long skuId, int quantity) {
             releasedRequestId = requestId;
             if (releaseFailure != null) {
                 throw releaseFailure;

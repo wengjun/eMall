@@ -49,6 +49,8 @@ public class InventoryService {
     private final BusinessMetrics businessMetrics;
     private final IdempotencyService idempotencyService;
     private LocalWriteTransaction localTransaction;
+    @Value("${emall.inventory.split-reservations-enabled:true}")
+    private boolean splitReservationsEnabled = true;
 
     @Autowired
     void configureLocalTransaction(@Nullable PlatformTransactionManager manager, @Nullable MeterRegistry metrics,
@@ -70,7 +72,8 @@ public class InventoryService {
             if (reservationId != null) {
                 shardRouteIndex.claimRetainedOwner("inventory-reservation", reservationId, skuId);
             }
-            return localTransaction == null ? action.get() : localTransaction.execute(action);
+            return inventoryRepository.withStockLock(skuId,
+                    () -> localTransaction == null ? action.get() : localTransaction.execute(action));
         });
     }
 
@@ -97,7 +100,8 @@ public class InventoryService {
 
     public InventoryItem get(long skuId) {
         requireNoAmbientTransaction();
-        return shardRoutingOperations.executeRead("inventory_item", skuId, () -> getInShard(skuId));
+        return shardRoutingOperations.executeRead("inventory_item", skuId,
+                () -> inventoryRepository.withStockLock(skuId, () -> getInShard(skuId)));
     }
 
     private static final class StaleStockSnapshot extends BusinessException {
@@ -148,9 +152,7 @@ public class InventoryService {
             return getInShard(skuId);
         }
         List<InventoryBucket> buckets = inventoryRepository.findBuckets(skuId);
-        if (buckets.isEmpty()) {
-            throw new IllegalStateException("bucketed inventory has no buckets for skuId=" + skuId);
-        }
+        validateBuckets(skuId, buckets);
         InventoryBucket bucket = buckets.get(Math.floorMod(requestId.hashCode(), buckets.size()));
         if (!inventoryRepository.addBucketStock(skuId, bucket.bucketNo(), quantity)) {
             throw new BusinessException(ErrorCode.CONFLICT, "inventory bucket changed during stock update");
@@ -165,16 +167,14 @@ public class InventoryService {
     }
 
     private List<InventoryBucket> initializeBucketsInShard(long skuId, int bucketCount) {
-        if (bucketCount < 2 || bucketCount > 256) {
+        if (bucketCount < 2 || bucketCount > InventoryReservation.MAX_BUCKETS) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "bucket count must be between 2 and 256");
         }
         InventoryItem item = inventoryRepository.findItemForUpdate(skuId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "inventory item not found"));
         List<InventoryBucket> existingBuckets = inventoryRepository.findBuckets(skuId);
         if (item.mode() == InventoryMode.BUCKETED) {
-            if (existingBuckets.isEmpty()) {
-                throw new IllegalStateException("bucketed inventory has no buckets for skuId=" + skuId);
-            }
+            validateBuckets(skuId, existingBuckets);
             if (existingBuckets.size() > bucketCount) {
                 throw new BusinessException(ErrorCode.CONFLICT, "bucket count cannot be reduced online");
             }
@@ -205,13 +205,11 @@ public class InventoryService {
     public List<InventoryBucket> buckets(long skuId) {
         requireNoAmbientTransaction();
         return shardRoutingOperations.executeRead("inventory_bucket", skuId,
-                () -> inventoryRepository.findBuckets(skuId));
+                () -> inventoryRepository.withStockLock(skuId, () -> inventoryRepository.findBuckets(skuId)));
     }
 
     public InventoryReservation reserve(String requestId, long skuId, int quantity) {
-        if (requestId == null || requestId.isBlank() || requestId.length() > 128 || skuId <= 0 || quantity <= 0) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "invalid reservation request ID, SKU or quantity");
-        }
+        validateRequest(requestId, skuId, quantity);
         IdempotencyKey key = IdempotencyKey.of("inventory", String.valueOf(skuId), requestId, "reserve");
         String requestDigest = idempotencyService.digest("skuId=" + skuId + ",quantity=" + quantity);
         return writeAgainstStock(skuId, requestId,
@@ -225,19 +223,27 @@ public class InventoryService {
 
     private InventoryReservation replayReservation(String requestId, long skuId, int quantity) {
         return inventoryRepository.findReservation(requestId)
-                .map(existing -> validateIdempotentReserve(existing, skuId, quantity))
+                .map(existing -> requireMatch(existing, requestId, skuId, quantity))
                 .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, "committed reservation is unavailable"));
     }
 
     private InventoryReservation reserveIdempotent(String requestId, long skuId, int quantity) {
         return inventoryRepository.findReservation(requestId)
-                .map(existing -> validateIdempotentReserve(existing, skuId, quantity))
+                .map(existing -> requireMatch(existing, requestId, skuId, quantity))
                 .orElseGet(() -> reserveOnce(requestId, skuId, quantity));
     }
 
     public InventoryReservation confirm(String requestId) {
         long skuId = reservationSku(requestId);
         return write(skuId, null, () -> confirmInShard(requireReservationInShard(requestId, skuId)));
+    }
+
+    public InventoryReservation confirmMatching(String requestId, long skuId, int quantity) {
+        validateRequest(requestId, skuId, quantity);
+        if (reservationSku(requestId) != skuId) {
+            throw new BusinessException(ErrorCode.CONFLICT, "reservation owner does not match the order SKU");
+        }
+        return write(skuId, null, () -> confirmInShard(requireReservationInShard(requestId, skuId, quantity)));
     }
 
     private InventoryReservation confirmInShard(InventoryReservation reservation) {
@@ -249,30 +255,12 @@ public class InventoryService {
             throw new BusinessException(ErrorCode.CONFLICT,
                     "reservation cannot be confirmed from " + reservation.status());
         }
-        boolean stockUpdated = reservation.bucketNo() == null
-                ? inventoryRepository.confirmItem(reservation.skuId(), reservation.quantity())
-                : inventoryRepository.confirmBucket(reservation.skuId(), reservation.bucketNo(),
-                        reservation.quantity());
-        if (!stockUpdated) {
-            throw new BusinessException(ErrorCode.CONFLICT, "insufficient reserved stock");
-        }
-        InventoryReservation confirmed = reservation.confirm();
-        if (!inventoryRepository.updateReservationStatus(reservation.requestId(), ReservationStatus.RESERVED,
-                confirmed)) {
-            throw new BusinessException(ErrorCode.CONFLICT, "reservation status changed during confirm");
-        }
-        appendStockLedger("confirm:" + reservation.requestId(), reservation.skuId(), reservation.requestId(),
-                InventoryLedgerOperation.STOCK_CONFIRMED, reservation.bucketNo(), 0, -reservation.quantity(),
-                reservation.quantity());
-        appendEvent(confirmed, EventTypes.INVENTORY_CONFIRMED);
-        businessMetrics.increment(BusinessMetricNames.INVENTORY_CONFIRMED, "bucketed",
-                reservation.bucketNo() == null ? "false" : "true");
-        return confirmed;
+        return finishHold(reservation, reservation.confirm());
     }
 
     public InventoryReservation release(String requestId) {
         long skuId = reservationSku(requestId);
-        return write(skuId, null, () -> releaseInCurrentShard(requestId, skuId));
+        return write(skuId, null, () -> releaseInShard(requireReservationInShard(requestId, skuId)));
     }
 
     public boolean releaseExpired(InventoryRepository.Expiration candidate, Runnable requireLease) {
@@ -292,23 +280,26 @@ public class InventoryService {
 
     // The consumer establishes ownership and the shard before opening its inbox
     // transaction.
-    public InventoryReservation releaseInCurrentShard(String requestId, long skuId) {
-        return releaseInShard(requireReservationInShard(requestId, skuId));
+    public InventoryReservation releaseInCurrentShard(String requestId, long skuId, Integer expectedQuantity) {
+        return inventoryRepository.withStockLock(skuId,
+                () -> releaseInShard(requireReservationInShard(requestId, skuId, expectedQuantity)));
     }
 
     public InventoryReservation cancelReservation(String requestId, long skuId) {
-        if (requestId == null || requestId.isBlank() || requestId.length() > 128 || skuId <= 0) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "invalid reservation request ID or SKU");
-        }
-        return write(skuId, requestId, () -> inventoryRepository.mutateReservation(requestId, () -> {
-            return inventoryRepository.findReservation(requestId).map(existing -> {
-                if (existing.skuId() != skuId) {
-                    throw new BusinessException(ErrorCode.CONFLICT, "reservation SKU mismatch");
-                }
-                return releaseInShard(existing);
-            }).orElseGet(() -> inventoryRepository
-                    .saveReservation(InventoryReservation.cancelledBeforeReserve(requestId, skuId)));
-        }));
+        return cancelReservation(requestId, skuId, null);
+    }
+
+    public InventoryReservation cancelMatching(String requestId, long skuId, int quantity) {
+        return cancelReservation(requestId, skuId, quantity);
+    }
+
+    private InventoryReservation cancelReservation(String requestId, long skuId, Integer expectedQuantity) {
+        validateRequest(requestId, skuId, expectedQuantity);
+        return write(skuId, requestId, () -> inventoryRepository.mutateReservation(requestId,
+                () -> inventoryRepository.findReservation(requestId)
+                        .map(existing -> releaseInShard(requireMatch(existing, requestId, skuId, expectedQuantity)))
+                        .orElseGet(() -> inventoryRepository
+                                .saveReservation(InventoryReservation.cancelledBeforeReserve(requestId, skuId)))));
     }
 
     private InventoryReservation releaseInShard(InventoryReservation reservation) {
@@ -321,76 +312,152 @@ public class InventoryService {
         if (reservation.status() == ReservationStatus.REJECTED) {
             return reservation;
         }
-        boolean stockUpdated = reservation.bucketNo() == null
-                ? inventoryRepository.releaseItem(reservation.skuId(), reservation.quantity())
-                : inventoryRepository.releaseBucket(reservation.skuId(), reservation.bucketNo(),
-                        reservation.quantity());
-        if (!stockUpdated) {
-            throw new BusinessException(ErrorCode.CONFLICT, "insufficient reserved stock");
+        if (reservation.status() != ReservationStatus.RESERVED) {
+            throw new BusinessException(ErrorCode.CONFLICT,
+                    "reservation cannot be released from " + reservation.status());
         }
-        InventoryReservation released = reservation.release();
-        if (!inventoryRepository.updateReservationStatus(reservation.requestId(), ReservationStatus.RESERVED,
-                released)) {
-            throw new BusinessException(ErrorCode.CONFLICT, "reservation status changed during release");
+        return finishHold(reservation, reservation.release());
+    }
+
+    private InventoryReservation finishHold(InventoryReservation held, InventoryReservation result) {
+        long sku = held.skuId();
+        String id = held.requestId();
+        boolean sale = result.status() == ReservationStatus.CONFIRMED;
+        String action = sale ? "confirm" : "release";
+        var operation = sale ? InventoryLedgerOperation.STOCK_CONFIRMED : InventoryLedgerOperation.STOCK_RELEASED;
+        var parts = held.split()
+                ? StockAllocation.restore(held, inventoryRepository.reservationAllocations(sku, id))
+                : List.of(new StockAllocation(held.bucketNo(), held.quantity()));
+        for (var part : parts) {
+            Integer bucket = part.bucketNo();
+            int units = part.quantity();
+            boolean updated;
+            if (bucket == null) {
+                updated = sale
+                        ? inventoryRepository.confirmItem(sku, units)
+                        : inventoryRepository.releaseItem(sku, units);
+            } else {
+                updated = sale
+                        ? inventoryRepository.confirmBucket(sku, bucket, units)
+                        : inventoryRepository.releaseBucket(sku, bucket, units);
+            }
+            if (!updated) {
+                throw new BusinessException(ErrorCode.CONFLICT, "insufficient reserved stock");
+            }
+            String ledgerId = held.split() ? StockAllocation.ledgerId(action, id, bucket) : action + ":" + id;
+            appendStockLedger(ledgerId, sku, id, operation, bucket, 0, -units, sale ? units : 0);
         }
-        appendStockLedger("release:" + reservation.requestId(), reservation.skuId(), reservation.requestId(),
-                InventoryLedgerOperation.STOCK_RELEASED, reservation.bucketNo(), 0, -reservation.quantity(), 0);
-        appendEvent(released, EventTypes.INVENTORY_RELEASED);
-        businessMetrics.increment(BusinessMetricNames.INVENTORY_RELEASED, "bucketed",
-                reservation.bucketNo() == null ? "false" : "true");
-        return released;
+        if (!inventoryRepository.updateReservationStatus(id, ReservationStatus.RESERVED, result)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "reservation status changed during " + action);
+        }
+        appendEvent(result, sale ? EventTypes.INVENTORY_CONFIRMED : EventTypes.INVENTORY_RELEASED);
+        businessMetrics.increment(
+                sale ? BusinessMetricNames.INVENTORY_CONFIRMED : BusinessMetricNames.INVENTORY_RELEASED, "bucketed",
+                Boolean.toString(held.bucketNo() != null));
+        return result;
     }
 
     private InventoryReservation reserveOnce(String requestId, long skuId, int quantity) {
         InventoryItem item = requireItem(skuId);
-        // Pre-cutover reservations release into the base stripe even after buckets are
-        // active.
-        boolean enoughInBase = item.available() >= quantity;
-        if (!enoughInBase || !inventoryRepository.reserveItem(skuId, quantity, item.mode())) {
-            if (item.mode() == InventoryMode.BUCKETED) {
-                return reserveBucket(requestId, skuId, quantity);
-            }
-            if (enoughInBase) {
+        // The base may regain stock when a pre-cutover reservation is released.
+        if (item.available() >= quantity) {
+            if (!inventoryRepository.reserveItem(skuId, quantity, item.mode())) {
                 throw new StaleStockSnapshot();
             }
-            businessMetrics.increment(BusinessMetricNames.INVENTORY_REJECTED, "reason", "insufficient_stock");
-            return inventoryRepository
-                    .saveReservation(InventoryReservation.rejected(requestId, skuId, quantity, "INSUFFICIENT_STOCK"));
+            return recordHold(requestId, skuId, quantity, null, List.of());
         }
-        InventoryReservation reservation = inventoryRepository.saveReservation(InventoryReservation.reserved(requestId,
-                skuId, quantity, null, Instant.now().plus(Duration.ofMinutes(15))));
-        appendStockLedger("reserve:" + requestId, skuId, requestId, InventoryLedgerOperation.STOCK_RESERVED, null, 0,
-                quantity, 0);
-        appendEvent(reservation, EventTypes.INVENTORY_RESERVED);
-        businessMetrics.increment(BusinessMetricNames.INVENTORY_RESERVED, "bucketed", "false");
-        return reservation;
+        if (item.mode() == InventoryMode.BUCKETED) {
+            return reserveBucket(requestId, item, quantity);
+        }
+        businessMetrics.increment(BusinessMetricNames.INVENTORY_REJECTED, "reason", "insufficient_stock");
+        return inventoryRepository
+                .saveReservation(InventoryReservation.rejected(requestId, skuId, quantity, "INSUFFICIENT_STOCK"));
     }
 
-    private InventoryReservation reserveBucket(String requestId, long skuId, int quantity) {
+    private static void validateBuckets(long skuId, List<InventoryBucket> buckets) {
+        if (buckets.isEmpty() || buckets.size() > InventoryReservation.MAX_BUCKETS) {
+            throw new IllegalStateException("invalid stock bucket count");
+        }
+        // Both repositories return physical buckets in ascending order. Negative IDs
+        // are reserved for markers.
+        int previous = -1;
+        for (var bucket : buckets) {
+            if (bucket.skuId() != skuId || bucket.bucketNo() <= previous
+                    || bucket.bucketNo() >= InventoryReservation.MAX_BUCKETS) {
+                throw new IllegalStateException("invalid stock bucket for skuId=" + skuId);
+            }
+            previous = bucket.bucketNo();
+        }
+    }
+
+    private InventoryReservation reserveBucket(String requestId, InventoryItem item, int quantity) {
+        long skuId = item.skuId();
         List<InventoryBucket> buckets = inventoryRepository.findBuckets(skuId);
-        int start = buckets.isEmpty() ? 0 : Math.floorMod(requestId.hashCode(), buckets.size());
+        validateBuckets(skuId, buckets);
+        int start = Math.floorMod(requestId.hashCode(), buckets.size());
         for (int offset = 0; offset < buckets.size(); offset++) {
             InventoryBucket bucket = buckets.get((start + offset) % buckets.size());
-            if (bucket.available() >= quantity
-                    && inventoryRepository.reserveBucket(skuId, bucket.bucketNo(), quantity)) {
-                InventoryReservation reservation =
-                        inventoryRepository.saveReservation(InventoryReservation.reserved(requestId, skuId, quantity,
-                                bucket.bucketNo(), Instant.now().plus(Duration.ofMinutes(15))));
-                appendStockLedger("reserve:" + requestId, skuId, requestId, InventoryLedgerOperation.STOCK_RESERVED,
-                        bucket.bucketNo(), 0, quantity, 0);
-                appendEvent(reservation, EventTypes.INVENTORY_RESERVED);
-                businessMetrics.increment(BusinessMetricNames.INVENTORY_RESERVED, "bucketed", "true");
-                return reservation;
+            if (bucket.available() >= quantity) {
+                if (!inventoryRepository.reserveBucket(skuId, bucket.bucketNo(), quantity)) {
+                    throw new StaleStockSnapshot();
+                }
+                return recordHold(requestId, skuId, quantity, bucket.bucketNo(), List.of());
             }
         }
-        businessMetrics.increment(BusinessMetricNames.INVENTORY_REJECTED, "reason", "insufficient_bucket_stock");
-        return inventoryRepository.saveReservation(
-                InventoryReservation.rejected(requestId, skuId, quantity, "INSUFFICIENT_BUCKET_STOCK"));
+        var parts = StockAllocation.split(item, buckets, quantity, start);
+        if (parts.isEmpty()) {
+            businessMetrics.increment(BusinessMetricNames.INVENTORY_REJECTED, "reason", "insufficient_bucket_stock");
+            return inventoryRepository.saveReservation(
+                    InventoryReservation.rejected(requestId, skuId, quantity, "INSUFFICIENT_BUCKET_STOCK"));
+        }
+        if (!splitReservationsEnabled) {
+            throw new BusinessException(ErrorCode.SYSTEM_BUSY, "split reservations are temporarily disabled");
+        }
+        for (var part : parts) {
+            boolean reserved = part.bucketNo() == null
+                    ? inventoryRepository.reserveItem(skuId, part.quantity(), InventoryMode.BUCKETED)
+                    : inventoryRepository.reserveBucket(skuId, part.bucketNo(), part.quantity());
+            if (!reserved) {
+                // Roll back all earlier parts before re-reading the stock.
+                throw new StaleStockSnapshot();
+            }
+        }
+        return recordHold(requestId, skuId, quantity, InventoryReservation.SPLIT_BUCKET, parts);
     }
 
-    private InventoryReservation validateIdempotentReserve(InventoryReservation existing, long skuId, int quantity) {
-        if (existing.skuId() != skuId || (!existing.cancellationFence() && existing.quantity() != quantity)) {
-            throw new BusinessException(ErrorCode.CONFLICT, "requestId already used by different reservation request");
+    private InventoryReservation recordHold(String requestId, long skuId, int quantity, Integer bucketNo,
+            List<StockAllocation> parts) {
+        var held = inventoryRepository.saveReservation(InventoryReservation.reserved(requestId, skuId, quantity,
+                bucketNo, Instant.now().plus(Duration.ofMinutes(15))));
+        if (held.split()) {
+            for (var part : parts) {
+                appendStockLedger(StockAllocation.ledgerId("reserve", requestId, part.bucketNo()), skuId, requestId,
+                        InventoryLedgerOperation.STOCK_RESERVED, part.bucketNo(), 0, part.quantity(), 0);
+            }
+        } else {
+            appendStockLedger("reserve:" + requestId, skuId, requestId, InventoryLedgerOperation.STOCK_RESERVED,
+                    bucketNo, 0, quantity, 0);
+        }
+        appendEvent(held, EventTypes.INVENTORY_RESERVED);
+        businessMetrics.increment(BusinessMetricNames.INVENTORY_RESERVED, "bucketed",
+                Boolean.toString(bucketNo != null));
+        return held;
+    }
+
+    private void validateRequest(String requestId, long skuId, Integer quantity) {
+        if (requestId == null || requestId.isBlank() || requestId.length() > 128 || skuId <= 0
+                || quantity != null && quantity <= 0) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "invalid reservation request ID, SKU or quantity");
+        }
+    }
+
+    private InventoryReservation requireMatch(InventoryReservation existing, String requestId, long skuId,
+            Integer quantity) {
+        if (!requestId.equals(existing.requestId()) || existing.skuId() != skuId) {
+            throw new BusinessException(ErrorCode.CONFLICT, "reservation route does not match the stored SKU or ID");
+        }
+        if (quantity != null && (quantity <= 0 || !existing.cancellationFence() && existing.quantity() != quantity)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "order quantity does not match reservation");
         }
         return existing;
     }
@@ -398,7 +465,7 @@ public class InventoryService {
     public InventoryReservation reservation(String requestId) {
         long skuId = reservationSku(requestId);
         return shardRoutingOperations.executeRead("inventory_item", skuId,
-                () -> requireReservationInShard(requestId, skuId));
+                () -> inventoryRepository.withStockLock(skuId, () -> requireReservationInShard(requestId, skuId)));
     }
 
     public long reservationSku(String requestId) {
@@ -413,12 +480,13 @@ public class InventoryService {
     }
 
     private InventoryReservation requireReservationInShard(String requestId, long skuId) {
+        return requireReservationInShard(requestId, skuId, null);
+    }
+
+    private InventoryReservation requireReservationInShard(String requestId, long skuId, Integer expectedQuantity) {
         var row = inventoryRepository.findReservation(requestId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "reservation not found"));
-        if (row.skuId() != skuId) {
-            throw new BusinessException(ErrorCode.CONFLICT, "reservation route does not match the stored SKU");
-        }
-        return row;
+        return requireMatch(row, requestId, skuId, expectedQuantity);
     }
 
     private InventoryItem getInShard(long skuId) {
@@ -435,7 +503,7 @@ public class InventoryService {
         outboxRepository.save(OutboxEvent.create("inventory-event-" + idGenerator.nextId(), "InventoryReservation",
                 reservation.requestId(), eventType, "inventory", "0.1.0",
                 new InventoryReservationEventPayload(reservation.requestId(), reservation.skuId(),
-                        reservation.quantity(), reservation.bucketNo(), reservation.status().name())));
+                        reservation.quantity(), reservation.singleBucketNo(), reservation.status().name())));
     }
 
     private void appendStockLedger(String ledgerId, long skuId, String requestId, InventoryLedgerOperation operation,

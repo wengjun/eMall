@@ -75,6 +75,7 @@ public class MybatisPlusOrderSagaRepository implements OrderSagaRepository {
         entity.setOrderId(saga.orderId());
         entity.setUserId(saga.userId());
         entity.setSkuId(saga.skuId());
+        entity.setQuantity(saga.quantity());
         entity.setCouponId(saga.couponId());
         entity.setInventoryReservationId(saga.inventoryReservationId());
         entity.setStage(saga.stage().name());
@@ -90,7 +91,7 @@ public class MybatisPlusOrderSagaRepository implements OrderSagaRepository {
 
     private OrderCreateSaga toDomain(OrderSagaEntity entity) {
         return new OrderCreateSaga(entity.getSagaId(), entity.getRequestId(), entity.getOrderId(), entity.getUserId(),
-                entity.getSkuId(), entity.getCouponId(), entity.getInventoryReservationId(),
+                entity.getSkuId(), entity.getQuantity(), entity.getCouponId(), entity.getInventoryReservationId(),
                 OrderSagaStage.valueOf(entity.getStage()), OrderSagaStatus.valueOf(entity.getStatus()),
                 entity.getAttempts(), entity.getVersion(), entity.getLastError(), domainTime(entity.getNextRetryAt()),
                 domainTime(entity.getCreatedAt()), domainTime(entity.getUpdatedAt()));

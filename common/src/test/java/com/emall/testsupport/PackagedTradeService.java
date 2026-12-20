@@ -32,6 +32,11 @@ public class PackagedTradeService implements AutoCloseable {
 
     public PackagedTradeService(Path jar, String name, Path work, DriverManagerDataSource db, String broker,
             String... properties) throws IOException {
+        this(jar, name, work, db, broker, null, properties);
+    }
+
+    public PackagedTradeService(Path jar, String name, Path work, DriverManagerDataSource db, String broker,
+            RedisContractCache redis, String... properties) throws IOException {
         Path directory = Files.createDirectory(work.resolve(name));
         log = directory.resolve("service.log");
         int port;
@@ -40,17 +45,25 @@ public class PackagedTradeService implements AutoCloseable {
         }
         address = "http://127.0.0.1:" + port;
         var args = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx256m", "-XX:ActiveProcessorCount=2", "-jar", jar.toAbsolutePath().toString(),
-                "--server.address=127.0.0.1", "--server.port=" + port, "--spring.kafka.bootstrap-servers=" + broker,
-                "--spring.datasource.url=" + db.getUrl(), "--spring.datasource.username=" + db.getUsername(),
-                "--spring.datasource.hikari.maximum-pool-size=5", "--spring.data.redis.port=1",
-                "--spring.profiles.active=trade-core", "--emall.security.auth.enabled=false",
-                "--management.tracing.enabled=false", "--dubbo.enabled=false"));
+                "-Xmx256m", "-XX:ActiveProcessorCount=2", "-XX:TieredStopAtLevel=1", "-jar",
+                jar.toAbsolutePath().toString(), "--server.address=127.0.0.1", "--server.port=" + port,
+                "--spring.kafka.bootstrap-servers=" + broker, "--spring.datasource.url=" + db.getUrl(),
+                "--spring.datasource.username=" + db.getUsername(), "--spring.datasource.hikari.maximum-pool-size=5",
+                "--spring.data.redis.port=" + (redis == null ? 1 : redis.port()), "--emall.security.auth.enabled=false",
+                "--management.tracing.enabled=false"));
+        if (!List.of(properties).contains("--dubbo.enabled=true")) {
+            args.add("--spring.profiles.active=trade-core");
+            args.add("--dubbo.enabled=false");
+        }
         args.addAll(List.of(properties));
         var command = new ProcessBuilder(args);
         var keep = Set.of("systemroot", "windir", "temp", "tmp", "tmpdir", "path", "home", "userprofile", "lang");
         command.environment().keySet().removeIf(k -> !keep.contains(k.toLowerCase(Locale.ROOT)));
         command.environment().put("EMALL_DB_PASSWORD", db.getPassword());
+        if (redis != null) {
+            command.environment().put("SPRING_DATA_REDIS_HOST", redis.host());
+            command.environment().put("SPRING_DATA_REDIS_PASSWORD", redis.password());
+        }
         process = command.directory(directory.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
     }
 
@@ -108,7 +121,7 @@ public class PackagedTradeService implements AutoCloseable {
     }
 
     @Override
-    public void close() throws InterruptedException {
+    public void close() throws InterruptedException, IOException {
         if (process.isAlive()) {
             process.destroy();
             if (!process.waitFor(20, TimeUnit.SECONDS)) {
@@ -118,5 +131,6 @@ public class PackagedTradeService implements AutoCloseable {
                 }
             }
         }
+        ProcessFiles.awaitRelease(log);
     }
 }

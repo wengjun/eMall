@@ -5,39 +5,23 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.exception.BusinessException;
+import com.emall.testsupport.RedisContractCache;
+import java.nio.file.Path;
 import java.time.Duration;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.testcontainers.DockerClientFactory;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.utility.DockerImageName;
 
 class OrderSubmissionGuardIT {
-    private static final GenericContainer<?> REDIS =
-            new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine")).withExposedPorts(6379);
-
-    @BeforeAll
-    static void startRedis() {
-        requireDocker();
-        REDIS.start();
-    }
-
-    @AfterAll
-    static void stopRedis() {
-        if (REDIS.isRunning()) {
-            REDIS.stop();
-        }
-    }
+    @TempDir
+    static Path work;
+    @RegisterExtension
+    static final RedisContractCache REDIS = new RedisContractCache(() -> work);
 
     @Test
     void enforcesOneExpiringLimitAcrossIndependentInstances() throws Exception {
-        LettuceConnectionFactory connectionFactory =
-                new LettuceConnectionFactory(REDIS.getHost(), REDIS.getMappedPort(6379));
-        connectionFactory.afterPropertiesSet();
+        var connectionFactory = REDIS.openConnectionFactory();
         try {
             StringRedisTemplate redis = new StringRedisTemplate(connectionFactory);
             redis.afterPropertiesSet();
@@ -56,13 +40,5 @@ class OrderSubmissionGuardIT {
         } finally {
             connectionFactory.destroy();
         }
-    }
-
-    private static void requireDocker() {
-        boolean available = DockerClientFactory.instance().isDockerAvailable();
-        if (!available && Boolean.getBoolean("emall.integration.require-docker")) {
-            throw new IllegalStateException("Docker is required for production integration tests");
-        }
-        Assumptions.assumeTrue(available, "Docker is unavailable");
     }
 }

@@ -1,6 +1,7 @@
 package com.emall.common.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OrderEventPayload;
@@ -76,6 +77,31 @@ class InMemoryOutboxRepositorySupportTest {
 
         assertThat(repository.claimPublishable("owner-c", now.plusSeconds(32), Duration.ofSeconds(30), 10))
                 .singleElement().extracting(OutboxEvent::eventId).isEqualTo("event-002");
+    }
+
+    @Test
+    void anExplicitVersionIsOnlyValidForAReplayOfTheOriginalAppend() {
+        var repository = new TestOutboxRepository();
+        var first = orderEvent("explicit", "10001", 10001);
+        assertThatThrownBy(() -> repository.save(first.withAggregateVersion(1)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("version");
+        assertThat(repository.findPublishable(Instant.now().plusSeconds(1), 10)).isEmpty();
+        var saved = repository.save(first);
+        assertThat(saved.aggregateVersion()).isOne();
+        assertThat(repository.save(saved)).isEqualTo(saved);
+        assertThat(repository.save(orderEvent("after", "10001", 10001)).aggregateVersion()).isEqualTo(2);
+    }
+
+    @Test
+    void aConflictingDuplicateDoesNotReplaceTheWinnerOrConsumeASequence() {
+        var repository = new TestOutboxRepository();
+        var first = repository.save(orderEvent("same", "10001", 10001));
+        assertThatThrownBy(() -> repository.save(orderEvent("same", "10002", 10002))).hasMessageContaining("event ID");
+        assertThatThrownBy(() -> repository.save(orderEvent("same", "10001", 10002))).hasMessageContaining("event ID");
+        assertThatThrownBy(() -> repository.save(first.withAggregateVersion(9))).hasMessageContaining("event ID");
+        assertThat(repository.save(orderEvent("same", "10001", 10001))).isEqualTo(first);
+        assertThat(repository.save(orderEvent("next", "10001", 10001)).aggregateVersion()).isEqualTo(2);
+        assertThat(repository.save(orderEvent("other", "10002", 10002)).aggregateVersion()).isOne();
     }
 
     @Test

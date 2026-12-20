@@ -29,7 +29,7 @@ final class PaymentBrokerListener {
     static AutoCloseable start(String bootstrap, String topic, String group, MessageListener<String, String> listener)
             throws IOException {
         var settings = orderSettings();
-        settings.setBootstrapServers(List.of(bootstrap));
+        settings.setBootstrapServers(List.of(bootstrap.split(",")));
         settings.getConsumer().setGroupId(group);
         var properties = settings.buildConsumerProperties(null);
         properties.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 10000);

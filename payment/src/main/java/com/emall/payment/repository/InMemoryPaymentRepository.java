@@ -73,7 +73,7 @@ public class InMemoryPaymentRepository implements PaymentRepository {
     public boolean updateStatus(long paymentId, PaymentStatus expectedStatus, PaymentOrder payment) {
         AtomicFlag updated = new AtomicFlag();
         byId.computeIfPresent(paymentId, (id, existing) -> {
-            if (existing.status() != expectedStatus) {
+            if (existing.status() != expectedStatus || existing.orderConfirmed() != payment.orderConfirmed()) {
                 return existing;
             }
             updated.mark();

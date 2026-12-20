@@ -47,10 +47,21 @@ class InventoryRollingUpgradeIT {
     @Test
     void handoffKeepsOffsetsAndLateLegacyCannotReleaseStock() throws Exception {
         var oldJar = Path.of(System.getProperty("emall.inventory.previous-jar"));
+        assertThat(System.getProperty("emall.inventory.bridge-jar")).as("inventory compatibility release").isNotBlank();
+        var bridge = Path.of(System.getProperty("emall.inventory.bridge-jar"));
         var newJar = Path.of(System.getProperty("emall.inventory.current-jar", "target/inventory-0.1.0-SNAPSHOT.jar"));
         assertThat(
                 Arrays.equals(PackagedInventoryNode.guardBytecode(oldJar), PackagedInventoryNode.guardBytecode(newJar)))
                 .as("roll two different consumer guard implementations").isFalse();
+        assertThat(PackagedInventoryNode.guardBytecode(bridge))
+                .as("the bridge must fence late unsequenced events before the mixed rollout")
+                .isEqualTo(PackagedInventoryNode.guardBytecode(newJar));
+        try (var previous = new java.util.zip.ZipFile(bridge.toFile());
+                var current = new java.util.zip.ZipFile(newJar.toFile())) {
+            var entry = "BOOT-INF/classes/com/emall/inventory/messaging/OrderFailureEventConsumer.class";
+            assertThat(previous.getInputStream(previous.getEntry(entry)).readAllBytes())
+                    .isNotEqualTo(current.getInputStream(current.getEntry(entry)).readAllBytes());
+        }
         var sql = new JdbcTemplate(MYSQL.dataSource());
         sql.update("INSERT INTO inventory_item (sku_id,total,reserved,sold,updated_at) VALUES (931,10,6,0,NOW(6))");
         for (var id : List.of("old0", "old1", "cut0", "cut1", "after", "held")) {
@@ -60,10 +71,10 @@ class InventoryRollingUpgradeIT {
                     VALUES (?,931,1,'RESERVED','',DATE_ADD(NOW(6), INTERVAL 1 DAY),NOW(6),NOW(6))
                     """, id);
         }
-        KafkaContractBroker.run(work.resolve("broker"), broker -> roll(broker, oldJar, newJar, sql));
+        KafkaContractBroker.run(work.resolve("broker"), broker -> roll(broker, oldJar, bridge, newJar, sql));
     }
 
-    private void roll(String broker, Path oldJar, Path newJar, JdbcTemplate sql) throws Exception {
+    private void roll(String broker, Path oldJar, Path bridge, Path newJar, JdbcTemplate sql) throws Exception {
         Map<String, Object> config =
                 Map.of("bootstrap.servers", broker, "request.timeout.ms", 5000, "default.api.timeout.ms", 10000);
         try (var admin = Admin.create(config);
@@ -71,14 +82,18 @@ class InventoryRollingUpgradeIT {
                         new StringSerializer(), new StringSerializer())) {
             admin.createTopics(List.of(new NewTopic(TOPIC, 2, (short) 1), new NewTopic(TOPIC + ".dlt", 2, (short) 1)))
                     .all().get(15, TimeUnit.SECONDS);
-            try (var old = new PackagedInventoryNode(oldJar, "roll-old", work, MYSQL.dataSource(), broker)) {
-                await(() -> owners(admin).equals(Map.of(0, "roll-old", 1, "roll-old")), old);
-                String[] historical = {wire(0, "old0", "old0", 0), wire(1, "old1", "old1", 0)};
+            String[] historical = {wire(0, "old0", "old0", 0), wire(1, "old1", "old1", 0)};
+            try (var old = new PackagedInventoryNode(oldJar, "roll-legacy", work, MYSQL.dataSource(), broker)) {
+                await(() -> owners(admin).equals(Map.of(0, "roll-legacy", 1, "roll-legacy")), old);
                 for (int p = 0; p < 2; p++) {
                     send(producer, p, historical[p], 0);
                     awaitOffset(admin, p, 1, old);
                 }
                 assertThat(reserved(sql)).isEqualTo(4);
+            }
+            // Do not publish a positive baseline until the unprotected consumer has exited.
+            try (var old = new PackagedInventoryNode(bridge, "roll-old", work, MYSQL.dataSource(), broker)) {
+                await(() -> owners(admin).equals(Map.of(0, "roll-old", 1, "roll-old")), old);
                 try (var next = new PackagedInventoryNode(newJar, "roll-new", work, MYSQL.dataSource(), broker)) {
                     await(() -> owners(admin).values().containsAll(List.of("roll-old", "roll-new")), old, next);
                     var assignments = owners(admin);
@@ -88,17 +103,21 @@ class InventoryRollingUpgradeIT {
                         send(producer, p, historical[p], 1);
                         send(producer, p, wire(p, "cut" + p, "cut" + p, 8), 2);
                         awaitOffset(admin, p, 3, old, next);
+                        var unsafe = wire(p, "during-" + p, "held", 0);
+                        send(producer, p, unsafe, 3);
+                        awaitOffset(admin, p, 4, old, next);
+                        verifyDeadLetter(broker, p, 0, unsafe);
                     }
                     assertThat(owners(admin)).isEqualTo(assignments);
                     assertThat(reserved(sql)).isEqualTo(2);
                     old.close();
                     await(() -> owners(admin).equals(Map.of(0, "roll-new", 1, "roll-new")), next);
-                    send(producer, moved, wire(moved, "after", "after", 9), 3);
-                    send(producer, moved, wire(moved, "stale", "held", 7), 4);
+                    send(producer, moved, wire(moved, "after", "after", 9), 4);
+                    send(producer, moved, wire(moved, "stale", "held", 7), 5);
                     String late = wire(moved, "delayed", "held", 0);
-                    send(producer, moved, late, 5);
-                    awaitOffset(admin, moved, 6, next);
-                    verifyDeadLetter(broker, moved, late);
+                    send(producer, moved, late, 6);
+                    awaitOffset(admin, moved, 7, next);
+                    verifyDeadLetter(broker, moved, 1, late);
                     assertThat(reserved(sql)).isOne();
                     assertThat(sql.queryForObject("SELECT status FROM inventory_reservation WHERE request_id='held'",
                             String.class)).isEqualTo("RESERVED");
@@ -138,13 +157,14 @@ class InventoryRollingUpgradeIT {
         assertThat(producer.send(record).get(15, TimeUnit.SECONDS).offset()).isEqualTo(expectedOffset);
     }
 
-    private void verifyDeadLetter(String broker, int p, String wire) {
+    private void verifyDeadLetter(String broker, int p, int offset, String wire) {
         var dlt = new TopicPartition(TOPIC + ".dlt", p);
         try (var consumer =
                 new KafkaConsumer<String, String>(Map.of("bootstrap.servers", broker, "enable.auto.commit", false),
                         new StringDeserializer(), new StringDeserializer())) {
             consumer.assign(List.of(dlt));
-            consumer.seek(dlt, 0);
+            consumer.seek(dlt, offset);
+            assertThat(consumer.endOffsets(List.of(dlt)).get(dlt)).isEqualTo(offset + 1L);
             var records = consumer.poll(Duration.ofSeconds(15)).records(dlt);
             assertThat(records).singleElement().satisfies(record -> {
                 assertThat(record.key()).isEqualTo(key(p));
@@ -162,8 +182,8 @@ class InventoryRollingUpgradeIT {
                     for (var p : member.assignment().topicPartitions()) {
                         assertThat(p.topic()).isEqualTo(TOPIC);
                         String id = member.clientId();
-                        assertThat(id).matches("roll-(old|new)(-.*)?");
-                        result.put(p.partition(), id.startsWith("roll-old") ? "roll-old" : "roll-new");
+                        assertThat(id).matches("roll-(legacy|old|new)(-.*)?");
+                        result.put(p.partition(), id.replaceFirst("^(roll-(?:legacy|old|new)).*$", "$1"));
                     }
                 }
             }

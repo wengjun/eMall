@@ -39,7 +39,7 @@ class InventoryDubboDeadlineIT {
         var transmittedTimeout = new AtomicLong(-1);
         var providerFinished = new AtomicBoolean();
         var provider = mock(InventoryRpcService.class);
-        when(provider.confirm("slow")).thenAnswer(invocation -> {
+        when(provider.confirmMatching("slow", 7, 2)).thenAnswer(invocation -> {
             var countdown = (TimeoutCountDown) RpcContext.getServerAttachment()
                     .getObjectAttachment(CommonConstants.TIME_COUNTDOWN_KEY);
             transmittedTimeout.set(countdown.getTimeoutInMilli());
@@ -68,12 +68,12 @@ class InventoryDubboDeadlineIT {
             bootstrap.application(app).registry(new RegistryConfig("N/A")).protocol(protocol).service(service)
                     .reference(ref).start();
             var remote = ref.get();
-            remote.confirm("warmup");
+            remote.confirmMatching("warmup", 7, 2);
             var client = new InventoryClient(null, new AdaptiveRecoveryController(AdaptiveRecoveryPolicy.standard()),
                     "dubbo");
             ReflectionTestUtils.setField(client, "inventoryRpcService", remote);
             try (var deadline = OutboundDeadline.start(Duration.ofMillis(1000))) {
-                assertThatThrownBy(() -> client.confirm("slow")).isInstanceOf(RuntimeException.class);
+                assertThatThrownBy(() -> client.confirm("slow", 7, 2)).isInstanceOf(RuntimeException.class);
             }
             assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(transmittedTimeout.get()).isBetween(1L, 1000L);

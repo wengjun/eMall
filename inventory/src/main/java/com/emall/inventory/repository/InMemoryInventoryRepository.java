@@ -2,6 +2,7 @@ package com.emall.inventory.repository;
 
 import com.emall.inventory.domain.InventoryBucket;
 import com.emall.inventory.domain.InventoryItem;
+import com.emall.inventory.domain.InventoryLedgerOperation;
 import com.emall.inventory.domain.InventoryMode;
 import com.emall.inventory.domain.InventoryReservation;
 import com.emall.inventory.domain.InventoryStockSummary;
@@ -19,8 +20,16 @@ import org.springframework.stereotype.Repository;
 @Repository
 @ConditionalOnProperty(name = "emall.storage", havingValue = "memory")
 public class InMemoryInventoryRepository implements InventoryRepository {
+    private final Object[] stockLocks = java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
     private final Object[] reservationLocks =
             java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
+
+    @Override
+    public <T> T withStockLock(long skuId, java.util.function.Supplier<T> action) {
+        synchronized (stockLocks[Math.floorMod(skuId, stockLocks.length)]) {
+            return action.get();
+        }
+    }
 
     @Override
     public InventoryReservation mutateReservation(String requestId,
@@ -293,6 +302,14 @@ public class InMemoryInventoryRepository implements InventoryRepository {
     @Override
     public boolean appendStockLedger(InventoryStockLedger ledger) {
         return stockLedger.putIfAbsent(ledger.ledgerId(), ledger) == null;
+    }
+
+    @Override
+    public List<InventoryStockLedger> reservationAllocations(long skuId, String requestId) {
+        return stockLedger.values().stream()
+                .filter(entry -> entry.skuId() == skuId && entry.requestId().equals(requestId)
+                        && entry.operation() == InventoryLedgerOperation.STOCK_RESERVED)
+                .limit(InventoryReservation.MAX_BUCKETS + 2).toList();
     }
 
     @Override

@@ -163,6 +163,9 @@ public final class LocalMySql implements AutoCloseable {
                 }
             }
         }
+        ProcessFiles.awaitRelease(data);
+        ProcessFiles.awaitRelease(work.resolve("server.log"));
+        ProcessFiles.awaitRelease(work.resolve("server.log.console"));
     }
 
     private static void stop(Process process) throws InterruptedException {

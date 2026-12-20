@@ -2,35 +2,26 @@ package com.emall.common.integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.emall.testsupport.RedisContractCache;
+import java.nio.file.Path;
 import java.time.Duration;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.StringRedisSerializer;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.utility.DockerImageName;
 
-@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class RedisRuntimePrimitivesIT {
-    static final GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
-            .withExposedPorts(6379).withStartupTimeout(Duration.ofMinutes(2));
-
-    @BeforeAll
-    static void startRedis() {
-        redis.start();
-    }
-
-    @AfterAll
-    static void stopRedis() {
-        redis.stop();
-    }
+    @TempDir
+    static Path work;
+    @RegisterExtension
+    static final RedisContractCache REDIS = new RedisContractCache(() -> work);
 
     @Test
     void shouldSupportCacheValuesAndRateLimitCounters() {
-        LettuceConnectionFactory connectionFactory = connectionFactory();
+        var connectionFactory = REDIS.openConnectionFactory();
         try {
             RedisTemplate<String, String> redisTemplate = redisTemplate(connectionFactory);
 
@@ -43,17 +34,10 @@ class RedisRuntimePrimitivesIT {
             assertThat(firstHit).isEqualTo(1L);
             assertThat(secondHit).isEqualTo(2L);
             assertThat(ttlApplied).isTrue();
-            assertThat(redisTemplate.getExpire("rate:gateway:client-001")).isGreaterThan(0L);
+            assertThat(redisTemplate.getExpire("rate:gateway:client-001", TimeUnit.MILLISECONDS)).isBetween(1L, 1000L);
         } finally {
             connectionFactory.destroy();
         }
-    }
-
-    private LettuceConnectionFactory connectionFactory() {
-        LettuceConnectionFactory connectionFactory =
-                new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
-        connectionFactory.afterPropertiesSet();
-        return connectionFactory;
     }
 
     private RedisTemplate<String, String> redisTemplate(LettuceConnectionFactory connectionFactory) {

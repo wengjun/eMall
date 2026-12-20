@@ -1,5 +1,6 @@
 package com.emall.common.outbox;
 
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.OutboxStatus;
@@ -38,23 +39,33 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
     @Override
     @Transactional
     public OutboxEvent save(OutboxEvent event) {
-        if (event.status() != OutboxStatus.NEW) {
-            throw new IllegalArgumentException("only new events may be appended");
-        }
-        if (event.aggregateVersion() <= 0) {
-            return insertAndAssignAggregateVersion(event);
+        OutboxRepository.requireNew(event);
+        if (event.aggregateVersion() > 0) {
+            return OutboxRepository.requireSameAppend(event, existingAppend(event.eventId()));
         }
         OutboxEventRecord record = toRecord(event);
         try {
-            outboxEventMapper.insert(record);
-        } catch (DuplicateKeyException ex) {
-            OutboxEventRecord existing = outboxEventMapper.selectById(record.getEventId());
-            if (existing != null) {
-                return toDomain(existing);
+            if (outboxEventMapper.insert(record) != 1) {
+                throw new DataAccessResourceFailureException("outbox insert was not acknowledged");
             }
-            throw ex;
+        } catch (DuplicateKeyException ex) {
+            OutboxEvent existing = existingAppend(event.eventId());
+            if (existing == null) {
+                throw ex;
+            }
+            return OutboxRepository.requireSameAppend(event, existing);
         }
-        return event;
+        return assignAggregateVersion(event);
+    }
+
+    private OutboxEvent existingAppend(String eventId) {
+        OutboxEventRecord existing = outboxEventMapper.selectById(eventId);
+        if (existing == null) {
+            // A repeatable-read snapshot can predate the concurrent winner.
+            existing = outboxEventMapper
+                    .selectOne(new QueryWrapper<OutboxEventRecord>().eq("event_id", eventId).last("FOR UPDATE"));
+        }
+        return existing == null ? null : toDomain(existing);
     }
 
     @Override
@@ -151,20 +162,7 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
                 record.getErrorCode(), record.getLastError());
     }
 
-    private OutboxEvent insertAndAssignAggregateVersion(OutboxEvent event) {
-        OutboxEventRecord existing = outboxEventMapper.selectById(event.eventId());
-        if (existing != null) {
-            return toDomain(existing);
-        }
-        try {
-            outboxEventMapper.insert(toRecord(event));
-        } catch (DuplicateKeyException exception) {
-            OutboxEventRecord concurrent = outboxEventMapper.selectById(event.eventId());
-            if (concurrent != null) {
-                return toDomain(concurrent);
-            }
-            throw exception;
-        }
+    private OutboxEvent assignAggregateVersion(OutboxEvent event) {
         String aggregateKey = event.aggregateType() + ':' + event.aggregateId();
         outboxEventMapper.advanceAggregateVersion(aggregateKey, databaseTime(event.createdAt()));
         Long version = outboxEventMapper.currentAggregateVersion(aggregateKey);

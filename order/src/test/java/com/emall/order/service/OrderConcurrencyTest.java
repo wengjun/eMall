@@ -84,7 +84,7 @@ class OrderConcurrencyTest {
         }
 
         @Override
-        public InventoryReservation confirm(String requestId) {
+        public InventoryReservation confirm(String requestId, long skuId, int quantity) {
             Instant now = Instant.now();
             return new InventoryReservation(requestId, 30001L, 1, "CONFIRMED", null, now, now, now);
         }

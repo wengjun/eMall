@@ -288,6 +288,16 @@ public class MybatisPlusInventoryRepository implements InventoryRepository {
     }
 
     @Override
+    public List<InventoryStockLedger> reservationAllocations(long skuId, String requestId) {
+        // One base row, up to MAX_BUCKETS buckets, and a sentinel for excess rows.
+        return stockLedgerMapper
+                .selectList(new QueryWrapper<InventoryStockLedgerEntity>().eq("request_id", requestId)
+                        .eq("operation", InventoryLedgerOperation.STOCK_RESERVED.name()).eq("sku_id", skuId)
+                        .last("LIMIT " + (InventoryReservation.MAX_BUCKETS + 2)))
+                .stream().map(this::toStockLedger).toList();
+    }
+
+    @Override
     public List<InventoryStockLedger> findStockLedger(long skuId, int limit) {
         return stockLedgerMapper
                 .selectList(new QueryWrapper<InventoryStockLedgerEntity>().eq("sku_id", skuId)

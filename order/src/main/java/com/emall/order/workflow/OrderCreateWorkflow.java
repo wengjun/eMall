@@ -56,7 +56,8 @@ public class OrderCreateWorkflow {
     public Order create(String requestId, long userId, long skuId, int quantity, OrderClientContext clientContext,
             ClientTrustContext trustContext) {
         long proposedOrderId = idGenerator.nextId();
-        OrderCreateSaga saga = sagaCoordinator.start(proposedOrderId, requestId, proposedOrderId, userId, skuId);
+        OrderCreateSaga saga =
+                sagaCoordinator.start(proposedOrderId, requestId, proposedOrderId, userId, skuId, quantity);
         long orderId = saga.orderId();
         try {
             PriceQuoteView priceQuote = productQuoteClient.quote(skuId, quantity);

@@ -76,16 +76,26 @@ jobs:
               git archive 67523a31672be290df073ad3d8846903591c0b3d \
                 common/src/main/java/com/emall/common/messaging/MessagingAutoConfiguration.java | tar -x -C "$dir"
               (cd "$dir" && git apply "$GITHUB_WORKSPACE/ops/test/previous-analytics-bootstrap.patch")
+            elif [[ "$module" = search ]]; then
+              git archive HEAD common/src/main/java/com/emall/common/messaging \
+                common/src/test/java/com/emall/common/messaging | tar -x -C "$dir"
+              (cd "$dir" && git apply "$GITHUB_WORKSPACE/ops/test/previous-search-bootstrap.patch")
             fi
             mvn -B -f "$dir/pom.xml" -Pall-modules -pl "${3:-$module}" -am -DskipTests package
           }
           build_previous inventory 6144e10139c714dbc35e6e704208cf0c5c7aadac
-          build_previous order a0f7bf33778dc9c780d04cec7633dab704d19f2f inventory,order,payment
+          build_previous bridge b19d99b0a97f43115603ee9e4ad30be2e36c68a2 inventory
+          build_previous order a0f7bf33778dc9c780d04cec7633dab704d19f2f product,inventory,order,payment
+          build_previous search 540bdcc6e8f7ef6c9bc7db35858b7957dce090ef
           build_previous analytics 540bdcc6e8f7ef6c9bc7db35858b7957dce090ef
       - name: Verify the packaged services on isolated Kafka and MySQL
         run: >-
           mvn -B -pl product,inventory,order,payment -am -DskipITs=false -Demall.integration.require-docker=true
-          -Dit.test=OrderProducerRollIT,InventoryRollingUpgradeIT,InventoryPublisherReplayIT,PaymentEventRollIT
+          -Dit.test=ProductEventRollIT,OrderProducerRollIT,InventoryRollingUpgradeIT,InventoryPublisherReplayIT,PaymentEventRollIT,InventoryDubboCommitIT,OrderSagaCrashIT
+          "-Demall.product.previous-jar=$RUNNER_TEMP/previous-order/product/target/product-0.1.0-SNAPSHOT.jar"
+          "-Demall.search.previous-jar=$RUNNER_TEMP/previous-search/search/target/search-0.1.0-SNAPSHOT.jar"
+          "-Demall.inventory.bridge-jar=$RUNNER_TEMP/previous-bridge/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
+          "-Demall.inventory.rpc-jar=$GITHUB_WORKSPACE/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
           -Dfailsafe.failIfNoSpecifiedTests=false
           "-Demall.inventory.previous-jar=$RUNNER_TEMP/previous-inventory/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
           "-Demall.inventory.publisher-previous-jar=$RUNNER_TEMP/previous-order/inventory/target/inventory-0.1.0-SNAPSHOT.jar"
@@ -96,12 +106,16 @@ jobs:
         run: |
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for module, test in (("inventory", "InventoryRollingUpgradeIT"), ("inventory", "InventoryPublisherReplayIT"),
-                               ("order", "OrderProducerRollIT"),
-                               ("payment", "PaymentEventRollIT")):
-              report = ET.parse(f"{module}/target/failsafe-reports/TEST-com.emall.{module}.messaging.{test}.xml")
+          for module, suite in (("product", "messaging.ProductEventRollIT"),
+                                ("inventory", "messaging.InventoryRollingUpgradeIT"),
+                                ("inventory", "messaging.InventoryPublisherReplayIT"),
+                                ("order", "messaging.OrderProducerRollIT"),
+                                ("order", "integration.InventoryDubboCommitIT"),
+                                ("order", "saga.OrderSagaCrashIT"),
+                                ("payment", "messaging.PaymentEventRollIT")):
+              report = ET.parse(f"{module}/target/failsafe-reports/TEST-com.emall.{module}.{suite}.xml")
               if [report.getroot().get(k) for k in ("tests", "skipped", "errors", "failures")] != ["1", "0", "0", "0"]:
-                  raise SystemExit(f"{test} did not pass without skips")
+                  raise SystemExit(f"{suite} did not pass without skips")
           PY
 
   integration-tests:
@@ -123,6 +137,16 @@ jobs:
         run: >-
           mvn -B -Pall-modules -DskipITs=false -Demall.integration.require-docker=true
           -Demall.integration.large-shard-drill=true verify
+      - name: Require inventory conservation tests on containerized MySQL
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for suite in ("repository.InventoryRepositoryIT", "service.InventoryRouteMySqlIT"):
+              path = f"inventory/target/failsafe-reports/TEST-com.emall.inventory.{suite}.xml"
+              report = ET.parse(path).getroot()
+              if not int(report.attrib["tests"]) or any(int(report.attrib[k]) for k in ("skipped", "errors", "failures")):
+                  raise SystemExit(f"{suite} must run and pass without skips")
+          PY
       - name: Verify immutable migration assets
         run: |
           if jar tf migration-runner/target/migration-runner-0.1.0-SNAPSHOT.jar | grep -q '^BOOT-INF/classes/migrations/'; then

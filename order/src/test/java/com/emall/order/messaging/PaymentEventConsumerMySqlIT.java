@@ -2,7 +2,9 @@ package com.emall.order.messaging;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.emall.order.CommitCrash;
 import com.emall.testsupport.KafkaContractBroker;
+import com.emall.testsupport.LocalKafka;
 import com.emall.testsupport.MySqlContractDatabase;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.apache.kafka.clients.admin.Admin;
@@ -18,8 +21,12 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,10 +60,25 @@ class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
     @ParameterizedTest(name = "Kafka group takeover, MySQL commit durable = {0}")
     @ValueSource(booleans = {false, true})
     void brokerRedeliversAfterAbruptExit(boolean committed, @TempDir Path temp) throws Exception {
-        KafkaContractBroker.run(work.resolve("broker-" + committed), url -> verifyBrokerTakeover(url, committed, temp));
+        KafkaContractBroker.run(work.resolve("broker-" + committed),
+                url -> verifyBrokerTakeover(url, committed, temp, List.of()));
     }
 
-    private void verifyBrokerTakeover(String bootstrap, boolean committed, Path temp) throws Exception {
+    @Test
+    @EnabledIfSystemProperty(named = "emall.kafka.home", matches = ".+")
+    @DisabledIfSystemProperty(named = "emall.integration.require-docker", matches = "true")
+    void losesPartitionLeaderAfterPaymentCommitBeforeOffsetCommit(@TempDir Path temp) throws Exception {
+        var home = Path.of(System.getProperty("emall.kafka.home"));
+        try (var first = new LocalKafka(home, temp.resolve("node-1"));
+                var second = new LocalKafka(home, temp.resolve("node-2"));
+                var third = new LocalKafka(home, temp.resolve("node-3"))) {
+            var brokers = List.of(first, second, third);
+            verifyBrokerTakeover(LocalKafka.startCluster(brokers), true, temp, brokers);
+        }
+    }
+
+    private void verifyBrokerTakeover(String bootstrap, boolean committed, Path temp, List<LocalKafka> brokers)
+            throws Exception {
         String payload = message();
         String topic = "payment-contract";
         String group = "order-payment-contract";
@@ -66,13 +88,19 @@ class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
         try (var admin = Admin.create(connection);
                 var producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all"),
                         new StringSerializer(), new StringSerializer())) {
-            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(15, TimeUnit.SECONDS);
+            short replicas = (short) Math.max(1, brokers.size());
+            admin.createTopics(List.of(new NewTopic(topic, 1, replicas))).all().get(30, TimeUnit.SECONDS);
+            int initial = brokers.isEmpty() ? -1 : awaitLeader(admin, topic, replicas, -1);
             var payment = new ProducerRecord<>(topic, "80001", payload);
             assertThat(producer.send(payment).get(15, TimeUnit.SECONDS).offset()).isZero();
             loseConsumerAtCheckpoint(temp, committed, bootstrap, topic, group);
             verifyStateAfterCrash(committed);
             assertThat(nextOffset(admin, group, partition)).as("No acknowledgement before listener return").isZero();
 
+            if (!brokers.isEmpty()) {
+                brokers.get(initial - 1).crash();
+                assertThat(awaitLeader(admin, topic, replicas - 1, initial)).isNotEqualTo(initial);
+            }
             assertThat(producer.send(payment).get(15, TimeUnit.SECONDS).offset()).isOne();
             var target = replacementConsumer();
             var offsets = new ArrayList<Long>();
@@ -102,6 +130,28 @@ class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
         }
     }
 
+    private int awaitLeader(Admin admin, String topic, int replicas, int previous) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            try {
+                var metadata = admin.describeTopics(List.of(topic)).allTopicNames().get(15, TimeUnit.SECONDS);
+                var partition = metadata.get(topic).partitions().get(0);
+                var leader = partition.leader();
+                boolean elected = leader != null && leader.id() > 0 && leader.id() != previous;
+                if (elected && partition.isr().size() == replicas) {
+                    return leader.id();
+                }
+            } catch (ExecutionException failure) {
+                // A broker may not have applied the controller's topic creation record yet.
+                if (!(failure.getCause() instanceof UnknownTopicOrPartitionException)) {
+                    throw failure;
+                }
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("No elected leader with " + replicas + " in-sync replicas");
+    }
+
     private long nextOffset(Admin admin, String group, TopicPartition partition) throws Exception {
         var offsets = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata().get(10, TimeUnit.SECONDS);
         var next = offsets.get(partition);
@@ -109,30 +159,6 @@ class PaymentEventConsumerMySqlIT extends PaymentConsumerTransactionContract {
     }
 
     private void loseConsumerAtCheckpoint(Path temp, boolean committed, String... broker) throws Exception {
-        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        Path args = temp.resolve("classpath.args");
-        Files.writeString(args, "-cp\n\"" + classpath.replace('\\', '/') + "\"\n");
-        var arguments = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "@" + args, PaymentConsumerProcess.class.getName(), temp.toString(), String.valueOf(committed)));
-        arguments.addAll(List.of(broker));
-        var command = new ProcessBuilder(arguments);
-        var db = MYSQL.dataSource();
-        command.environment().put("CONTRACT_DB_URL", db.getUrl());
-        command.environment().put("CONTRACT_DB_USER", db.getUsername());
-        command.environment().put("CONTRACT_DB_PASSWORD", db.getPassword());
-        Path log = temp.resolve("child.log");
-        var child = command.redirectErrorStream(true).redirectOutput(log.toFile()).start();
-        try {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-            Path reached = temp.resolve("reached");
-            while (child.isAlive() && !Files.exists(reached) && System.nanoTime() < deadline) {
-                Thread.sleep(20);
-            }
-            assertThat(Files.exists(reached) && child.isAlive()).as("Commit checkpoint: %s", Files.readString(log))
-                    .isTrue();
-        } finally {
-            child.destroyForcibly();
-            assertThat(child.waitFor(15, TimeUnit.SECONDS)).as("Consumer process exited").isTrue();
-        }
+        CommitCrash.interrupt(PaymentConsumerProcess.class, MYSQL.dataSource(), temp, committed, broker);
     }
 }

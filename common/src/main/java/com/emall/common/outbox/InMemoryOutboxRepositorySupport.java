@@ -16,22 +16,17 @@ public abstract class InMemoryOutboxRepositorySupport implements OutboxRepositor
 
     @Override
     public OutboxEvent save(OutboxEvent event) {
-        if (event.status() != OutboxStatus.NEW) {
-            throw new IllegalArgumentException("only new events may be appended");
-        }
+        OutboxRepository.requireNew(event);
         AtomicBox<OutboxEvent> saved = new AtomicBox<>();
         events.compute(event.eventId(), (eventId, existing) -> {
-            if (existing != null) {
-                saved.set(existing);
+            if (existing != null || event.aggregateVersion() > 0) {
+                saved.set(OutboxRepository.requireSameAppend(event, existing));
                 return existing;
             }
-            OutboxEvent persisted = event;
-            if (event.aggregateVersion() <= 0) {
-                String aggregateKey = event.aggregateType() + ':' + event.aggregateId();
-                long version =
-                        aggregateVersions.computeIfAbsent(aggregateKey, ignored -> new AtomicLong()).incrementAndGet();
-                persisted = event.withAggregateVersion(version);
-            }
+            String aggregateKey = event.aggregateType() + ':' + event.aggregateId();
+            long version =
+                    aggregateVersions.computeIfAbsent(aggregateKey, ignored -> new AtomicLong()).incrementAndGet();
+            OutboxEvent persisted = event.withAggregateVersion(version);
             saved.set(persisted);
             return persisted;
         });

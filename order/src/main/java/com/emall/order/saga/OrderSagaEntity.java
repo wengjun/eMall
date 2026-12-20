@@ -19,6 +19,7 @@ public class OrderSagaEntity {
     private Long orderId;
     private Long userId;
     private Long skuId;
+    private Integer quantity;
     private String couponId;
     private String inventoryReservationId;
     private String stage;

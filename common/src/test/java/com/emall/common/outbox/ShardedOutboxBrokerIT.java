@@ -83,7 +83,13 @@ class ShardedOutboxBrokerIT {
                             String.class, outcome.eventId())).isEqualTo("PROCESSING");
                     held.countDown();
                 });
-                String eventId = repository.save(event(4)).eventId();
+                var candidate = event(4);
+                assertThatThrownBy(() -> repository.save(candidate.withAggregateVersion(1)))
+                        .isInstanceOf(IllegalArgumentException.class);
+                var saved = repository.save(candidate);
+                assertThat(saved.aggregateVersion()).isOne();
+                assertThat(repository.save(saved).aggregateVersion()).isOne();
+                String eventId = saved.eventId();
                 var publisher = new OutboxPublisherSupport(repository, kafka, json, "product", topic,
                         new InMemoryDistributedTaskLock(Clock.systemUTC(), "test")) {
                 };
@@ -216,6 +222,6 @@ class ShardedOutboxBrokerIT {
         var payload = new ProductChangedEventPayload(sku, 3000, "Phone", "mobile", BigDecimal.TEN, "ON_SALE", true,
                 Instant.now());
         return OutboxEvent.create("shard-" + shard, "Product", Long.toString(sku), EventTypes.PRODUCT_CHANGED,
-                "product", "1.0.0", payload).withAggregateVersion(1);
+                "product", "1.0.0", payload);
     }
 }

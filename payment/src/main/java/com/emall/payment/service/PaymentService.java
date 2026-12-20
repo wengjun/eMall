@@ -51,6 +51,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -287,7 +288,9 @@ public class PaymentService {
             authorizeRefund(currentPayment(paymentId), trustContext);
             PaymentOrder result = transactions.execute(() -> IdempotencyExecutor.execute(idempotencyService, key,
                     "PaymentRefund", String.valueOf(paymentId), requestDigest,
-                    () -> enqueueRefund(currentPayment(paymentId)), ignored -> currentPayment(paymentId),
+                    () -> tryEnqueueRefund(currentPayment(paymentId)).orElseThrow(
+                            () -> new BusinessException(ErrorCode.CONFLICT, "payment changed; retry the refund")),
+                    ignored -> currentPayment(paymentId),
                     payment -> idempotencyService.digest("paymentId=" + paymentId + ",status=" + payment.status())));
             publishRefundFor(result);
             return result;
@@ -303,29 +306,30 @@ public class PaymentService {
                 safeTrustContext.deviceId(), safeTrustContext.sourceIp(), payment.amount(), 1));
     }
 
-    private PaymentOrder enqueueRefund(PaymentOrder payment) {
+    private Optional<PaymentOrder> tryEnqueueRefund(PaymentOrder payment) {
         if (payment.status() == PaymentStatus.REFUNDED) {
-            return payment;
+            return Optional.of(payment);
         }
         if (payment.status() != PaymentStatus.SUCCEEDED && payment.status() != PaymentStatus.REFUNDING) {
             throw new BusinessException(ErrorCode.CONFLICT, "payment cannot be refunded from " + payment.status());
+        }
+        // Win the transition before creating work that a refund worker can submit.
+        PaymentOrder refunding = payment.status() == PaymentStatus.SUCCEEDED ? payment.refunding() : payment;
+        if (payment.status() == PaymentStatus.SUCCEEDED
+                && !paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.SUCCEEDED, refunding)) {
+            return Optional.empty();
         }
         PaymentRefundOrder refundOrder =
                 settlementRepository.saveRefundIfAbsent(new PaymentRefundOrder(idGenerator.nextId(),
                         payment.paymentId(), "refund-" + payment.paymentId(), payment.channel(), null, payment.amount(),
                         PaymentRefundStatus.CREATED, "full refund", Instant.now(), Instant.now()));
-        PaymentOrder refunding = payment.status() == PaymentStatus.SUCCEEDED ? payment.refunding() : payment;
-        if (payment.status() == PaymentStatus.SUCCEEDED
-                && !paymentRepository.updateStatus(payment.paymentId(), PaymentStatus.SUCCEEDED, refunding)) {
-            refunding = currentPayment(payment.paymentId());
-        }
         if (refundOrder.status() == PaymentRefundStatus.SUCCEEDED) {
-            return completeRefund(refunding, refundOrder);
+            return Optional.of(completeRefund(refunding, refundOrder));
         }
         if (refundOrder.status() == PaymentRefundStatus.FAILED) {
-            return restorePaymentAfterRefundFailure(refunding);
+            return Optional.of(restorePaymentAfterRefundFailure(refunding));
         }
-        return refunding;
+        return Optional.of(refunding);
     }
 
     private void publishRefundFor(PaymentOrder payment) {
@@ -576,9 +580,9 @@ public class PaymentService {
         if (snapshot != null && "CANCELLED".equals(snapshot.status()) && snapshot.orderId() == payment.orderId()
                 && snapshot.userId() == payment.userId() && "CNY".equals(snapshot.currency())
                 && payment.amount().compareTo(snapshot.payableAmount()) == 0) {
-            PaymentOrder refund = transactions.execute(() -> enqueueRefund(payment));
-            publishRefundFor(refund);
-            return refund;
+            var refund = transactions.execute(() -> tryEnqueueRefund(payment));
+            refund.ifPresent(this::publishRefundFor);
+            return refund.orElseGet(() -> currentPayment(paymentId));
         }
         return payment;
     }

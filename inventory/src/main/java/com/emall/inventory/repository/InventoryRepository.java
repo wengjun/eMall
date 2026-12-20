@@ -11,6 +11,11 @@ import java.util.List;
 import java.util.Optional;
 
 public interface InventoryRepository {
+    // SQL uses the local transaction; the memory adapter needs an atomic SKU view.
+    default <T> T withStockLock(long skuId, java.util.function.Supplier<T> action) {
+        return action.get();
+    }
+
     InventoryItem saveItem(InventoryItem item);
 
     Optional<InventoryItem> findItem(long skuId);
@@ -75,6 +80,8 @@ public interface InventoryRepository {
     Optional<InventoryReservation> findClaimedExpiration(Expiration candidate);
 
     boolean appendStockLedger(InventoryStockLedger ledger);
+
+    List<InventoryStockLedger> reservationAllocations(long skuId, String requestId);
 
     List<InventoryStockLedger> findStockLedger(long skuId, int limit);
 }

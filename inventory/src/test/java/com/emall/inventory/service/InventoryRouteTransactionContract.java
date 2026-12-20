@@ -122,16 +122,23 @@ abstract class InventoryRouteTransactionContract {
         }
     }
 
-    @Test
-    void failedInboxCommitRollsBackReleaseAndRedeliveryUsesTheSameVerifiedSku() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 5})
+    void failedInboxCommitRollsBackReleaseAndRedeliveryUsesTheSameVerifiedSku(int buckets) throws Exception {
+        long sku = 71L + buckets;
+        long order = 901L + buckets;
+        String wrongEvent = "wrong-release-" + sku;
         var db = database();
         var sql = new JdbcTemplate(db);
         var json = new ObjectMapper().findAndRegisterModules();
         var index = spy(ShardRouteIndex.local());
         var service = service(db, index, mock(OutboxRepository.class));
-        String key = "message-reservation";
-        service.addStock("message-seed", 71, 10);
-        service.reserve(key, 71, 3);
+        String key = "message-reservation-" + sku;
+        service.addStock("message-seed-" + sku, sku, 10);
+        if (buckets != 0) {
+            service.initializeBuckets(sku, buckets);
+        }
+        assertThat(service.reserve(key, sku, 3).split()).isEqualTo(buckets != 0);
         doAnswer(call -> {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             return call.callRealMethod();
@@ -154,21 +161,36 @@ abstract class InventoryRouteTransactionContract {
                 new DataSourceTransactionManager(db), ShardRoutingOperations.noop(), OwnershipGuard.noop(),
                 new MybatisPlusAggregateVersionGuard(session.getMapper(AggregateVersionRecordMapper.class)));
         var event = OutboxEvent
-                .create("inventory-release-71", "Order", "901", EventTypes.ORDER_CANCELLED, "order", "1",
-                        new OrderEventPayload(901, 81, 71, 3, "WEB", "test", "test", BigDecimal.ONE, BigDecimal.TEN,
+                .create("inventory-release-" + sku, "Order", Long.toString(order), EventTypes.ORDER_CANCELLED, "order",
+                        "1",
+                        new OrderEventPayload(order, 81, sku, 3, "WEB", "test", "test", BigDecimal.ONE, BigDecimal.TEN,
                                 BigDecimal.ZERO, BigDecimal.TEN, "CNY", 1, "", key, "CANCELLED"))
                 .withAggregateVersion(1);
         String message = json.writeValueAsString(event);
+        var invalid = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(message);
+        invalid.put("eventId", wrongEvent);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) invalid.required("payload")).put("quantity", 2);
+        assertThatThrownBy(() -> consumer.onOrderEvent(json.writeValueAsString(invalid)))
+                .isInstanceOf(com.emall.common.exception.BusinessException.class).hasMessageContaining("quantity");
+        assertThat(service.get(sku).reserved()).isEqualTo(3);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM consumed_aggregate_version WHERE aggregate_id=?",
+                Long.class, Long.toString(order))).isZero();
+        assertThat(
+                sql.queryForObject("SELECT status FROM processed_message WHERE message_id=?", String.class, wrongEvent))
+                .isEqualTo("FAILED");
         assertThatThrownBy(() -> consumer.onOrderEvent(message)).hasMessageContaining("receipt failure");
-        assertThat(service.get(71).reserved()).isEqualTo(3);
-        assertThat(sql.queryForObject("SELECT COUNT(*) FROM consumed_aggregate_version WHERE aggregate_id='901'",
-                Long.class)).isZero();
-        consumer.onOrderEvent(message);
-        consumer.onOrderEvent(message);
-        assertThat(service.get(71).available()).isEqualTo(10);
+        assertThat(service.get(sku).reserved()).isEqualTo(3);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM consumed_aggregate_version WHERE aggregate_id=?",
+                Long.class, Long.toString(order))).isZero();
         assertThat(sql.queryForObject(
                 "SELECT COUNT(*) FROM inventory_stock_ledger WHERE request_id=? AND operation='STOCK_RELEASED'",
-                Long.class, key)).isOne();
+                Long.class, key)).isZero();
+        consumer.onOrderEvent(message);
+        consumer.onOrderEvent(message);
+        assertThat(service.get(sku).available()).isEqualTo(10);
+        assertThat(sql.queryForObject(
+                "SELECT COUNT(*) FROM inventory_stock_ledger WHERE request_id=? AND operation='STOCK_RELEASED'",
+                Long.class, key)).isEqualTo(buckets == 0 ? 1L : 2L);
         assertThat(sql.queryForObject("SELECT status FROM processed_message WHERE message_id=?", String.class,
                 event.eventId())).isEqualTo("PROCESSED");
     }
@@ -222,6 +244,69 @@ abstract class InventoryRouteTransactionContract {
                     "occurredAt"));
         }
         return json.writeValueAsString(wire);
+    }
+
+    @Test
+    void splitHoldSurvivesRestartExpansionAndDisabledCreationUntilExpiration() throws Exception {
+        var db = database();
+        var index = ShardRouteIndex.local();
+        var sql = new JdbcTemplate(db);
+        var first = service(db, index, mock(OutboxRepository.class));
+        long sku = 973;
+        first.addStock("split-restart-seed", sku, 11);
+        first.reserve("split-before-cutover", sku, 3);
+        first.initializeBuckets(sku, 2);
+        first.release("split-before-cutover");
+        String request = "split-restart";
+        assertThat(first.reserve(request, sku, 11).split()).isTrue();
+        assertThat(first.get(sku).available()).isZero();
+        first.initializeBuckets(sku, 4);
+        var restarted = service(db, index, mock(OutboxRepository.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted, "splitReservationsEnabled", false);
+        assertThat(restarted.reserve(request, sku, 11).split()).isTrue();
+        var repo = repository(db);
+        assertThat(repo.reservationAllocations(sku, request)).hasSize(3);
+        sql.update("UPDATE inventory_reservation SET expires_at='2020-01-01' WHERE request_id=?", request);
+        var expired = new Expiration(request, sku);
+        assertThat(repo.claimExpiration(expired)).isTrue();
+        assertThat(restarted.releaseExpired(expired, () -> {
+        })).isTrue();
+        assertThat(restarted.releaseExpired(expired, () -> {
+        })).isFalse();
+        assertThat(restarted.get(sku).available()).isEqualTo(11);
+        assertThat(repo.findItem(sku).orElseThrow().available()).isEqualTo(3);
+        assertThat(restarted.buckets(sku)).extracting(bucket -> bucket.available()).containsExactly(4L, 4L, 0L, 0L);
+        assertThatThrownBy(() -> restarted.reserve("split-disabled", sku, 11)).isInstanceOfSatisfying(
+                com.emall.common.exception.BusinessException.class,
+                error -> assertThat(error.errorCode()).isEqualTo(com.emall.common.api.ErrorCode.SYSTEM_BUSY));
+        assertThat(repo.findReservation("split-disabled")).isEmpty();
+        assertThat(restarted.get(sku).available()).isEqualTo(11);
+        assertThat(restarted.reserve("split-short", sku, 12).status().name()).isEqualTo("REJECTED");
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted, "splitReservationsEnabled", true);
+        assertThat(restarted.reserve("split-disabled", sku, 11).split()).isTrue();
+        restarted.release("split-disabled");
+        assertThat(restarted.get(sku).available()).isEqualTo(11);
+    }
+
+    @Test
+    void missingSplitAllocationBlocksSaleAndReleaseBeforeEitherTouchesStock() throws Exception {
+        var db = database();
+        var sql = new JdbcTemplate(db);
+        var service = service(db, ShardRouteIndex.local(), mock(OutboxRepository.class));
+        long sku = 974;
+        String id = "split-damaged";
+        service.addStock("split-damaged-seed", sku, 10);
+        service.initializeBuckets(sku, 2);
+        assertThat(service.reserve(id, sku, 6).split()).isTrue();
+        assertThat(sql.update("DELETE FROM inventory_stock_ledger WHERE request_id=? AND bucket_no=1", id)).isOne();
+        assertThatThrownBy(() -> service.confirmMatching(id, sku, 6)).hasMessageContaining("incomplete split");
+        assertThatThrownBy(() -> service.cancelMatching(id, sku, 6)).hasMessageContaining("incomplete split");
+        assertThat(service.get(sku).sold()).isZero();
+        assertThat(service.get(sku).reserved()).isEqualTo(6);
+        assertThat(service.reservation(id).status().name()).isEqualTo("RESERVED");
+        assertThat(
+                sql.queryForList("SELECT operation FROM inventory_stock_ledger WHERE request_id=?", String.class, id))
+                .containsExactly("STOCK_RESERVED");
     }
 
     @Test

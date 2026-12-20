@@ -1,6 +1,7 @@
 package com.emall.common.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
@@ -27,7 +28,6 @@ class MybatisPlusOutboxRepositorySupportTest {
 
     @Test
     void shouldClaimEventIdBeforeAllocatingAggregateVersion() {
-        when(mapper.selectById("event-1")).thenReturn(null);
         when(mapper.insert(any(OutboxEventRecord.class))).thenReturn(1);
         when(mapper.advanceAggregateVersion(any(), any())).thenReturn(1);
         when(mapper.currentAggregateVersion("Order:1001")).thenReturn(1L);
@@ -37,6 +37,7 @@ class MybatisPlusOutboxRepositorySupportTest {
 
         ArgumentCaptor<OutboxEventRecord> inserted = ArgumentCaptor.forClass(OutboxEventRecord.class);
         verify(mapper).insert(inserted.capture());
+        verify(mapper, never()).selectById("event-1");
         assertThat(inserted.getValue().getAggregateVersion()).isZero();
         assertThat(saved.aggregateVersion()).isOne();
         verify(mapper).advanceAggregateVersion(any(), any());
@@ -44,14 +45,42 @@ class MybatisPlusOutboxRepositorySupportTest {
     }
 
     @Test
-    void duplicateEventIdMustReturnExistingVersionWithoutConsumingAnotherVersion() {
+    void aNewEventCannotBypassTheDatabaseSequence() {
+        when(mapper.insert(any(OutboxEventRecord.class))).thenReturn(1);
+        assertThatThrownBy(() -> repository.save(event("unseen").withAggregateVersion(1)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("version");
+        verify(mapper, never()).insert(any(OutboxEventRecord.class));
+        verify(mapper, never()).advanceAggregateVersion(any(), any());
+    }
+
+    @Test
+    void duplicateEventIdMustReturnExistingVersionWithoutConsumingAnotherVersion() throws Exception {
         OutboxEvent existing = event("event-1").withAggregateVersion(7);
-        when(mapper.selectById("event-1")).thenReturn(null, record(existing));
+        var stored = record(existing);
+        when(mapper.selectById("event-1")).thenReturn(null, stored);
+        when(mapper.selectOne(any())).thenReturn(stored);
         when(mapper.insert(any(OutboxEventRecord.class))).thenThrow(new DuplicateKeyException("duplicate"));
 
         OutboxEvent saved = repository.save(event("event-1"));
 
         assertThat(saved.aggregateVersion()).isEqualTo(7);
+        verify(mapper).selectOne(any());
+        assertThat(repository.save(event("event-1").withAggregateVersion(7))).isEqualTo(saved);
+        assertThatThrownBy(() -> repository.save(event("event-1").withAggregateVersion(8)))
+                .hasMessageContaining("event ID");
+        verify(mapper, never()).advanceAggregateVersion(any(), any());
+    }
+
+    @Test
+    void rejectsDifferentContentsAndCaseInsensitiveIdAliases() throws Exception {
+        var existing = record(event("event-1").withAggregateVersion(1));
+        when(mapper.insert(any(OutboxEventRecord.class))).thenThrow(new DuplicateKeyException("duplicate"));
+        when(mapper.selectById("event-1")).thenReturn(existing);
+        existing.setEventId("EVENT-1");
+        assertThatThrownBy(() -> repository.save(event("event-1"))).hasMessageContaining("event ID");
+        existing.setEventId("event-1");
+        existing.setPayload("{\"orderId\":1001}");
+        assertThatThrownBy(() -> repository.save(event("event-1"))).hasMessageContaining("event ID");
         verify(mapper, never()).advanceAggregateVersion(any(), any());
     }
 
@@ -62,7 +91,7 @@ class MybatisPlusOutboxRepositorySupportTest {
         return OutboxEvent.create(eventId, "Order", "1001", EventTypes.ORDER_CREATED, "order", "1.0.0", payload);
     }
 
-    private OutboxEventRecord record(OutboxEvent event) {
+    private OutboxEventRecord record(OutboxEvent event) throws Exception {
         LocalDateTime now = LocalDateTime.of(2026, 7, 15, 0, 0);
         OutboxEventRecord record = new OutboxEventRecord();
         record.setEventId(event.eventId());
@@ -74,7 +103,7 @@ class MybatisPlusOutboxRepositorySupportTest {
         record.setProducer(event.producer());
         record.setProducerVersion(event.producerVersion());
         record.setOccurredAt(now);
-        record.setPayload("{\"orderId\":1001}");
+        record.setPayload(new ObjectMapper().writeValueAsString(event.payload()));
         record.setStatus(OutboxStatus.NEW.name());
         record.setRetryCount(0);
         record.setNextRetryAt(now);

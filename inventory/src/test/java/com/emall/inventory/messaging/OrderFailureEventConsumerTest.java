@@ -28,7 +28,7 @@ class OrderFailureEventConsumerTest {
         consumer.onOrderEvent(message);
         consumer.onOrderEvent(message);
 
-        verify(inventoryService, times(1)).releaseInCurrentShard("reservation-001", 30001L);
+        verify(inventoryService, times(1)).releaseInCurrentShard("reservation-001", 30001L, 1);
     }
 
     private String message() throws Exception {
@@ -42,12 +42,25 @@ class OrderFailureEventConsumerTest {
     }
 
     @Test
+    void rejectsAnOrderIdOrStatusThatDoesNotMatchTheCancellation() throws Exception {
+        var wire = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(message());
+        wire.put("aggregateId", "90002");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> consumer.onOrderEvent(wire.toString()))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        wire.put("aggregateId", "90001");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) wire.required("payload")).put("status", "PAID");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> consumer.onOrderEvent(wire.toString()))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        org.mockito.Mockito.verifyNoInteractions(inventoryService);
+    }
+
+    @Test
     void rejectsMismatchedEventSkuBeforeRecordingTheMessage() throws Exception {
         org.mockito.Mockito.when(inventoryService.reservationSku("reservation-001")).thenReturn(7L, 30001L);
         var event = message();
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> consumer.onOrderEvent(event))
                 .isInstanceOf(com.emall.common.exception.BusinessException.class).hasMessageContaining("SKU");
         consumer.onOrderEvent(event);
-        verify(inventoryService).releaseInCurrentShard("reservation-001", 30001L);
+        verify(inventoryService).releaseInCurrentShard("reservation-001", 30001L, 1);
     }
 }

@@ -1,5 +1,8 @@
 package com.emall.order.saga;
 
+import com.emall.common.api.ErrorCode;
+import com.emall.common.exception.BusinessException;
+import com.emall.order.domain.Order;
 import com.emall.order.integration.InventoryClient;
 import com.emall.order.repository.OrderRepository;
 import com.emall.common.sharding.ShardRoutingOperations;
@@ -7,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class OrderSagaCoordinator {
@@ -29,23 +33,25 @@ public class OrderSagaCoordinator {
                 inventoryClient, ShardRoutingOperations.noop());
     }
 
-    public OrderCreateSaga start(long sagaId, String requestId, long orderId, long userId, long skuId) {
-        return stateService.find(requestId).map(existing -> {
-            if (existing.userId() != userId || existing.skuId() != skuId) {
-                throw new IllegalStateException("order saga request ID was reused with different arguments");
-            }
-            if (requiresLegacyReconciliation(existing)) {
-                throw new IllegalStateException("legacy coupon saga requires reconciliation");
-            }
-            if (existing.status() == OrderSagaStatus.COMPENSATED) {
-                return stateService.save(existing.restart(Instant.now()));
-            }
-            if (existing.status() != OrderSagaStatus.RUNNING) {
-                throw new IllegalStateException("order saga is not restartable from " + existing.status());
-            }
-            return existing;
-        }).orElseGet(() -> stateService
-                .save(OrderCreateSaga.start(sagaId, requestId, orderId, userId, skuId, Instant.now())));
+    public OrderCreateSaga start(long sagaId, String requestId, long orderId, long userId, long skuId, int quantity) {
+        // A losing insert returns the winner. Validate both paths before calling
+        // inventory.
+        OrderCreateSaga existing = stateService.find(requestId).orElseGet(() -> stateService
+                .save(OrderCreateSaga.start(sagaId, requestId, orderId, userId, skuId, quantity, Instant.now())));
+        if (!requestId.equals(existing.requestId()) || existing.userId() != userId || existing.skuId() != skuId
+                || !Objects.equals(existing.quantity(), quantity)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "order saga request arguments do not match");
+        }
+        if (requiresLegacyReconciliation(existing)) {
+            throw new IllegalStateException("legacy coupon saga requires reconciliation");
+        }
+        if (existing.status() == OrderSagaStatus.COMPENSATED) {
+            return stateService.save(existing.restart(Instant.now()));
+        }
+        if (existing.status() != OrderSagaStatus.RUNNING) {
+            throw new BusinessException(ErrorCode.CONFLICT, "order saga is not restartable from " + existing.status());
+        }
+        return existing;
     }
 
     public OrderCreateSaga advance(OrderCreateSaga saga, OrderSagaStage stage, String couponId,
@@ -75,6 +81,9 @@ public class OrderSagaCoordinator {
     }
 
     public void compensateAfterRollback(OrderCreateSaga saga, String error) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("saga recovery must run outside a database transaction");
+        }
         shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
             compensateInShard(saga, error);
             return null;
@@ -82,18 +91,7 @@ public class OrderSagaCoordinator {
     }
 
     public void recover(OrderCreateSaga saga) {
-        shardRoutingOperations.execute("order_create_saga", saga.userId(), () -> {
-            OrderCreateSaga current = stateService.require(saga.requestId());
-            if (!sameVersion(current, saga)) {
-                return null;
-            }
-            if (current.stage() == OrderSagaStage.ORDER_PERSISTED && ownsPersistedOrder(current)) {
-                stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
-            } else {
-                compensateInShard(current, "stale order creation saga");
-            }
-            return null;
-        });
+        compensateAfterRollback(saga, "stale order creation saga");
     }
 
     private void compensateInShard(OrderCreateSaga expected, String error) {
@@ -102,16 +100,32 @@ public class OrderSagaCoordinator {
         if (!sameVersion(current, expected)) {
             return;
         }
-        if (current.status() == OrderSagaStatus.COMPLETED || current.status() == OrderSagaStatus.COMPENSATED) {
+        if (current.status() == OrderSagaStatus.COMPLETED || current.status() == OrderSagaStatus.COMPENSATED
+                || current.status() == OrderSagaStatus.MANUAL_REVIEW && current.nextRetryAt() == null) {
             return;
         }
-        if (ownsPersistedOrder(current)) {
-            stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
+        // A missing or contradictory commit witness is not permission to cancel.
+        var order = orderRepository.findById(current.orderId()).or(() -> orderRepository.findByRequestId(requestId));
+        if (order.isPresent() || current.stage() == OrderSagaStage.ORDER_PERSISTED) {
+            if (order.filter(row -> matchesOrder(current, row)).isPresent()) {
+                stateService.save(current.status(OrderSagaStatus.COMPLETED, null, null));
+            } else {
+                stateService.save(current.status(OrderSagaStatus.MANUAL_REVIEW,
+                        "persisted order is missing or does not match the saga", null));
+            }
             return;
         }
         if (requiresLegacyReconciliation(current)) {
             stateService
                     .save(current.status(OrderSagaStatus.MANUAL_REVIEW, "legacy coupon requires reconciliation", null));
+            return;
+        }
+        if (needsRelease(current) && !requestId.equals(current.inventoryReservationId())) {
+            stateService.save(current.status(OrderSagaStatus.MANUAL_REVIEW, "reservation ID mismatch", null));
+            return;
+        }
+        if (needsRelease(current) && (current.quantity() == null || current.quantity() <= 0)) {
+            stateService.save(current.status(OrderSagaStatus.MANUAL_REVIEW, "missing reservation quantity", null));
             return;
         }
         if (current.attempts() >= MAXIMUM_COMPENSATION_ATTEMPTS) {
@@ -141,22 +155,28 @@ public class OrderSagaCoordinator {
         return current.sagaId() == expected.sagaId() && current.version() == expected.version();
     }
 
-    private boolean ownsPersistedOrder(OrderCreateSaga saga) {
-        return orderRepository.findById(saga.orderId())
-                .filter(order -> order.userId() == saga.userId() && saga.requestId().equals(order.requestId()))
-                .isPresent();
+    private boolean matchesOrder(OrderCreateSaga saga, Order order) {
+        return order.orderId() == saga.orderId() && order.userId() == saga.userId()
+                && saga.requestId().equals(order.requestId()) && order.skuId() == saga.skuId()
+                && Objects.equals(saga.quantity(), order.quantity())
+                && saga.requestId().equals(saga.inventoryReservationId())
+                && saga.inventoryReservationId().equals(order.inventoryReservationId());
+    }
+
+    private boolean needsRelease(OrderCreateSaga saga) {
+        return saga.stage().ordinal() >= OrderSagaStage.INVENTORY_RESERVING.ordinal()
+                && saga.stage() != OrderSagaStage.RESOURCES_RELEASED;
     }
 
     private boolean releaseInventory(OrderCreateSaga saga) {
-        if (saga.stage().ordinal() < OrderSagaStage.INVENTORY_RESERVING.ordinal()
-                || saga.stage() == OrderSagaStage.RESOURCES_RELEASED) {
+        if (!needsRelease(saga)) {
             return true;
         }
         try {
             InventoryClient.InventoryReservation reservation =
-                    inventoryClient.cancelReservation(saga.inventoryReservationId(), saga.skuId());
-            return reservation != null && reservation.released() && reservation.skuId() == saga.skuId()
-                    && Objects.equals(reservation.requestId(), saga.inventoryReservationId());
+                    inventoryClient.cancelReservation(saga.inventoryReservationId(), saga.skuId(), saga.quantity());
+            return reservation != null && reservation.released()
+                    && reservation.matches(saga.inventoryReservationId(), saga.skuId(), saga.quantity());
         } catch (RuntimeException ex) {
             return false;
         }

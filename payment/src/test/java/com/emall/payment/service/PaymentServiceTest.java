@@ -82,6 +82,28 @@ class PaymentServiceTest {
     }
 
     @Test
+    void lateCancellationSnapshotCannotRefundAnAlreadyConfirmedPayment() {
+        var client = mock(OrderClient.class);
+        var service = newPaymentServiceWithOrderClient(client);
+        var amount = new BigDecimal("21.00");
+        when(client.paymentSnapshot(1010L)).thenReturn(new OrderPaymentSnapshot(1010, 2010, amount, "CNY", "CREATED"));
+        var payment = service.create("confirmation-wins", 1010, 2010, amount, "alipay");
+        long id = payment.paymentId();
+        when(client.confirmPayment(1010, id, amount, "CNY", payment.channelTradeNo())).thenReturn(false, true);
+        when(client.paymentSnapshot(1010L)).thenAnswer(call -> {
+            assertThat(service.retryOrderConfirmation(id).orderConfirmed()).isTrue();
+            return new OrderPaymentSnapshot(1010, 2010, amount, "CNY", "CANCELLED");
+        });
+
+        var result = service.callback(payment.channelTradeNo(), id, amount);
+        assertThat(result.status()).isEqualTo(PaymentStatus.SUCCEEDED);
+        assertThat(result.orderConfirmed()).isTrue();
+        assertThat(service.findCreatedRefunds(10)).isEmpty();
+        assertThat(service.refund(id).status()).isEqualTo(PaymentStatus.REFUNDING);
+        assertThat(service.get(id).orderConfirmed()).isTrue();
+    }
+
+    @Test
     void queuesOneRefundWhenLatePaymentCannotFulfillACancelledOrder() {
         RecordingOrderClient client = new RecordingOrderClient();
         PaymentService service = newPaymentServiceWithOrderClient(client);

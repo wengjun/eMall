@@ -1,9 +1,23 @@
 package com.emall.inventory.domain;
 
+import com.fasterxml.jackson.annotation.JsonGetter;
 import java.time.Instant;
 
 public record InventoryReservation(String requestId, long skuId, int quantity, Integer bucketNo,
         ReservationStatus status, String reason, Instant expiresAt, Instant createdAt, Instant updatedAt) {
+    public static final int MAX_BUCKETS = 256;
+    // Legacy writers must not mistake a split hold for a base-row reservation.
+    public static final int SPLIT_BUCKET = -1;
+
+    public boolean split() {
+        return bucketNo != null && bucketNo == SPLIT_BUCKET;
+    }
+
+    @JsonGetter("bucketNo")
+    public Integer singleBucketNo() {
+        return split() ? null : bucketNo;
+    }
+
     public InventoryReservation confirm() {
         return new InventoryReservation(requestId, skuId, quantity, bucketNo, ReservationStatus.CONFIRMED, reason,
                 expiresAt, createdAt, Instant.now());
@@ -34,6 +48,6 @@ public record InventoryReservation(String requestId, long skuId, int quantity, I
     }
 
     public boolean cancellationFence() {
-        return status == ReservationStatus.RELEASED && quantity == 0;
+        return status == ReservationStatus.RELEASED && quantity == 0 && "CANCELLED_BEFORE_RESERVE".equals(reason);
     }
 }

@@ -107,3 +107,14 @@ mybatis-plus:
     map-underscore-to-camel-case: true
   global-config:
     banner: false
+
+---
+spring:
+  config:
+    activate:
+      on-profile: production
+
+emall:
+  inventory:
+    # Enable only after all settlement workers can read split reservations.
+    split-reservations-enabled: ${EMALL_INVENTORY_SPLIT_RESERVATIONS_ENABLED:false}

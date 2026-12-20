@@ -2,50 +2,38 @@ package com.emall.common.integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.emall.testsupport.MySqlContractDatabase;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.output.MigrateResult;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIf;
-import org.springframework.boot.jdbc.DataSourceBuilder;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.containers.MySQLContainer;
 
-@EnabledIf(com.emall.testsupport.DockerIntegrationSupport.CONDITION)
 class CoreFlywaySchemaIT {
-    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.4").withDatabaseName("emall_schema_it")
-            .withUsername("root").withPassword("emall").withStartupTimeout(Duration.ofMinutes(2));
-
     private static final Path REPOSITORY_ROOT = Path.of("..").toAbsolutePath().normalize();
-
-    @BeforeAll
-    static void startMysql() {
-        mysql.start();
-    }
-
-    @AfterAll
-    static void stopMysql() {
-        mysql.stop();
-    }
+    @TempDir
+    static Path work;
+    @RegisterExtension
+    static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
 
     @Test
     void shouldApplyAllServiceFlywayMigrationsOnMysql() {
-        JdbcTemplate admin = new JdbcTemplate(dataSource("emall_schema_it"));
+        JdbcTemplate admin = new JdbcTemplate(dataSource("emall_contract"));
+        var targets = schemaTargets();
+        assertThat(targets).isNotEmpty();
 
-        for (SchemaTarget schema : schemaTargets()) {
+        for (SchemaTarget schema : targets) {
             admin.execute("create database if not exists " + schema.databaseName());
-            MigrateResult result = Flyway.configure()
-                    .dataSource(jdbcUrl(schema.databaseName()), mysql.getUsername(), mysql.getPassword())
+            MigrateResult result = Flyway.configure().dataSource(dataSource(schema.databaseName()))
                     .locations("filesystem:" + migrationPath(schema.moduleName())).load().migrate();
 
             assertThat(result.migrationsExecuted).isEqualTo(schema.expectedMigrations());
@@ -68,13 +56,9 @@ class CoreFlywaySchemaIT {
     }
 
     private DataSource dataSource(String databaseName) {
-        return DataSourceBuilder.create().type(DriverManagerDataSource.class).url(jdbcUrl(databaseName))
-                .username(mysql.getUsername()).password(mysql.getPassword()).build();
-    }
-
-    private String jdbcUrl(String databaseName) {
-        return "jdbc:mysql://" + mysql.getHost() + ":" + mysql.getMappedPort(3306) + "/" + databaseName
-                + "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+        var source = MYSQL.dataSource();
+        String url = source.getUrl().replace("/emall_contract", "/" + databaseName);
+        return new DriverManagerDataSource(url, "root", source.getPassword());
     }
 
     private List<SchemaTarget> schemaTargets() {

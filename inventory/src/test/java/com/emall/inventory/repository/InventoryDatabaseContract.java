@@ -25,6 +25,7 @@ import com.emall.inventory.domain.InventoryReservation;
 import com.emall.inventory.domain.InventoryStockLedger;
 import com.emall.inventory.domain.InventoryStockSummary;
 import com.emall.inventory.domain.ReservationStatus;
+import com.emall.inventory.messaging.OutboxPublisher;
 import com.emall.inventory.service.InventoryCutoverContract;
 import com.emall.inventory.service.InventoryService;
 import java.time.Duration;
@@ -32,6 +33,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.CountDownLatch;
@@ -40,6 +42,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
@@ -57,6 +60,7 @@ import org.springframework.dao.DuplicateKeyException;
         "spring.cloud.nacos.discovery.enabled=false", "spring.cloud.nacos.config.enabled=false",
         "spring.kafka.listener.auto-startup=false", "dubbo.application.qos-enable=false"})
 @org.springframework.context.annotation.Import(LegacyInventoryFixture.class)
+@MockBean(OutboxPublisher.class)
 abstract class InventoryDatabaseContract {
 
     @SpyBean
@@ -160,6 +164,233 @@ abstract class InventoryDatabaseContract {
         }
         var after = inventoryService.get(sku);
         assertThat(List.of(after.reserved(), after.sold())).containsExactly(0L, 3L);
+    }
+
+    @Test
+    void splitMarkerCannotBeUsedAsAPhysicalBucket() {
+        long sku = 9839;
+        String id = "bad-bucket";
+        inventoryService.addStock("bad-bucket-seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+        assertThat(db.update("UPDATE inventory_bucket SET bucket_no=-1 WHERE sku_id=? AND bucket_no=1", sku)).isOne();
+        assertThatThrownBy(() -> inventoryService.reserve(id, sku, 6)).hasMessageContaining("invalid stock bucket");
+        assertThat(reservedInTransaction(sku)).isZero();
+        assertThat(inventoryRepository.findReservation(id)).isEmpty();
+        assertThat(inventoryRepository.reservationAllocations(sku, id)).isEmpty();
+        assertThat(db.queryForList("SELECT event_id FROM outbox_event WHERE aggregate_id=?", id)).isEmpty();
+
+        assertThat(db.update("UPDATE inventory_bucket SET bucket_no=1 WHERE sku_id=? AND bucket_no=-1", sku)).isOne();
+        assertThat(inventoryService.reserve(id, sku, 6).split()).isTrue();
+        assertThat(inventoryService.cancelMatching(id, sku, 6).status()).isEqualTo(ReservationStatus.RELEASED);
+        assertBalanced(sku);
+    }
+
+    @Test
+    void rollingBackTheSecondBucketLeavesNoPartialHoldOrReplayResult() {
+        long sku = 9831;
+        String id = "split-rollback";
+        inventoryService.addStock("split-rollback-seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+        doAnswer(call -> {
+            assertThat(call.callRealMethod()).isEqualTo(true);
+            assertThat(reservedInTransaction(sku)).isEqualTo(6);
+            throw new IllegalStateException("abort second bucket");
+        }).doCallRealMethod().when(inventoryRepository).reserveBucket(org.mockito.ArgumentMatchers.eq(sku),
+                org.mockito.ArgumentMatchers.eq(1), org.mockito.ArgumentMatchers.anyInt());
+
+        assertThatThrownBy(() -> inventoryService.reserve(id, sku, 6)).hasMessage("abort second bucket");
+        assertThat(inventoryService.get(sku).available()).isEqualTo(10);
+        assertNoReservationEffects(sku, id);
+
+        assertThat(inventoryService.reserve(id, sku, 6).split()).isTrue();
+        assertThat(inventoryService.reserve(id, sku, 6).status()).isEqualTo(ReservationStatus.RESERVED);
+        assertThat(inventoryRepository.reservationAllocations(sku, id)).hasSize(2);
+        assertThat(db.queryForList("SELECT event_id FROM outbox_event WHERE aggregate_id=?", id)).hasSize(1);
+        assertThat(inventoryService.confirmMatching(id, sku, 6).status()).isEqualTo(ReservationStatus.CONFIRMED);
+        assertThat(inventoryService.confirm(id).status()).isEqualTo(ReservationStatus.CONFIRMED);
+        assertThat(inventoryService.buckets(sku)).extracting(InventoryBucket::sold).containsExactlyInAnyOrder(5L, 1L);
+        assertThat(inventoryService.get(sku).available()).isEqualTo(4);
+        assertThat(db.queryForList("SELECT event_id FROM outbox_event WHERE aggregate_id=?", id)).hasSize(2);
+        assertBalanced(sku);
+    }
+
+    private long reservedInTransaction(long sku) {
+        return db.queryForObject("SELECT SUM(reserved) FROM inventory_bucket WHERE sku_id=?", Long.class, sku);
+    }
+
+    @Test
+    void competingSettlementsLeaveUnrelatedStockReserved() throws Exception {
+        long sku = 9833;
+        String id = "settle-race";
+        inventoryService.addStock("settle-seed", sku, 12);
+        inventoryService.initializeBuckets(sku, 2);
+        assertThat(inventoryService.reserve(id, sku, 7).split()).isTrue();
+        var other = inventoryService.reserve("settle-other", sku, 4);
+        assertThat(other.status()).isEqualTo(ReservationStatus.RESERVED);
+        executor = Executors.newFixedThreadPool(8);
+        var settlements = new ArrayList<Runnable>();
+        for (int i = 0; i < 8; i++) {
+            boolean confirm = i % 2 == 0;
+            settlements.add(() -> {
+                try {
+                    if (confirm) {
+                        inventoryService.confirmMatching(id, sku, 7);
+                    } else {
+                        inventoryService.cancelMatching(id, sku, 7);
+                    }
+                } catch (BusinessException lostRace) {
+                    assertThat(lostRace.errorCode()).isEqualTo(ErrorCode.CONFLICT);
+                }
+            });
+        }
+        race(settlements);
+
+        var winner = inventoryService.reservation(id).status();
+        assertThat(winner).isIn(ReservationStatus.CONFIRMED, ReservationStatus.RELEASED);
+        boolean sold = winner == ReservationStatus.CONFIRMED;
+        assertThat(inventoryService.reservation(other.requestId()).status()).isEqualTo(ReservationStatus.RESERVED);
+        var item = inventoryService.get(sku);
+        assertThat(item.reserved()).isEqualTo(4);
+        assertThat(item.sold()).isEqualTo(sold ? 7 : 0);
+        assertThat(item.available()).isEqualTo(sold ? 1 : 8);
+        assertThat(db.queryForList("""
+                SELECT event_type FROM outbox_event WHERE aggregate_id=? ORDER BY aggregate_version
+                """, String.class, id)).containsExactly(EventTypes.INVENTORY_RESERVED,
+                sold ? EventTypes.INVENTORY_CONFIRMED : EventTypes.INVENTORY_RELEASED);
+        assertBalanced(sku);
+        inventoryService.confirmMatching(other.requestId(), sku, 4);
+        assertThat(inventoryService.get(sku).sold()).isEqualTo(sold ? 11 : 4);
+        assertBalanced(sku);
+    }
+
+    @Test
+    void exhaustedStockRetriesRollBackBeforeTheCallerReplays() {
+        long sku = 9835;
+        String id = "stale-twice";
+        inventoryService.addStock("stale-seed", sku, 4);
+        inventoryService.initializeBuckets(sku, 2);
+        org.mockito.Mockito.doReturn(false, false).doCallRealMethod().when(inventoryRepository).reserveBucket(
+                org.mockito.ArgumentMatchers.eq(sku), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.eq(1));
+
+        assertThatThrownBy(() -> inventoryService.reserve(id, sku, 1)).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.errorCode()).isEqualTo(ErrorCode.SYSTEM_BUSY));
+        assertNoReservationEffects(sku, id);
+        assertThat(inventoryService.get(sku).available()).isEqualTo(4);
+        assertBalanced(sku);
+
+        assertThat(inventoryService.reserve(id, sku, 1).status()).isEqualTo(ReservationStatus.RESERVED);
+        assertThat(inventoryService.reserve(id, sku, 1).status()).isEqualTo(ReservationStatus.RESERVED);
+        assertThat(inventoryService.get(sku).available()).isEqualTo(3);
+        assertThat(db.queryForList("SELECT event_id FROM outbox_event WHERE aggregate_id=?", id)).hasSize(1);
+        assertBalanced(sku);
+    }
+
+    private void assertNoReservationEffects(long sku, String id) {
+        String key = IdempotencyKey.of("inventory", String.valueOf(sku), id, "reserve").storageKey();
+        assertThat(inventoryRepository.findReservation(id)).isEmpty();
+        assertThat(inventoryRepository.reservationAllocations(sku, id)).isEmpty();
+        assertThat(db.queryForList("SELECT status FROM idempotency_record WHERE idempotency_key=?", key)).isEmpty();
+        assertThat(db.queryForList("SELECT event_id FROM outbox_event WHERE aggregate_id=?", id)).isEmpty();
+        assertThat(db.queryForList("SELECT operation FROM inventory_stock_ledger WHERE request_id=?", id)).isEmpty();
+    }
+
+    @Test
+    void replayingSoldOutRequestsCannotClaimReleasedStock() throws Exception {
+        long sku = 9834;
+        inventoryService.addStock("burst-seed", sku, 16);
+        inventoryService.initializeBuckets(sku, 4);
+        executor = Executors.newFixedThreadPool(8);
+        var attempts = new ArrayList<Runnable>();
+        var held = new ConcurrentLinkedQueue<String>();
+        var rejected = new ConcurrentLinkedQueue<String>();
+        var busy = new ConcurrentLinkedQueue<String>();
+        for (int worker = 0; worker < 8; worker++) {
+            String prefix = "burst-" + worker + "-";
+            attempts.add(() -> {
+                for (int n = 0; n < 8; n++) {
+                    String id = prefix + n;
+                    try {
+                        var status = inventoryService.reserve(id, sku, 1).status();
+                        assertThat(status).isIn(ReservationStatus.RESERVED, ReservationStatus.REJECTED);
+                        (status == ReservationStatus.RESERVED ? held : rejected).add(id);
+                    } catch (BusinessException conflict) {
+                        assertThat(conflict.errorCode()).isEqualTo(ErrorCode.SYSTEM_BUSY);
+                        busy.add(id);
+                    }
+                }
+            });
+        }
+        race(attempts);
+        assertThat(held).hasSize(16);
+        assertThat(busy.size() + rejected.size()).isEqualTo(48);
+        for (String id : busy) {
+            assertNoReservationEffects(sku, id);
+            assertThat(inventoryService.reserve(id, sku, 1).status()).isEqualTo(ReservationStatus.REJECTED);
+            rejected.add(id);
+        }
+        assertThat(rejected).hasSize(48);
+        assertThat(inventoryService.get(sku).available()).isZero();
+        assertBalanced(sku);
+
+        inventoryService.cancelMatching(held.remove(), sku, 1);
+        for (String id : rejected) {
+            assertThat(inventoryService.reserve(id, sku, 1).status()).isEqualTo(ReservationStatus.REJECTED);
+        }
+        assertThat(reservationUnits(sku, "REJECTED")).isEqualTo(48);
+        assertThat(inventoryService.get(sku).available()).isOne();
+        assertThat(inventoryService.reserve("fresh-after-release", sku, 1).status())
+                .isEqualTo(ReservationStatus.RESERVED);
+        assertThat(reservationUnits(sku, "RESERVED")).isEqualTo(16);
+        assertThat(inventoryService.get(sku).available()).isZero();
+        assertBalanced(sku);
+    }
+
+    @Test
+    void competingSplitReservationsRetryFromAFreshSnapshotWithoutOverselling() throws Exception {
+        long sku = 9832;
+        inventoryService.addStock("split-race-seed", sku, 10);
+        inventoryService.initializeBuckets(sku, 2);
+        var sampled = new java.util.concurrent.CyclicBarrier(2);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            var result = call.callRealMethod();
+            if (reads.incrementAndGet() <= 2) {
+                sampled.await(10, TimeUnit.SECONDS);
+            }
+            return result;
+        }).when(inventoryRepository).findBuckets(sku);
+        executor = Executors.newFixedThreadPool(2);
+        race(List.of(() -> inventoryService.reserve("split-left", sku, 6),
+                () -> inventoryService.reserve("split-right", sku, 6)));
+        assertThat(reads.get()).isEqualTo(3);
+        var left = inventoryService.reservation("split-left");
+        var right = inventoryService.reservation("split-right");
+        assertThat(List.of(left.status(), right.status())).containsExactlyInAnyOrder(ReservationStatus.RESERVED,
+                ReservationStatus.REJECTED);
+        assertThat(inventoryService.get(sku).available()).isEqualTo(4);
+        assertThat(reservationUnits(sku, "RESERVED")).isEqualTo(6);
+        assertBalanced(sku);
+        var winner = left.split() ? left : right;
+        inventoryService.release(winner.requestId());
+        assertThat(inventoryService.buckets(sku)).extracting(InventoryBucket::available).containsExactly(5L, 5L);
+        assertBalanced(sku);
+    }
+
+    private void assertBalanced(long sku) {
+        var ledger = inventoryRepository.findStockLedger(sku, 32);
+        var item = inventoryService.get(sku);
+        assertThat(ledger.stream().mapToLong(InventoryStockLedger::totalDelta).sum()).isEqualTo(item.total());
+        assertThat(ledger.stream().mapToLong(InventoryStockLedger::reservedDelta).sum()).isEqualTo(item.reserved());
+        assertThat(ledger.stream().mapToLong(InventoryStockLedger::soldDelta).sum()).isEqualTo(item.sold());
+        for (var bucket : inventoryService.buckets(sku)) {
+            var stripe =
+                    ledger.stream().filter(row -> Integer.valueOf(bucket.bucketNo()).equals(row.bucketNo())).toList();
+            assertThat(stripe.stream().mapToLong(InventoryStockLedger::reservedDelta).sum())
+                    .isEqualTo(bucket.reserved());
+            assertThat(stripe.stream().mapToLong(InventoryStockLedger::soldDelta).sum()).isEqualTo(bucket.sold());
+            assertThat(bucket.available()).isNotNegative();
+        }
     }
 
     @Test
@@ -320,6 +551,11 @@ abstract class InventoryDatabaseContract {
             inventoryService.confirm(reserved.requestId());
             var view = inventoryService.get(sku);
             assertThat(List.of(view.total(), view.sold(), view.available())).containsExactly(12L, 3L, 9L);
+            var split = inventoryService.reserve("physical-split", sku, 9);
+            assertThat(split.split()).isTrue();
+            assertThat(inventoryService.get(sku).available()).isZero();
+            inventoryService.cancelMatching(split.requestId(), sku, 9);
+            assertThat(inventoryService.get(sku).available()).isEqualTo(9);
         }
         assertThat(inventoryService.get(sku).available()).isEqualTo(99);
         assertThat(db.queryForObject("SELECT SUM(sold) FROM inventory_bucket_17 WHERE sku_id=?", Long.class, sku))

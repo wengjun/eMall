@@ -1,0 +1,21 @@
+diff --git a/search/src/main/java/com/emall/search/api/SearchIndexOperationsController.java b/search/src/main/java/com/emall/search/api/SearchIndexOperationsController.java
+--- a/search/src/main/java/com/emall/search/api/SearchIndexOperationsController.java
++++ b/search/src/main/java/com/emall/search/api/SearchIndexOperationsController.java
+@@ -20,3 +20,5 @@
+ @Validated
++@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "emall.search.engine",
++        havingValue = "elasticsearch")
+ @RestController
+ @RequestMapping("/internal/operations/search-index")
+diff --git a/search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java b/search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java
+--- a/search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java
++++ b/search/src/main/java/com/emall/search/messaging/ProductEventConsumer.java
+@@ -66,6 +66,6 @@
+     private void indexProduct(OutboxEvent event) {
+         ProductChangedEventPayload payload = ProductChangedEventPayload.from(event);
+-        long version = event.aggregateVersion() > 0 ? event.aggregateVersion() : payload.updatedAt().toEpochMilli();
++        // Keep the JDBC baseline at zero. Epoch milliseconds would block the first sequenced update.
+         searchService.index(payload.skuId(), payload.title(), payload.category(), payload.price(),
+-                Set.of(payload.category()), payload.saleable(), version);
++                Set.of(payload.category()), payload.saleable(), event.aggregateVersion());
+         businessMetrics.increment(BusinessMetricNames.SEARCH_PRODUCT_EVENT_INDEXED, "event_type", event.eventType());

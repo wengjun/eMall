@@ -28,6 +28,8 @@ class ProductQuoteHttpIT {
     void bothProfilesServeOnlyCurrentOnSaleQuotes(String profile) throws Exception {
         try (var context = new AnnotationConfigWebApplicationContext()) {
             context.setServletContext(new MockServletContext());
+            org.springframework.test.context.support.TestPropertySourceUtils.addInlinedPropertiesToEnvironment(context,
+                    "emall.storage=memory");
             context.getEnvironment().setActiveProfiles(profile);
             context.register(Config.class);
             context.refresh();

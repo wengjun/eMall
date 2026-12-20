@@ -1,13 +1,15 @@
 package com.emall.product.repository;
 
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.product.domain.Product;
 import com.emall.product.domain.ProductStatus;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.IncorrectUpdateSemanticsDataAccessException;
 import org.springframework.stereotype.Repository;
 
 @Repository
@@ -20,18 +22,29 @@ public class MybatisPlusProductRepository implements ProductRepository {
     }
 
     @Override
-    public Product save(Product product) {
-        ProductEntity entity = toEntity(product);
-        try {
-            productMapper.insert(entity);
-        } catch (DuplicateKeyException ex) {
-            productMapper.update(null,
-                    new UpdateWrapper<ProductEntity>().set("title", entity.getTitle())
-                            .set("category", entity.getCategory()).set("price", entity.getPrice())
-                            .set("status", entity.getStatus()).set("updated_at", entity.getUpdatedAt())
-                            .eq("sku_id", entity.getSkuId()));
+    public Product insert(Product product) {
+        if (productMapper.insert(toEntity(product)) != 1) {
+            throw new IncorrectUpdateSemanticsDataAccessException("expected one inserted product");
         }
         return product;
+    }
+
+    @Override
+    public Optional<Product> update(long skuId, UnaryOperator<Product> change) {
+        var current = productMapper.selectOne(new QueryWrapper<ProductEntity>().eq("sku_id", skuId).last("FOR UPDATE"));
+        if (current == null) {
+            return Optional.empty();
+        }
+        var product = change.apply(toDomain(current));
+        var entity = toEntity(product);
+        int updated = productMapper.update(null,
+                new UpdateWrapper<ProductEntity>().set("title", entity.getTitle()).set("price", entity.getPrice())
+                        .set("status", entity.getStatus()).set("updated_at", entity.getUpdatedAt())
+                        .eq("sku_id", skuId));
+        if (updated != 1) {
+            throw new IncorrectUpdateSemanticsDataAccessException("expected one locked product");
+        }
+        return Optional.of(product);
     }
 
     @Override

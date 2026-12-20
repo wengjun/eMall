@@ -83,9 +83,9 @@ public class MybatisPlusPaymentRepository implements PaymentRepository {
         PaymentOrderEntity entity = toEntity(payment);
         return paymentOrderMapper.update(null,
                 new UpdateWrapper<PaymentOrderEntity>().set("channel_trade_no", entity.getChannelTradeNo())
-                        .set("status", entity.getStatus()).set("order_confirmed", entity.getOrderConfirmed())
-                        .set("updated_at", entity.getUpdatedAt()).eq("payment_id", paymentId)
-                        .eq("status", expectedStatus.name())) == 1;
+                        .set("status", entity.getStatus()).set("updated_at", entity.getUpdatedAt())
+                        .eq("payment_id", paymentId).eq("status", expectedStatus.name())
+                        .eq("order_confirmed", entity.getOrderConfirmed())) == 1;
     }
 
     @Override
