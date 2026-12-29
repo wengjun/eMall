@@ -78,6 +78,21 @@ public class VirtualShardMigrationController {
                 request.expectedVersion(), request.operator()));
     }
 
+    @PostMapping("/{namespace}/{virtualShard}/audit-slice")
+    public ApiResponse<ShardSliceAudit> auditSlice(@PathVariable String namespace, @PathVariable int virtualShard,
+            @RequestParam long expectedVersion, @RequestHeader("X-Internal-Token") String token) {
+        authorize(token);
+        return ApiResponse.ok(service.auditSlice(namespace, virtualShard, expectedVersion));
+    }
+
+    @PostMapping("/{namespace}/{virtualShard}/evidence")
+    public ApiResponse<VirtualShardMigrationEvidence> collect(@PathVariable String namespace,
+            @PathVariable int virtualShard, @RequestParam long expectedVersion,
+            @RequestHeader("X-Internal-Token") String token) {
+        authorize(token);
+        return ApiResponse.ok(service.collect(namespace, virtualShard, expectedVersion));
+    }
+
     @PostMapping("/{namespace}/{virtualShard}/advance")
     public ApiResponse<VirtualShardPlacement> advance(@PathVariable String namespace, @PathVariable int virtualShard,
             @RequestHeader("X-Internal-Token") String token, @RequestBody AdvanceMigrationRequest request) {

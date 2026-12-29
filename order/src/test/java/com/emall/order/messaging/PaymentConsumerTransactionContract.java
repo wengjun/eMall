@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -26,6 +27,7 @@ import com.emall.common.id.SnowflakeIdGenerator;
 import com.emall.common.idempotency.IdempotencyService;
 import com.emall.common.idempotency.InMemoryIdempotencyRepository;
 import com.emall.common.messaging.AggregateVersionRecordMapper;
+import com.emall.common.messaging.MessageReceiptKey;
 import com.emall.common.messaging.MybatisPlusAggregateVersionGuard;
 import com.emall.common.messaging.MybatisPlusProcessedMessageRepositorySupport;
 import com.emall.common.messaging.ProcessedMessageRecordMapper;
@@ -155,7 +157,7 @@ abstract class PaymentConsumerTransactionContract {
             call.callRealMethod();
             hook.run();
             return null;
-        }).when(processed).markProcessed(anyString());
+        }).when(processed).markProcessed(any(MessageReceiptKey.class));
         consumer(service).onPaymentEvent(payload);
     }
 
@@ -327,18 +329,21 @@ abstract class PaymentConsumerTransactionContract {
                 throw new IllegalStateException("receipt persistence failed");
             }
             return null;
-        }).when(processed).markProcessed(anyString());
+        }).when(processed).markProcessed(any(MessageReceiptKey.class));
 
         assertThatThrownBy(() -> consumer(service).onPaymentEvent(message()))
                 .hasMessageContaining("receipt persistence failed");
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.CREATED);
         assertThat(messageStatus()).isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("SELECT shard_owner FROM processed_message", Long.class)).isEqualTo(USER_ID);
         assertThat(count("consumed_aggregate_version")).isZero();
         verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
 
         consumer(newService()).onPaymentEvent(message());
         assertThat(messageStatus()).isEqualTo("PROCESSED");
         assertThat(count("consumed_aggregate_version")).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT shard_owner FROM consumed_aggregate_version", Long.class))
+                .isEqualTo(USER_ID);
         runRecovery(newService());
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PAID);
     }
@@ -484,7 +489,7 @@ abstract class PaymentConsumerTransactionContract {
 
     private PaymentEventConsumer consumer(OrderService target) {
         ShardRouteIndex routes = mock(ShardRouteIndex.class);
-        when(routes.ownerBeforeMutation("order-id", ORDER_ID)).thenAnswer(call -> {
+        when(routes.ownerBeforeMutation(eq("order-id"), eq(Long.toString(ORDER_ID)), any())).thenAnswer(call -> {
             assertOutsideTransaction();
             return USER_ID;
         });
@@ -504,6 +509,23 @@ abstract class PaymentConsumerTransactionContract {
     }
 
     @Test
+    void localRestartReplaysTheOriginalReceiptWithoutRebindingTheOrder() throws Exception {
+        var warm = ShardRouteIndex.local();
+        warm.bindUnique("order-id", Long.toString(ORDER_ID), USER_ID);
+        String event = message();
+        consumer(newService(warm), warm).onPaymentEvent(event);
+
+        var cold = ShardRouteIndex.local();
+        consumer(newService(cold), cold).onPaymentEvent(event);
+
+        assertThat(jdbc.queryForObject("SELECT shard_owner FROM processed_message", Long.class)).isEqualTo(USER_ID);
+        assertThat(jdbc.queryForObject("SELECT shard_owner FROM consumed_aggregate_version", Long.class))
+                .isEqualTo(USER_ID);
+        assertThat(count("order_payment_confirmation")).isOne();
+        verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
     void cachedOrderHintCannotAuthorizeMutationsOrAcknowledgePayment() throws Exception {
         var routes = com.emall.testsupport.StaleRouteHint.withCachedOwner(USER_ID + 1);
         var ordersWithHint = newService(routes);
@@ -513,6 +535,7 @@ abstract class PaymentConsumerTransactionContract {
         var command = new com.emall.common.rpc.OrderPaymentConfirmationCommand(ORDER_ID, 989L, new BigDecimal("99.00"),
                 "CNY", "route-proof");
         assertThat(routes.resolveRequired("order-id", Long.toString(ORDER_ID), ORDER_ID)).isEqualTo(USER_ID + 1);
+        assertThatThrownBy(() -> ordersWithHint.get(ORDER_ID)).hasMessageContaining("global shard route");
         for (var mutation : List.<ThrowingCallable>of(() -> listener.onPaymentEvent(message()),
                 () -> rpc.confirm(command), () -> ordersWithHint.paymentSnapshot(ORDER_ID),
                 () -> ordersWithHint.pay(ORDER_ID), () -> ordersWithHint.cancel(ORDER_ID),
@@ -527,6 +550,7 @@ abstract class PaymentConsumerTransactionContract {
         }
         verify(inventory, never()).confirm(anyString(), anyLong(), anyInt());
         routes.bindUnique("order-id", Long.toString(ORDER_ID), USER_ID);
+        assertThat(ordersWithHint.get(ORDER_ID).userId()).isEqualTo(USER_ID);
         listener.onPaymentEvent(message());
         listener.onPaymentEvent(message());
         assertThat(currentOrder().status()).isEqualTo(OrderStatus.PENDING_RETRY);

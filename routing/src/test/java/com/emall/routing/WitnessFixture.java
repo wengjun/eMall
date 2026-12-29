@@ -21,10 +21,14 @@ final class WitnessFixture {
     }
 
     static void initialize(String url, String user, String password, String... namespaces) {
+        initialize(url, user, password, layout(), namespaces);
+    }
+
+    static void initialize(String url, String user, String password, com.emall.common.sharding.ShardBaseLayout layout,
+            String... namespaces) {
         var db = new DriverManagerDataSource(url, user, password);
         new ResourceDatabasePopulator(new ClassPathResource("shard-witness-schema.sql")).execute(db);
         var jdbc = new JdbcTemplate(db);
-        var layout = layout();
         String definition;
         try {
             definition = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(layout);
@@ -32,7 +36,7 @@ final class WitnessFixture {
             throw new IllegalStateException(ex);
         }
         for (String ns : namespaces) {
-            jdbc.update("INSERT INTO shard_witness_namespace VALUES (?,4096)", ns);
+            jdbc.update("INSERT INTO shard_witness_namespace VALUES (?,?)", ns, layout.virtualShardCount());
             jdbc.update(
                     "INSERT INTO shard_witness_layout(namespace,layout_sha256,layout_json,inventory_sha256,"
                             + "enrollment_kind) VALUES (?,?,?,?,?)",

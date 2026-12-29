@@ -15,6 +15,7 @@ import com.emall.common.idempotency.InMemoryIdempotencyRepository;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.common.outbox.OutboxRepository;
 import com.emall.common.messaging.AggregateVersionRecordMapper;
+import com.emall.common.messaging.MessageReceiptKey;
 import com.emall.common.messaging.MybatisPlusAggregateVersionGuard;
 import com.emall.common.messaging.MybatisPlusProcessedMessageRepositorySupport;
 import com.emall.common.messaging.ProcessedMessageRecordMapper;
@@ -156,7 +157,7 @@ abstract class InventoryRouteTransactionContract {
                 throw new IllegalStateException("receipt failure");
             }
             return null;
-        }).when(inbox).markProcessed(org.mockito.ArgumentMatchers.anyString());
+        }).when(inbox).markProcessed(any(MessageReceiptKey.class));
         var consumer = new OrderFailureEventConsumer(json, service, BusinessMetrics.noop(), inbox, 3,
                 new DataSourceTransactionManager(db), ShardRoutingOperations.noop(), OwnershipGuard.noop(),
                 new MybatisPlusAggregateVersionGuard(session.getMapper(AggregateVersionRecordMapper.class)));
@@ -178,6 +179,8 @@ abstract class InventoryRouteTransactionContract {
         assertThat(
                 sql.queryForObject("SELECT status FROM processed_message WHERE message_id=?", String.class, wrongEvent))
                 .isEqualTo("FAILED");
+        assertThat(sql.queryForObject("SELECT shard_owner FROM processed_message WHERE message_id=?", Long.class,
+                wrongEvent)).isEqualTo(sku);
         assertThatThrownBy(() -> consumer.onOrderEvent(message)).hasMessageContaining("receipt failure");
         assertThat(service.get(sku).reserved()).isEqualTo(3);
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM consumed_aggregate_version WHERE aggregate_id=?",
@@ -193,6 +196,10 @@ abstract class InventoryRouteTransactionContract {
                 Long.class, key)).isEqualTo(buckets == 0 ? 1L : 2L);
         assertThat(sql.queryForObject("SELECT status FROM processed_message WHERE message_id=?", String.class,
                 event.eventId())).isEqualTo("PROCESSED");
+        assertThat(sql.queryForObject("SELECT shard_owner FROM processed_message WHERE message_id=?", Long.class,
+                event.eventId())).isEqualTo(sku);
+        assertThat(sql.queryForObject("SELECT shard_owner FROM consumed_aggregate_version WHERE aggregate_id=?",
+                Long.class, Long.toString(order))).isEqualTo(sku);
     }
 
     @Test

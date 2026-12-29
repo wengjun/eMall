@@ -50,12 +50,11 @@ class InventoryRollingUpgradeIT {
         assertThat(System.getProperty("emall.inventory.bridge-jar")).as("inventory compatibility release").isNotBlank();
         var bridge = Path.of(System.getProperty("emall.inventory.bridge-jar"));
         var newJar = Path.of(System.getProperty("emall.inventory.current-jar", "target/inventory-0.1.0-SNAPSHOT.jar"));
-        assertThat(
-                Arrays.equals(PackagedInventoryNode.guardBytecode(oldJar), PackagedInventoryNode.guardBytecode(newJar)))
-                .as("roll two different consumer guard implementations").isFalse();
-        assertThat(PackagedInventoryNode.guardBytecode(bridge))
-                .as("the bridge must fence late unsequenced events before the mixed rollout")
-                .isEqualTo(PackagedInventoryNode.guardBytecode(newJar));
+        var legacyGuard = PackagedInventoryNode.guardBytecode(oldJar);
+        assertThat(Arrays.equals(legacyGuard, PackagedInventoryNode.guardBytecode(bridge)))
+                .as("the bridge must not run the unprotected legacy guard").isFalse();
+        assertThat(Arrays.equals(legacyGuard, PackagedInventoryNode.guardBytecode(newJar)))
+                .as("the current consumer must not run the unprotected legacy guard").isFalse();
         try (var previous = new java.util.zip.ZipFile(bridge.toFile());
                 var current = new java.util.zip.ZipFile(newJar.toFile())) {
             var entry = "BOOT-INF/classes/com/emall/inventory/messaging/OrderFailureEventConsumer.class";
@@ -107,6 +106,15 @@ class InventoryRollingUpgradeIT {
                         send(producer, p, unsafe, 3);
                         awaitOffset(admin, p, 4, old, next);
                         verifyDeadLetter(broker, p, 0, unsafe);
+                        // Both releases must fence late legacy events, but only the current one records
+                        // the SKU.
+                        Long expectedOwner = p == moved ? null : 931L;
+                        assertThat(sql.queryForObject("""
+                                SELECT shard_owner FROM consumed_aggregate_version
+                                WHERE aggregate_id=? AND aggregate_version=8 AND event_id=?
+                                """, Long.class, key(p), "cut" + p)).isEqualTo(expectedOwner);
+                        assertThat(receiptOwner(sql, "cut" + p)).isEqualTo(expectedOwner);
+                        assertThat(receiptOwner(sql, "old" + p)).isNull();
                     }
                     assertThat(owners(admin)).isEqualTo(assignments);
                     assertThat(reserved(sql)).isEqualTo(2);
@@ -119,17 +127,24 @@ class InventoryRollingUpgradeIT {
                     awaitOffset(admin, moved, 7, next);
                     verifyDeadLetter(broker, moved, 1, late);
                     assertThat(reserved(sql)).isOne();
+                    assertThat(receiptOwner(sql, "after")).isEqualTo(931L);
+                    assertThat(sql.queryForObject("""
+                            SELECT shard_owner FROM consumed_aggregate_version
+                            WHERE aggregate_id=? AND aggregate_version=9 AND event_id='after'
+                            """, Long.class, key(moved))).isNull();
                     assertThat(sql.queryForObject("SELECT status FROM inventory_reservation WHERE request_id='held'",
                             String.class)).isEqualTo("RESERVED");
                     assertThat(sql.queryForObject("""
                             SELECT COUNT(*) FROM inventory_stock_ledger WHERE sku_id=931 AND operation='STOCK_RELEASED'
                             """, Integer.class)).isEqualTo(5);
-                    assertThat(sql.queryForObject(
-                            "SELECT aggregate_version FROM consumed_aggregate_version WHERE aggregate_id=?", Long.class,
-                            key(moved))).isEqualTo(9);
                 }
             }
         }
+    }
+
+    private Long receiptOwner(JdbcTemplate sql, String id) {
+        return sql.queryForObject("SELECT shard_owner FROM processed_message WHERE message_id=? AND status='PROCESSED'",
+                Long.class, id);
     }
 
     private int reserved(JdbcTemplate sql) {

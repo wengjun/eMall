@@ -40,6 +40,8 @@ class VirtualShardMigrationPersistenceTest {
     private VirtualShardMigrationService service;
     @Autowired
     private VirtualShardMigrationAuditMapper auditMapper;
+    @org.springframework.boot.test.mock.mockito.MockBean
+    private MySqlShardSwitchVerifier verifier;
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -71,6 +73,13 @@ class VirtualShardMigrationPersistenceTest {
         assertThatThrownBy(() -> service.advance(ns, 42, fenced.mappingVersion(), ShardMigrationState.OBSERVING, null,
                 "capacity-controller")).hasMessageContaining("post-fence evidence");
         var proof = compare(fenced, oldDb, newDb);
+        org.mockito.Mockito.when(verifier.collect(org.mockito.ArgumentMatchers.eq(fenced),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList()))
+                .thenAnswer(call -> compare(fenced, oldDb, newDb));
+        var wrong = new VirtualShardMigrationEvidence("other-cursor", 1L, 1L, "other", "other", 0L, proof.fence());
+        assertThatThrownBy(
+                () -> service.advance(ns, 42, fenced.mappingVersion(), ShardMigrationState.OBSERVING, wrong, "ops"))
+                .hasMessageContaining("current database snapshot");
         var id = fenced.migrationId();
         assertThat(id).isNotBlank();
         for (var invalid : java.util.List.of(
@@ -93,6 +102,9 @@ class VirtualShardMigrationPersistenceTest {
         if (rollback) {
             newDb.update("INSERT INTO orders VALUES (101)");
             var freeze = service.rollback(ns, 42, observing.mappingVersion(), null, "ops");
+            org.mockito.Mockito.when(verifier.collect(org.mockito.ArgumentMatchers.eq(freeze),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList()))
+                    .thenAnswer(call -> compare(freeze, newDb, oldDb));
             assertThatThrownBy(freeze::requireWriteAllowed).isInstanceOf(ShardWriteFencedException.class);
             Thread.sleep(10);
             assertThatThrownBy(() -> service.rollback(ns, 42, freeze.mappingVersion(), proof, "ops"))
@@ -146,6 +158,31 @@ class VirtualShardMigrationPersistenceTest {
                 (long) targetRows.size(), sourceRows.toString(), targetRows.toString(), 0L,
                 new VirtualShardMigrationEvidence.Fence(frozen.migrationId(), frozen.mappingVersion(), Instant.now(),
                         true));
+    }
+
+    @Test
+    void matchingOperatorClaimsCannotReplaceAnIndependentDatabaseCheck() throws Exception {
+        var source = WitnessFixture.layout().placement(13);
+        var target = placement("emall_order_09", 9, "cell-b", "orders_13");
+        var preparing = service.start("order", 13, source, target, 1L, "operator");
+        var copying =
+                service.advance("order", 13, preparing.mappingVersion(), ShardMigrationState.COPYING, null, "operator");
+        var catching = service.advance("order", 13, copying.mappingVersion(), ShardMigrationState.CATCHING_UP,
+                evidence("claimed", 1L, 1L, "same", "same", 0L), "operator");
+        var verified = service.advance("order", 13, catching.mappingVersion(), ShardMigrationState.VERIFYING, null,
+                "operator");
+        var prefix = "a".repeat(128);
+        assertThatThrownBy(
+                () -> service.advance("order", 13, verified.mappingVersion(), ShardMigrationState.CUTOVER_PENDING,
+                        evidence(null, null, null, prefix + "1", prefix + "2", 0L), "operator"))
+                .hasMessageContaining("storage limit");
+        var frozen = service.advance("order", 13, verified.mappingVersion(), ShardMigrationState.CUTOVER_PENDING, null,
+                "operator");
+        Thread.sleep(10);
+        var claims = compare(frozen, dataShard(), dataShard());
+        assertThatThrownBy(() -> service.advance("order", 13, frozen.mappingVersion(), ShardMigrationState.OBSERVING,
+                claims, "operator")).isInstanceOf(BusinessException.class);
+        assertThat(service.resolve("order", 13)).contains(frozen);
     }
 
     @Test

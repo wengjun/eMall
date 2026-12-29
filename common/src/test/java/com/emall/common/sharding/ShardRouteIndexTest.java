@@ -23,6 +23,47 @@ class ShardRouteIndexTest {
     private final ShardRouteIndex routeIndex = ShardRouteIndex.local();
 
     @Test
+    void delayedCommittedPublicationNeverShortensOrReassignsAnExistingBinding() {
+        var now = java.time.Instant.parse("2026-07-01T00:00:00Z");
+        var clock = Clock.fixed(now, java.time.ZoneOffset.UTC);
+        var directory = new InMemoryShardRouteDirectory(clock);
+        var index = new ShardRouteIndex(null, true, directory, new ShardRouteDirectoryProperties(), clock);
+        String ns = "order-request";
+        String hash = ShardRouteIndex.lookupHash("request");
+        index.publishCommittedUnique(ns, "request", 11, now.minus(Duration.ofDays(31)));
+        assertThat(directory.resolve(ns, hash)).isEmpty();
+        index.publishCommittedUnique(ns, "request", 11, now.minus(Duration.ofDays(10)));
+        var bound = directory.resolve(ns, hash).orElseThrow();
+        assertThat(bound.expiresAt()).isEqualTo(now.plus(Duration.ofDays(20)));
+        index.publishCommittedUnique(ns, "request", 11, now.minus(Duration.ofDays(20)));
+        assertThat(directory.resolve(ns, hash)).contains(bound);
+        assertThatThrownBy(() -> index.publishCommittedUnique(ns, "request", 12, now))
+                .hasMessageContaining("another entity");
+        index.publishCommittedUnique(ns, "request", 11, now);
+        assertThat(directory.resolve(ns, hash).orElseThrow().expiresAt()).isEqualTo(now.plus(Duration.ofDays(30)));
+        var permanent = directory.bind(ns, hash, 11, null, true);
+        index.publishCommittedUnique(ns, "request", 11, now);
+        assertThat(directory.resolve(ns, hash)).contains(permanent);
+    }
+
+    @Test
+    void liveWritesNeverShortenAnExistingRouteOrMigrateAPermanentOwner() {
+        var clock = Clock.fixed(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC);
+        var directory = new InMemoryShardRouteDirectory(clock);
+        var index = new ShardRouteIndex(null, true, directory, new ShardRouteDirectoryProperties(), clock);
+        String namespace = "payment-request";
+        String hash = ShardRouteIndex.lookupHash("request");
+        var original = directory.bind(namespace, hash, 7, clock.instant().plus(Duration.ofDays(60)), true);
+        index.claimRetainedOwner(namespace, "request", 7);
+        index.publishActiveCommittedUnique(namespace, "request", 7, clock.instant().minus(Duration.ofDays(1)));
+        assertThat(directory.resolve(namespace, hash)).contains(original);
+        var legacy = directory.bind(namespace, hash, 7, null, true);
+        assertThatThrownBy(() -> index.claimRetainedOwner(namespace, "request", 7))
+                .hasMessageContaining("did not confirm");
+        assertThat(directory.resolve(namespace, hash)).contains(legacy);
+    }
+
+    @Test
     void overduePaymentWorkCannotSilentlySkipPublicationOrRenewFromRetryTime() {
         var clock = java.time.Clock.fixed(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC);
         var directory = new InMemoryShardRouteDirectory(clock);
@@ -61,8 +102,7 @@ class ShardRouteIndexTest {
         var index = new ShardRouteIndex(null, true, directory, properties, clock);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> index.claimRetainedOwner("unknown", "key", 8))
                 .isInstanceOf(IllegalStateException.class);
-        when(directory.bind(any(), any(), org.mockito.ArgumentMatchers.eq(8L), any(),
-                org.mockito.ArgumentMatchers.eq(true)))
+        when(directory.publish(any(), any(), org.mockito.ArgumentMatchers.eq(8L), any()))
                 .thenAnswer(call -> new ShardRouteRecord(call.getArgument(0), call.getArgument(1), 8L, 1,
                         clock.instant().plusSeconds(30), clock.instant(), clock.instant()));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> index.claimRetainedOwner("payment-request", "key", 8))
@@ -212,6 +252,7 @@ class ShardRouteIndexTest {
         index.bindUnique("order-id", "1001", 2001L);
         index.bindUnique("order-id", "1002", 2002L);
 
+        when(values.setIfAbsent(any(), any(), any(Duration.class))).thenReturn(true);
         assertThat(index.rebuildCache()).isEqualTo(2);
     }
 
@@ -228,7 +269,57 @@ class ShardRouteIndexTest {
                 org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.any(Duration.class));
         assertThat(index.resolveRequired("order-id", "123", -1)).isEqualTo(12);
+        when(values.setIfAbsent(any(), any(), any(Duration.class)))
+                .thenThrow(new IllegalStateException("cache offline"));
         assertThatThrownBy(index::rebuildCache).hasRootCauseMessage("cache offline");
+    }
+
+    @Test
+    void rechecksOnlyInvalidHintsAndNeverScansForAnOwner() {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        when(values.get(any())).thenReturn("71", "72", "73", "71", "71");
+        var directory = org.mockito.Mockito.spy(new InMemoryShardRouteDirectory());
+        var index = new ShardRouteIndex(redis, true, directory, new ShardRouteDirectoryProperties(), Clock.systemUTC());
+        index.bindUnique("order-id", "5", 71);
+        var reads = new java.util.ArrayList<Long>();
+        java.util.function.LongFunction<java.util.Optional<Long>> query = key -> {
+            reads.add(key);
+            return key == 72 ? java.util.Optional.empty() : java.util.Optional.of(71L);
+        };
+        assertThat(index.readById("order-id", 5, query, Long::longValue)).contains(71L);
+        org.mockito.Mockito.verify(directory, org.mockito.Mockito.never()).resolve(any(), any());
+        assertThat(index.readById("order-id", 5, query, Long::longValue)).contains(71L);
+        assertThat(index.readById("order-id", 5, query, Long::longValue)).contains(71L);
+        assertThatThrownBy(() -> index.readById("order-id", 5, key -> {
+            throw new IllegalStateException("storage offline");
+        }, Long::longValue)).hasMessage("storage offline");
+        assertThatThrownBy(() -> index.readById("order-id", 5, key -> java.util.Optional.of(81L), Long::longValue))
+                .hasMessageContaining("row owner");
+        assertThat(reads).containsExactly(71L, 72L, 71L, 73L, 71L);
+        org.mockito.Mockito.verify(directory, org.mockito.Mockito.times(3)).resolve("order-id",
+                ShardRouteIndex.lookupHash("5"));
+        org.mockito.Mockito.verify(directory, org.mockito.Mockito.never()).scan(any(),
+                org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void anOlderRebuildCannotOverwriteALiveRouteOrClaimAnUnacknowledgedWrite() {
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        var directory = new InMemoryShardRouteDirectory();
+        var index = new ShardRouteIndex(redis, true, directory, new ShardRouteDirectoryProperties(), Clock.systemUTC());
+        directory.bind("order-id", ShardRouteIndex.lookupHash("1"), 71, null, true);
+        when(values.setIfAbsent(any(), any(), any(Duration.class))).thenReturn(false).thenReturn(null);
+        var result = index.rebuildCache(null, 1);
+        assertThat(result.rebuilt()).isZero();
+        assertThat(result.complete()).isTrue();
+        org.mockito.Mockito.verify(values, org.mockito.Mockito.never()).set(any(), any(), any(Duration.class));
+        assertThatThrownBy(index::rebuildCache).hasRootCauseMessage("cache did not acknowledge the rebuild");
     }
 
     @Test
@@ -274,6 +365,7 @@ class ShardRouteIndexTest {
         index.bindUnique("order-id", "1002", 2002L);
         index.bindUnique("order-id", "1003", 2003L);
 
+        when(values.setIfAbsent(any(), any(), any(Duration.class))).thenReturn(true);
         ShardRouteCacheRebuildResult first = index.rebuildCache(null, 2);
         ShardRouteCacheRebuildResult second = index.rebuildCache(first.nextCursor(), 2);
 

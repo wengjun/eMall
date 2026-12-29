@@ -23,17 +23,19 @@ class RedisWorkerIdLeaseIT {
         try {
             StringRedisTemplate redis = new StringRedisTemplate(connectionFactory);
             redis.afterPropertiesSet();
+            assertThat(redis.hasKey("emall:id:worker:77")).isFalse();
             SnowflakeIdProperties properties = properties(77L);
-            RedisWorkerIdLease first = new RedisWorkerIdLease(redis, "pod-a", properties);
+            WorkerWindowAuthority authority = window -> true;
+            RedisWorkerIdLease first = new RedisWorkerIdLease(redis, authority, properties);
 
-            assertThatThrownBy(() -> new RedisWorkerIdLease(redis, "pod-b", properties))
+            assertThatThrownBy(() -> new RedisWorkerIdLease(redis, authority, properties))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("already leased");
             first.close();
-            assertThatThrownBy(() -> new RedisWorkerIdLease(redis, "pod-c", properties))
+            assertThatThrownBy(() -> new RedisWorkerIdLease(redis, authority, properties))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("already leased");
 
             Thread.sleep(properties.getLeaseTtl().plusMillis(300).toMillis());
-            try (RedisWorkerIdLease replacement = new RedisWorkerIdLease(redis, "pod-d", properties)) {
+            try (RedisWorkerIdLease replacement = new RedisWorkerIdLease(redis, authority, properties)) {
                 assertThat(replacement.workerId()).isEqualTo(77L);
                 new SnowflakeIdGenerator(replacement, 5L).nextId();
             }

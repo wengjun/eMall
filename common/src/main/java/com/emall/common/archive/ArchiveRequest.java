@@ -5,11 +5,9 @@ import java.time.LocalDate;
 public record ArchiveRequest(String sourceTable, String archiveTable, int shardId, LocalDate cutoffDate,
         int batchSize) {
     public ArchiveRequest {
-        if (sourceTable == null || sourceTable.isBlank()) {
-            throw new IllegalArgumentException("sourceTable must not be blank");
-        }
-        if (archiveTable == null || archiveTable.isBlank()) {
-            throw new IllegalArgumentException("archiveTable must not be blank");
+        if (sourceTable == null || !ArchiveSqlProvider.supports(sourceTable)
+                || !(sourceTable + "_archive").equals(archiveTable)) {
+            throw new IllegalArgumentException("unsupported archive table pair");
         }
         if (shardId < 0) {
             throw new IllegalArgumentException("shardId must not be negative");

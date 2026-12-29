@@ -31,6 +31,18 @@ class MybatisPlusAggregateVersionGuardTest {
     }
 
     @Test
+    void validatesTheOwnerBeforeRejectingStaleOrAdvancingNewVersions() {
+        var baseline = record(5);
+        baseline.setShardOwner(11L);
+        when(mapper.selectById("consumer-a:Order:1001")).thenReturn(baseline);
+        for (long version : new long[]{4, 5, 6, 7}) {
+            var key = new MessageReceiptKey("mismatch", 10L);
+            assertThatThrownBy(() -> guard.withClaim("consumer-a", event(key.messageId(), version), key,
+                    java.util.function.Function.identity())).isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        }
+    }
+
+    @Test
     void shouldAdvanceOnlyToTheNextVersion() {
         when(mapper.selectById("consumer-a:Order:1001")).thenReturn(record(5));
         when(mapper.update(nullable(AggregateVersionRecord.class), any())).thenReturn(1);

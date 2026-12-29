@@ -58,23 +58,191 @@ Flyway 脚本与物理分表 DDL 的 MySQL 会话均限制元数据锁及 InnoDB
 各服务峰值之和不得超过 `sharedBudget × (100 - headroomPercent) / 100`。此值不是数据库容量实测值；
 预留迁移、运维以及仍在排空的 Pod 所需连接，并在滚动升级和数据库重连时采集实际峰值。
 
-虚拟分片切换期间，操作方先读取当前映射的 `migrationId`、`mappingVersion` 和 UTC `cutoverNotBefore`。
-进入 `CUTOVER_PENDING` 或 `ROLLBACK_PENDING` 后，等待该时间点，确认所有写入方（包括后台任务）已冻结且在途事务已结束，
-再取得当前主库的复制游标，等目标应用到该游标，按同一快照和稳定顺序校验业务行数与内容摘要。提交的证据结构如下
-（值仅示意，必须替换成当次采集结果）：
+### 虚拟分片切换
 
-```json
-{"copyCursor":"binlog-file:position","sourceRowCount":375,"targetRowCount":375,
- "sourceChecksum":"digest","targetChecksum":"digest","cdcLag":0,
- "fence":{"migrationId":"current-migration-id","mappingVersion":6,"sampledAt":"2026-07-15T10:00:02Z","writesDrained":true}}
-```
+默认只放行**独占 MySQL 实例的单个虚拟分片**。源、目标必须为不同实例，采用同名库表、一条默认通道、GTID 自动定位复制。
+共享库须另行批准[双向切换演练](#共享库双向切换)。两种模式不得混用；控制面不自行搭建复制或开放业务写入。
 
-把该对象作为 `advance` 或 `rollback` 请求的 `evidence` 字段，`expectedVersion` 也取当前冻结版本。
-回切时以**新主库为源**重新取证，不得复用正向结果。旧客户端不传证据将被拒绝并保持冻结；应先升级操作端，
-统一控制面与采集器时钟。切主前撤销迁移不需要反向复制。控制面只校验证据，不负责执行 CDC、停止写入或证明采集器可信。
+在 routing 的外部 Spring 配置中为两端分别提供 `emall.routing.switch-check.endpoints` 列表项，不把口令写入仓库。
+每项包含 `namespace`、`virtual-shard`、`server-uuid`、`host`、`port`、`schema`、`username`、`password` 和
+`placement`（`database-name`、`database-index`、`region-id`、`cell-id`、`physical-tables` 逻辑表到物理表的映射）。
+`placement` 必须与目录完全相同，`schema` 是直连实例上的实际库名。非回环连接须校验证书与主机名。
+独占库切换要求核验账号直接拥有该业务库的库级 SELECT、`performance_schema.data_locks` 的 SELECT 和全局 REPLICATION CLIENT。
+仅授权部分表会使 MySQL 元数据缺项，不予放行。核对范围是整个业务库，不只检查路由清单：包括库存流水、事件序列、
+幂等记录等附属表。两端表名集合须相同，扫描前后不得变化；每库最多 4,096 张带主键的 InnoDB 基表，不接受视图。
+启用 Performance Schema；业务表使用 InnoDB 和主键。每个 routing 进程同时只执行一轮，扫描时间预算 30 秒，
+每端所有业务表合计默认最多 100000 行（`emall.routing.switch-check.max-rows`，上限 1000000），超限不放行。
+每段默认读取 2048 条新记录（`emall.routing.switch-check.segment-rows`，范围 1 至 8192）。按主键顺序续读，
+每次额外复核上一段最后一条主键，不重复计数。两端按列比较原始字节，任何差异、边界缺失或超时都会拒绝切换。
+缩小分段不会重置时间或行数预算。重试时重新采集整份证据，不拼接不同冻结时刻的结果。
+
+1. 预先核对独占关系、复制方向、端点配置和维护窗口。进入 `CUTOVER_PENDING` 或 `ROLLBACK_PENDING` 后，
+   等到 UTC `cutoverNotBefore`，排空所有写入方（含后台任务），两端保持 `super_read_only=ON`。
+2. 在目标等待执行完源库的完整 GTID 集合，停止复制但保留通道元数据。源库不能有上游。
+   取冻结版本 `v`，带内部令牌调用 `POST /internal/virtual-shards/{namespace}/{virtualShard}/evidence?expectedVersion=v`。
+   服务核对实例、写锁、双向 GTID 包含关系，比较建表定义并计算已核对数据的摘要，扫描后重新检查冻结状态和位点。
+   `SHOW CREATE TABLE` 的差异（包括索引、约束、表选项和自增位置）也会阻止切换。先核实原因，不要忽略差异强行放行。
+3. 将响应的 `data` 原样作为 `evidence`，连同 `expectedVersion=v`、`operator` 提交给 `advance`（`targetState=OBSERVING`）
+   或第二次 `rollback`。服务会独立复采，缺证据、前后不一致或无法核验均拒绝。游标是两端 UUID 和 GTID 集合摘要，不可代替原始 GTID 日志。
+4. 持续保持两端只读直到确认目录、见证和业务路由均指向新主。解除新主原有复制关系后只开放新主写入，
+   原主保持只读并建立反向复制。回切时以新主为源，重新冻结和采集。切主前撤销迁移不需要反向复制。
+   若请求超时或目录与见证不一致，不得猜测胜出方或解除冻结，应先按见证恢复流程核对。
 
 任务租约升级应先排空旧版调度器。新版每次领取都会生成不同令牌，使用数据库时钟续租；
 失去租约时只能阻止后续工作，不能撤回已发出的请求，外部副作用仍需业务幂等或条件更新。
+
+### 共享表迁移预检
+
+仅在迁移进行中，带内部令牌调用 `POST /internal/virtual-shards/{namespace}/{virtualShard}/audit-slice?expectedVersion=v`。
+端点配置沿用[分片切换](#虚拟分片切换)的审批列表。每端按主键分段读取，扫描预算包含不属于本分片的行。
+每个路由实例同时只接受一次预检或切换核验。响应里的 `scannedRows` 为实际核对的行数，`routedTables` 是该分片
+按逻辑表统计的行数和摘要。其他分片的数据可不同，两端总行数也可不同。
+
+归属按见证布局的哈希算法与虚拟分片数计算，不能按 `shard_id` 或物理表号推断。商品、库存用 SKU，订单用用户 ID，
+支付用订单 ID。商品事件取聚合 ID，订单事件取载荷中的用户 ID；订单确认和支付对账记录需回查同一物理库的父记录。
+除了见证中的路由表，预检、触发器和复制还必须覆盖下列同库固定表。无需改客户端布局或把附属表注册为分表。
+审批账号须能读取这些表。缺表、表名重叠、归属缺失或不合法、版本变化、超出预算均中止预检。
+
+| 命名空间 | 固定附属表与业务键 |
+|---|---|
+| 商品 | `outbox_aggregate_sequence` 的 `Product:` 后缀为 SKU。 |
+| 库存 | `inventory_stock_ledger`、`idempotency_record`、`outbox_event` 分别取 SKU、业务 ID、载荷 SKU。事件序号以完整预占请求号回查预占流水，跨桶多行必须属于同一 SKU。 |
+| 订单 | `order_route_index` 和 `idempotency_record` 分别取用户 ID 和业务 ID；事件序号用订单号回查路由索引。 |
+| 支付 | `payment_route_index` 和 `outbox_event` 取订单号。创建支付的幂等记录直接取业务 ID；回调、退款幂等记录、`payment_refund_order` 与事件序号均按支付号回查路由索引。 |
+
+四个命名空间均复制 `outbox_aggregate_sequence`。同一服务需要独立的业务库，不能让多个服务共用同名附属表。
+
+订单与库存还要复制 `processed_message` 和 `consumed_aggregate_version`，否则迁移后可能重复消费或接受旧版本。
+先在每个订单库、库存库分别执行 V20、V14，再升级消费者。两表的新列 `shard_owner` 分别保存订单用户 ID
+或预占 SKU，取自权威路由或已存预占记录，不使用消息 ID 推算。旧消费者仍可能写入空值。
+
+迁移前排空旧消费者和在途事务，分别核对源库和目标库的两张表。遇到空值或非法归属，先用原始事件、
+订单路由或预占流水独立核实，按主键逐条补齐并复核，之后再安装隔离触发器。不得仅凭重投消息补写归属。
+无法核实时停止迁移，不能清空去重记录来通过预检。
+
+订单、库存、支付的固定归档表也参加预检、复制、回放和冻结。三者均包含 `idempotency_record_archive`
+和 `outbox_event_archive`。订单另含订单主表归档，库存另含预占归档，支付另含支付单、流水、渠道账单
+和对账记录归档。业务键沿用在线表的规则，但支付历史账单和对账记录通过 `payment_route_index` 查订单号，
+不依赖在线支付单仍然存在。缺少对应索引时停止迁移。
+
+物理库的任务进度 `archive_checkpoint` 不按业务键拆分。演练前暂停归档调度并排空在途批次，不把源库进度
+覆盖到目标库。恢复调度前需独立核对任务范围、已归档行和进度；行触发器不能保证跨库任务只执行一次。
+
+`ArchiveService` 只提供单批操作，不自动启动清理。调用前按保留策略审批截止日期并确定物理路由。
+检查点按实际物理表名和表内 `shard_id` 记录累计行数，不是整个虚拟分片已归档的证明。
+旧版若只记录逻辑表名，先按物理表逐一对账，不向新表复制旧计数。冲突、内容不一致或旧批次使用更早的
+截止日期时停止并核对，不能绕过检查删除源行。幂等表没有独立分片列，只随分片迁移，不交给通用批次清理。
+
+**预检不签发切换许可。** 两端分别开启只读事务，不代表同一复制位点。`sameRoutedData=true` 不证明
+归档任务进度或 Kafka 消费位点一致，不能代替增量复制、写入隔离或冻结后复核。
+
+### 共享源库写入隔离
+
+仅用于隔离演练。命令只操作源库，不写目标库，不签发共享库切主许可。单独的运维进程加载已批准的两端配置、
+目录和见证。源端运维账号需要读取路由表、创建触发器和维护控制表的权限。确保触发器定义者的执行权限持续有效。
+业务账号不能直接修改控制表或更改表结构。不要把运维凭据给在线 routing 服务。
+
+```text
+java -jar routing.jar shard-fence <install|check|freeze|remove> <namespace> <virtualShard> <mappingVersion> <migrationId>
+```
+
+每一步都从已验证目录取当前版本和迁移 UUID，禁止并行变更布局、DDL、复制方向或主库身份。
+
+1. 准备阶段（`PREPARING`）先执行 `install`，再执行 `check`。核对源库 UUID、库名、InnoDB、表集与触发器。
+   只有返回 `CAPTURING` 才能[准备目标库](#共享表复制演练)。DDL 逐条提交；中途失败先检查残留，只能在同一准备阶段重试。
+   发生过漏采或触发器缺失时必须重新复制基线。
+2. 该分片的行变更在业务事务中更新 `emall_shard_delta` 的 `(migration_id,owner_id,revision)`，删除也保留业务键。
+   这是一份待重读的键清单，不是逐行日志，不能以清单存在或为空认定复制完成。
+3. 进入 `CUTOVER_PENDING`，排空所有写入方并等到 `cutoverNotBefore` 后执行 `freeze`。
+   命令等待在途写事务释放共享锁，再把 `emall_shard_fence` 改为 `FROZEN`。超时或连接中断须用 `check` 复核。
+   旧客户端对该分片的写入报 SQLSTATE `45000`。变更业务归属或制造孤儿行也会被拒绝。
+4. 撤销演练时确认目标库未接管写入，回滚目录至 `ROLLED_BACK`。如准备过目标库先执行下文的 `discard`，
+   再用回滚后的版本执行源库 `remove`。
+   确认源端写入恢复后再开流量。清理不会删除历史变更键；归档后按迁移编号单独处理。
+
+只拦截路由表和上述附属表的常规行写入，不涵盖 `TRUNCATE`、分区交换或复制线程回放。需禁止绕过触发器的写入，
+停用未纳入迁移的后台任务。没有增量追平、反向复制和目标端隔离证据时禁止切主。
+
+### 共享表复制演练
+
+本命令会写入目标库，只能在隔离演练库使用。沿用[共享源库写入隔离](#共享源库写入隔离)的配置和权限边界，
+另给运维进程配置目标端建触发器、维护控制表和读写路由表的权限。两端业务表定义必须一致，允许物理表名不同。
+必须用同一版本的安装、复制和清理命令，不能复用旧版触发器或控制表。
+
+```text
+java -jar routing.jar shard-copy <prepare|baseline|replay|discard> <namespace> <virtualShard> <mappingVersion> <migrationId>
+```
+
+1. `PREPARING`：源端开始捕获后执行 `prepare`。目标端按分片拒绝常规写入，只有复制事务的数据库连接可导入。
+2. `COPYING`：执行 `baseline`。目标分片必须为空；同表其他分片可以有数据。复制同一源端快照，写入后逐表复查
+   行数和摘要，一并提交基线标志。重复执行返回 `BASELINE_ALREADY_COMMITTED`，不代表源端后续变更已追平。
+3. `CATCHING_UP` 或 `VERIFYING`：反复执行 `replay`，每批最多处理 `segment-rows` 个有变更的业务键。
+   每批重建这些键的当前记录，包含删除；唯一键冲突中止整批。目标提交后才确认源端快照中的版本，更新期间产生的
+   新版本仍待处理。中断后可重跑；`NO_PENDING_KEYS_IN_SNAPSHOT` 只表示这一次快照中没有待处理键。
+4. `CUTOVER_PENDING`：等源端 `freeze` 成功后再执行最后几轮 `replay`，直到无待处理键，重新调用
+   `audit-slice` 核验整片。不能把命令输出当作切主证据。复制不推进目录版本，不替代迁移状态机的证据核对。
+5. `ROLLED_BACK`：确认这是未切主的演练且已备份，审批配置中仅保留本次源端与目标端，核对 UUID 和表名。
+   **`discard` 会删除该片已导入的目标行并移除保护。** 未成功提交过基线时只清理保护，不删原有数据。
+   发现绕过触发器的写入、历史不明或身份不符时，禁止使用该命令，先人工核对。
+
+复制范围与[共享表迁移预检](#共享表迁移预检)一致。回放按主键分段扫描共享表，扫描上限含其他分片的行；
+单轮有 30 秒时间预算，超过预算不允许跳过数据。该演练不能证明大表复制吞吐或生产环境的反向追平能力。
+
+### 共享库双向切换
+
+仅限隔离环境。在准备阶段获得迁移 UUID 后，给本次专用的核验进程及运维命令配置
+`emall.routing.switch-check.shared-migration-id`，值为该 UUID。只配置本次两个端点；允许两端物理表名不同。
+不配置时走独占库检查，配置错误时拒绝核验。核验端必须能读取业务表、控制表和触发器定义，不要给普通在线实例
+授予运维权限。运维端需要两边的复制和触发器维护权限。按上文停掉未纳入隔离的写入方，锁定 DDL 和审批配置。
+
+```text
+java -jar routing.jar shard-handoff <activate|replay|freeze|retire> <namespace> <virtualShard> <mappingVersion> <migrationId>
+```
+
+1. 按共享表复制步骤推进到 `CUTOVER_PENDING`，等待延迟、冻结源端并追平。调用前述 `evidence` 接口。
+   核验端检查两端冻结、触发器及表结构、基线标志、未确认变更和整片行数摘要。提交证据进入 `OBSERVING`
+   时重新采集。目录切换只改变路由和 epoch，两端仍拒写。
+2. 重新读取见证确认的目录，用新版本执行 `shard-handoff activate`。再次比对后才允许新主写入，原主保持冻结。
+   中断时先复核目录；同阶段可重试放写。观察期执行 `shard-handoff replay`，把新主变更反向同步到原主。
+   导入许可只在复制事务内有效，导入写入不生成新的变更。目标提交后源端未确认时，重试会重新复制该业务键。
+3. 如需回切，先发起回滚进入 `ROLLBACK_PENDING`，排空新主写入，等到回切时间后执行 `shard-handoff freeze`，
+   再执行 `shard-handoff replay` 直到无待处理键。重新采集证据并完成回滚。进入 `ROLLED_BACK` 后再用当前
+   版本执行 `shard-handoff activate` 放开原主。**已切主的迁移不得使用切主前的 discard 或 remove。**
+4. 不回切时，确认新主已放写、观察期已结束，才可推进 `CLEANUP` 和 `STABLE`。确认最终归属后，在
+   `STABLE` 或已完成回切的 `ROLLED_BACK` 执行 `shard-handoff retire`。它仅移除当前主库的迁移保护并推进
+   目录版本，不删除业务行。备用库继续拒写，历史变更键保留。不要在未核实旧客户端和备份前清理备用库。
+
+**导入权限**：迁移工具需要创建和维护 `emall_shard_import`。该表只在复制事务内记录运维连接与迁移 ID，
+普通业务账号不得拥有控制表写权限。导入时保持分片控制行的共享锁，业务行复制完成后再更新基线标志。
+如果发现已提交的许可记录，停止操作并审计，不要手工放行。
+
+**Outbox 接管条件**：先统一升级发布器和运维工具，排空旧版本领取的消息，核对存量 `PROCESSING` 记录的实际
+到期时间。不能在一次迁移中混用新旧触发器；存量迁移须先按原版本流程完成或撤销。新发布器只识别
+`SQLSTATE 45000` 且 MySQL 错误码为 `30007` 的分片拒写；普通 SQL 错误仍应排查，不得统一忽略。
+
+正向冻结和回切冻结都在等待写事务后检查目标分片。有效发布租约会使本次冻结回滚，先等待回执落库或租约到期，
+再重试冻结和追平；没有到期时间的领取记录须停下对账，不能强行改为已发布。新租约和到期判断均使用数据库时钟，
+两端 MySQL 仍须校时。旧库中被冻结的消息不会阻塞同表其他分片后续批次的发布与重试。
+
+Kafka 确认与数据库回写不在同一事务，接管可能重发。保持消费组和事件 ID 不变，将去重表与消费版本一起迁移，
+业务提交后再提交位点；不要重置位点来消除积压。目录与见证不一致时先修复目录。不要通过改表、手工改状态
+或删除触发器跳过核验。本地演练不证明跨机网络故障、生产消费组接管或全量数据能在时限内追平。
+
+### 发号租约与切主
+
+使用同一 ID 空间的服务和 Cell 必须连接同一个权威写库。Redis 只负责选择候选 worker；真正的发号许可由
+`routing` 的 `snowflake_worker_window` 表签发，每个编号一行。该表不能分流到只读副本，也不能按 Cell 独立初始化。
+
+1. 先在目录库执行 V4，核对编号 0 至 1023 共 1,024 行。运行账号需要条件更新权限，不授予删除或重建权限。
+   发布全部 routing 副本，确认内部接口 `POST /internal/shard-routes/worker-windows` 可用且要求内部令牌。
+2. 切换前先停掉并隔离所有只认 Redis 的旧发号进程，排空在途请求。确认时钟同步、旧进程最后用过的时间戳已过去，
+   且 Redis 中旧租约已到期。不要让两个协议并行发号。回退也要先停写并等最后的授权窗口结束。
+3. 新进程保持 `EMALL_ID_LEASE_ENABLED=true`，通过 `EMALL_SHARDING_ROUTE_DIRECTORY_ENDPOINT` 取得授权。
+   默认窗口 60 秒、每 15 秒续租，本地许可最多 45 秒；服务拒绝超过 5 分钟的窗口或与自身时钟相差超过 5 秒的申请。
+   续租超时不延长许可，明确冲突立即停发。Redis 丢键后固定编号可能暂时不可用，不能绕过目录或改用永久编号。
+4. 目录库切主、恢复备份时，隔离旧写端并同步冻结发号、续租。除业务键外还要逐行核对
+   `worker_id, holder, start_ms, end_ms, revision`。不能清空记录，不能仅凭行数、Redis 状态或旧快照放行。
+   若不能排除双主或无法证明已签发窗口完整，保持停发并核查最后确认边界。
 
 ### 业务键目录和请求预算
 
@@ -93,6 +261,33 @@ Flyway 脚本与物理分表 DDL 的 MySQL 会话均限制元数据锁及 InnoDB
 `emall.directory.http.inflight` 与 `emall.directory.http.failures`，按 lane 和失败原因区分满额、超时、响应过大及传输失败。
 如快照超过上限，先核对实际迁移数量和数据规模，不要直接放开限制。Redis 重建只将成功写入计入结果；写入报错时从上次
 已确认的游标重试。冷缓存恢复后应抽查业务主键与目录归属并检查冲突数，而不是只看重建记录数。
+
+### 旧请求号迁移
+
+先升级所有 routing 副本，再升级交易写入方。新版通过 `PUT /internal/shard-routes/{namespace}/{lookupHash}/publication`
+确认归属，同一归属只能延长有效期，不会把永久绑定改成短期绑定。旧实例不支持该接口时应拒绝写入，不要降级为覆盖。
+有永久请求号时，先停掉涉及这些键的旧写入和后台重放，完成下列迁移后再放行。
+
+1. 从业务库取一致快照，排除重复请求号和归属冲突，再与权威目录核对。清单不包含请求号明文。
+   `order-request` 对应用户 ID，`payment-request` 对应订单 ID，`inventory-reservation` 对应 SKU ID。
+2. 每批 JSON 顶层包含 `changeId` 和 `entries`（1 至 100 条，整个文件最多 256 KiB）。每条写入
+   `namespace`、`lookupHash`（原业务键 UTF-8 的 SHA-256 小写十六进制）、`shardKey`、`businessCreatedAt`、
+   `expiresAt` 和 `previous`。归属编号 `shardKey` 和旧记录的 `version` 必须使用 JSON 整数，不能带引号、小数或指数。
+   时间使用 UTC，截止时间为业务创建时间加该命名空间的
+   `emall.sharding.route-directory.retention`，截到微秒。配置须与写入方一致，不能从迁移时间重新计时。
+   目录缺失时 `previous` 为 null；永久绑定必须给出完整旧记录（`namespace`、`lookupHash`、`shardKey`、
+   `version`、`expiresAt: null`、`createdAt`、`updatedAt`）。
+3. 独立审批文件原始字节的 SHA-256。使用已配置目标写库、关闭自动建表的 routing 包，先预检再执行同一份清单：
+
+```sh
+java -jar routing.jar request-routes check requests.json "$APPROVED_SHA256"
+java -jar routing.jar request-routes apply requests.json "$APPROVED_SHA256"
+```
+
+预检只读，不锁定后续执行。仅当目录没有物理记录时才补入，不能覆盖已过期的旧绑定。
+永久项按原版本更新；同归属且期限已足够的有限绑定不变。
+冲突会回滚本批，停止后续批次并重新对账、审批。已过业务期限的条目只计入 `expired`，包括旧永久项，必须另行核对，
+不得据此释放或复用号码。再次预检并抽查业务行、目录归属及期限，再恢复流量；摘要只能校验文件，不能证明快照正确。
 
 ### 业务键目录计划切主
 

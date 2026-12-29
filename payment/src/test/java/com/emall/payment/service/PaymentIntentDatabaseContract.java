@@ -394,7 +394,7 @@ abstract class PaymentIntentDatabaseContract {
                 """);
         try {
             assertThat(index.resolveRequired("payment-id", "871", id)).isEqualTo(owner + 1);
-            assertThat(payments.get(id).orderId()).isEqualTo(owner);
+            assertThatThrownBy(() -> payments.get(id)).hasMessageContaining("global shard route");
             assertThatThrownBy(
                     () -> payments.ingestChannelStatement("test", "route-proof", id, new BigDecimal("2"), kind, at))
                     .hasMessageContaining("global shard route");
@@ -404,6 +404,7 @@ abstract class PaymentIntentDatabaseContract {
             assertThat(sql.queryForObject("SELECT COUNT(*) FROM payment_channel_statement WHERE payment_id=871",
                     Integer.class)).isZero();
             index.bindUnique("payment-id", "871", owner);
+            assertThat(payments.get(id).orderId()).isEqualTo(owner);
             var statement = payments.ingestChannelStatement("test", "route-proof", id, new BigDecimal("2"), kind, at);
             String statementKey = Long.toString(statement.statementId());
             assertThat(index.authoritativeOwner("payment-statement-id", statementKey)).hasValue(owner);

@@ -8,8 +8,7 @@ public class ArchiveService {
     }
 
     public ArchiveResult archiveBatch(ArchiveRequest request) {
-        int copiedRows = archiveRepository.copyBatch(request);
-        int deletedRows = copiedRows == 0 ? 0 : archiveRepository.deleteBatch(request);
-        return new ArchiveResult(request, copiedRows, deletedRows);
+        int moved = archiveRepository.moveBatch(request);
+        return new ArchiveResult(request, moved, moved);
     }
 }

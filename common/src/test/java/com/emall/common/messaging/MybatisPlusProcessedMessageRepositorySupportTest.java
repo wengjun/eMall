@@ -55,7 +55,7 @@ class MybatisPlusProcessedMessageRepositorySupportTest {
         current.setMessageId("message-1");
         current.setRetryCount(3);
         when(mapper.update(isNull(), anyWrapper())).thenReturn(1);
-        when(mapper.selectById("message-1")).thenReturn(current);
+        when(mapper.selectOne(anyWrapper())).thenReturn(current);
 
         int retryCount = repository.markFailed("message-1", "IllegalStateException", "failed");
 

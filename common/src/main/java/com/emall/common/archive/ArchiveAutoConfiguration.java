@@ -7,8 +7,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
-@AutoConfiguration
+@AutoConfiguration(afterName = "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration")
 @ConditionalOnClass(SqlSessionTemplate.class)
 public class ArchiveAutoConfiguration {
     @Bean
@@ -16,10 +17,13 @@ public class ArchiveAutoConfiguration {
     @ConditionalOnMissingBean
     public ArchiveRepository archiveRepository(SqlSessionTemplate sqlSessionTemplate) {
         registerArchiveMapper(sqlSessionTemplate);
-        return new MybatisPlusArchiveRepository(sqlSessionTemplate.getMapper(ArchiveMapper.class));
+        var dataSource = sqlSessionTemplate.getSqlSessionFactory().getConfiguration().getEnvironment().getDataSource();
+        return new MybatisPlusArchiveRepository(sqlSessionTemplate.getMapper(ArchiveMapper.class),
+                new DataSourceTransactionManager(dataSource));
     }
 
     @Bean
+    @ConditionalOnBean(ArchiveRepository.class)
     @ConditionalOnMissingBean
     public ArchiveService archiveService(ArchiveRepository archiveRepository) {
         return new ArchiveService(archiveRepository);

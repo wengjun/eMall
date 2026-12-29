@@ -53,7 +53,7 @@ class OutboxHeadSelectionSqlTest {
 
     @Test
     void shouldBlockLaterEventUntilFailedOrLeasedHeadBecomesTerminal() throws Exception {
-        LocalDateTime now = LocalDateTime.of(2026, 7, 15, 0, 0);
+        LocalDateTime now = jdbc.queryForObject("SELECT LOCALTIMESTAMP(6)", LocalDateTime.class);
         insert("failed-1", "Order", "blocked", 1, "FAILED", now.plusMinutes(5), null, 0, now.minusSeconds(2));
         insert("blocked-2", "Order", "blocked", 2, "NEW", now.minusSeconds(1), null, 0, now.minusSeconds(1));
         insert("leased-1", "Order", "leased", 1, "PROCESSING", now.minusSeconds(1), now.plusMinutes(5), 0,
@@ -61,6 +61,9 @@ class OutboxHeadSelectionSqlTest {
         insert("leased-2", "Order", "leased", 2, "NEW", now.minusSeconds(1), null, 0, now.minusSeconds(1));
 
         assertThat(selectHeads(now, 10)).isEmpty();
+        assertThat(selectHeads(now.plusDays(1), 10)).containsExactly("failed-1");
+        jdbc.update("UPDATE outbox_event SET claimed_until = CURRENT_TIMESTAMP(6) WHERE event_id = 'leased-1'");
+        assertThat(selectHeads(now, 10)).containsExactly("leased-1");
 
         jdbc.update("UPDATE outbox_event SET status = 'DEAD' WHERE event_id IN ('failed-1', 'leased-1')");
         assertThat(selectHeads(now, 10)).containsExactlyInAnyOrder("blocked-2", "leased-2");
@@ -86,7 +89,6 @@ class OutboxHeadSelectionSqlTest {
         Method method = OutboxEventMapper.class.getMethod("selectPublishableHeads", LocalDateTime.class, int.class);
         String sql = String.join("\n", method.getAnnotation(Select.class).value()).replace("#{now}", "?")
                 .replace("#{limit}", "?");
-        return jdbc.query(sql, (resultSet, row) -> resultSet.getString("event_id"), Timestamp.valueOf(now),
-                Timestamp.valueOf(now), limit);
+        return jdbc.query(sql, (resultSet, row) -> resultSet.getString("event_id"), Timestamp.valueOf(now), limit);
     }
 }

@@ -5,18 +5,22 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import com.emall.common.event.EventContractException;
 import com.emall.common.event.EventTypes;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.PaymentEventPayload;
 import com.emall.common.messaging.InMemoryProcessedMessageRepository;
+import com.emall.common.messaging.MessageReceiptKey;
 import com.emall.common.metrics.BusinessMetrics;
 import com.emall.order.payment.OrderPaymentConfirmationService;
 import com.emall.common.rpc.OrderPaymentConfirmationCommand;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -25,8 +29,26 @@ class PaymentEventConsumerTest {
     private static final BigDecimal PAID_AMOUNT = new BigDecimal("99.00");
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
     private final OrderPaymentConfirmationService orderService = mock(OrderPaymentConfirmationService.class);
-    private final PaymentEventConsumer consumer = new PaymentEventConsumer(objectMapper, orderService,
-            BusinessMetrics.noop(), new InMemoryProcessedMessageRepository(), 2);
+    private final InMemoryProcessedMessageRepository receipts = new InMemoryProcessedMessageRepository();
+    private final PaymentEventConsumer consumer =
+            new PaymentEventConsumer(objectMapper, orderService, BusinessMetrics.noop(), receipts, 2);
+
+    @BeforeEach
+    void localOrder() {
+        when(orderService.localOrderOwner(90001L)).thenReturn(10001L);
+    }
+
+    @Test
+    void replayAfterLocalDirectoryLossUsesTheOriginalUserReceipt() throws Exception {
+        var key = new MessageReceiptKey("payment-event-90001", 10001L);
+        receipts.markProcessing(key);
+        receipts.markProcessed(key);
+
+        consumer.onPaymentEvent(message());
+
+        verify(orderService).localOrderOwner(90001L);
+        verifyNoMoreInteractions(orderService);
+    }
 
     @Test
     void shouldRecordPaymentIntentOnceForDuplicatedPaymentSuccessEvent() throws Exception {

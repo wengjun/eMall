@@ -38,6 +38,7 @@ public class InventoryRouteH2IT extends InventoryRouteTransactionContract {
                     request_id VARCHAR(128), operation VARCHAR(32), bucket_no INT, total_delta BIGINT,
                     reserved_delta BIGINT, sold_delta BIGINT, created_at TIMESTAMP(6))
                 """);
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V14__consumer_shard_owner.sql")).execute(db);
         return db;
     }
     public static java.time.LocalDateTime utcTimestamp(java.sql.Connection connection, int precision)

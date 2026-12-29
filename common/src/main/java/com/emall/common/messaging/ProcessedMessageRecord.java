@@ -16,6 +16,9 @@ public class ProcessedMessageRecord {
     @TableId(value = "message_id", type = IdType.INPUT)
     private String messageId;
 
+    @TableField("shard_owner")
+    private Long shardOwner;
+
     @TableField(value = "processed_at", fill = FieldFill.INSERT)
     private LocalDateTime processedAt;
 

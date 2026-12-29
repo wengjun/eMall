@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.common.event.OutboxEvent;
 import com.emall.common.event.OutboxStatus;
 import com.emall.common.persistence.BoundedQuery;
+import com.emall.common.sharding.ShardWriteFencedException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,6 +29,8 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
     private final OutboxEventMapper outboxEventMapper;
     private final ObjectMapper objectMapper;
     private final ObjectReader payloadReader;
+    private final OutboxScanPosition.Cursors claims = new OutboxScanPosition.Cursors();
+    private final OutboxScanPosition.Cursors retries = new OutboxScanPosition.Cursors();
 
     protected MybatisPlusOutboxRepositorySupport(OutboxEventMapper outboxEventMapper, ObjectMapper objectMapper) {
         this.outboxEventMapper = outboxEventMapper;
@@ -71,40 +74,52 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
     @Override
     public List<OutboxEvent> claimPublishable(String ownerId, Instant now, Duration leaseTtl, int limit) {
         LocalDateTime currentTime = databaseTime(now);
-        List<OutboxEventRecord> candidates =
-                outboxEventMapper.selectPublishableHeads(currentTime, BoundedQuery.limit(limit));
+        long micros = leaseTtl.toNanos() / 1000;
+        if (micros < 1) {
+            throw new IllegalArgumentException("outbox lease must be at least one microsecond");
+        }
+        // The local send deadline starts before the database lease, not after the claim
+        // round trip.
+        Instant sendDeadline = now.plus(micros, java.time.temporal.ChronoUnit.MICROS);
+        int size = BoundedQuery.limit(limit);
+        var cursor = claims.current();
+        var candidates = cursor == null
+                ? outboxEventMapper.selectPublishableHeads(currentTime, size)
+                : outboxEventMapper.selectPublishableHeadsAfter(currentTime, size, cursor);
+        boolean fenced = false;
         List<OutboxEvent> claimed = new ArrayList<>();
         for (OutboxEventRecord candidate : candidates) {
-            LocalDateTime claimDeadline = databaseTime(now.plus(leaseTtl));
-            int updated = outboxEventMapper.update(null,
-                    new UpdateWrapper<OutboxEventRecord>().set("status", OutboxStatus.PROCESSING.name())
-                            .set("claimed_by", ownerId).set("claimed_until", claimDeadline)
-                            .set("updated_at", currentTime).eq("event_id", candidate.getEventId())
-                            .and(wrapper -> wrapper.in("status", OutboxStatus.NEW.name(), OutboxStatus.FAILED.name())
-                                    .le("next_retry_at", currentTime).or().eq("status", OutboxStatus.PROCESSING.name())
-                                    .le("claimed_until", currentTime)));
-            if (updated == 1) {
+            int updated = updateUnlessFenced(new UpdateWrapper<OutboxEventRecord>()
+                    .set("status", OutboxStatus.PROCESSING.name()).set("claimed_by", ownerId)
+                    .setSql("claimed_until=TIMESTAMPADD(MICROSECOND,{0},CURRENT_TIMESTAMP(6))", micros)
+                    .set("updated_at", currentTime).eq("event_id", candidate.getEventId())
+                    .and(wrapper -> wrapper.in("status", OutboxStatus.NEW.name(), OutboxStatus.FAILED.name())
+                            .le("next_retry_at", currentTime).or().eq("status", OutboxStatus.PROCESSING.name())
+                            .apply("claimed_until<=CURRENT_TIMESTAMP(6)")));
+            if (updated < 0) {
+                fenced = true;
+            } else if (updated == 1) {
                 OutboxEventRecord current = outboxEventMapper.selectById(candidate.getEventId());
                 if (current != null && ownerId.equals(current.getClaimedBy())
                         && OutboxStatus.PROCESSING.name().equals(current.getStatus())) {
-                    claimed.add(toDomain(current));
+                    claimed.add(toDomain(current).claimed(ownerId, sendDeadline));
                 }
             }
         }
+        claims.advance(cursor, candidates, size, fenced);
         return claimed;
     }
 
     @Override
     public boolean finishClaim(String token, OutboxEvent outcome) {
         OutboxRepository.requireOutcome(token, outcome);
-        return outboxEventMapper.update(null,
-                new UpdateWrapper<OutboxEventRecord>().set("status", outcome.status().name())
-                        .set("retry_count", outcome.retryCount())
-                        .set("next_retry_at", databaseTime(outcome.nextRetryAt())).set("claimed_by", null)
-                        .set("claimed_until", null).set("published_at", databaseTime(outcome.publishedAt()))
-                        .set("error_code", outcome.errorCode()).set("last_error", outcome.lastError())
-                        .set("updated_at", databaseTime(outcome.updatedAt())).eq("event_id", outcome.eventId())
-                        .eq("status", OutboxStatus.PROCESSING.name()).eq("claimed_by", token)) == 1;
+        return updateUnlessFenced(new UpdateWrapper<OutboxEventRecord>().set("status", outcome.status().name())
+                .set("retry_count", outcome.retryCount()).set("next_retry_at", databaseTime(outcome.nextRetryAt()))
+                .set("claimed_by", null).set("claimed_until", null)
+                .set("published_at", databaseTime(outcome.publishedAt())).set("error_code", outcome.errorCode())
+                .set("last_error", outcome.lastError()).set("updated_at", databaseTime(outcome.updatedAt()))
+                .eq("event_id", outcome.eventId()).eq("status", OutboxStatus.PROCESSING.name())
+                .eq("claimed_by", token)) == 1;
     }
 
     @Override
@@ -116,10 +131,48 @@ public abstract class MybatisPlusOutboxRepositorySupport implements OutboxReposi
     @Override
     public int rescheduleFailed(Instant now, int limit) {
         LocalDateTime retryTime = databaseTime(now);
-        return outboxEventMapper.update(null,
-                new UpdateWrapper<OutboxEventRecord>().set("next_retry_at", retryTime).set("updated_at", retryTime)
-                        .eq("status", OutboxStatus.FAILED.name()).orderByAsc("created_at")
-                        .last("LIMIT " + BoundedQuery.limit(limit)));
+        int size = BoundedQuery.limit(limit);
+        var after = retries.current();
+        if (after == null) {
+            int changed = updateUnlessFenced(
+                    retryUpdate(retryTime).orderByAsc("created_at", "event_id").last("LIMIT " + size));
+            if (changed >= 0) {
+                return changed;
+            }
+        }
+        // A trigger rejection rolls back the entire bulk update. Retry only this
+        // bounded page by primary key.
+        var query = new QueryWrapper<OutboxEventRecord>().select("event_id", "created_at", "shard_id")
+                .eq("status", OutboxStatus.FAILED.name()).gt("next_retry_at", retryTime);
+        if (after != null) {
+            query.and(w -> w.gt("created_at", after.createdAt())
+                    .or(n -> n.eq("created_at", after.createdAt()).gt("event_id", after.eventId())));
+        }
+        var page = outboxEventMapper.selectList(query.orderByAsc("created_at", "event_id").last("LIMIT " + size));
+        int resumed = 0;
+        for (var record : page) {
+            if (updateUnlessFenced(retryUpdate(retryTime).eq("event_id", record.getEventId())) == 1) {
+                resumed++;
+            }
+        }
+        retries.advance(after, page, size, true);
+        return resumed;
+    }
+
+    private UpdateWrapper<OutboxEventRecord> retryUpdate(LocalDateTime retryTime) {
+        return new UpdateWrapper<OutboxEventRecord>().set("next_retry_at", retryTime).set("updated_at", retryTime)
+                .eq("status", OutboxStatus.FAILED.name()).gt("next_retry_at", retryTime);
+    }
+
+    private int updateUnlessFenced(UpdateWrapper<OutboxEventRecord> update) {
+        try {
+            return outboxEventMapper.update(null, update);
+        } catch (RuntimeException failure) {
+            if (!ShardWriteFencedException.isDatabaseFence(failure)) {
+                throw failure;
+            }
+            return -1;
+        }
     }
 
     private OutboxEventRecord toRecord(OutboxEvent event) {

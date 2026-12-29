@@ -161,8 +161,15 @@ public abstract class OutboxPublisherSupport {
             return CompletableFuture.completedFuture(false);
         }
         try {
+            String message = serialize(event);
+            if (event.status() != com.emall.common.event.OutboxStatus.PROCESSING
+                    || !routedEvent.token().equals(event.claimedBy()) || event.claimedUntil() == null
+                    || !Instant.now().isBefore(event.claimedUntil())) {
+                businessMetrics.increment("emall.outbox.claim.lost", "service", serviceName, "topic", topic);
+                return CompletableFuture.completedFuture(false);
+            }
             CompletableFuture<SendResult<String, String>> send =
-                    kafkaTemplate.send(topic, event.aggregateId(), serialize(event));
+                    kafkaTemplate.send(topic, event.aggregateId(), message);
             return send.handleAsync((result, error) -> {
                 boolean won = finish(routedEvent, error == null ? event.published() : failedEvent(event, error));
                 return won && error == null;

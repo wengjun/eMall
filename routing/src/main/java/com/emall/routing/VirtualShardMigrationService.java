@@ -12,10 +12,7 @@ import com.emall.common.sharding.ShardBaseLayout;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -23,7 +20,7 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.HexFormat;
+
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -44,18 +41,21 @@ public class VirtualShardMigrationService {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final VirtualShardVersionWitness witness;
+    private final MySqlShardSwitchVerifier verifier;
     private final TransactionTemplate local;
 
     @Autowired
     public VirtualShardMigrationService(VirtualShardMigrationMapper mapper,
             VirtualShardMigrationAuditMapper auditMapper, VirtualShardMigrationProperties properties,
-            ObjectMapper objectMapper, VirtualShardVersionWitness witness, PlatformTransactionManager transactions) {
+            ObjectMapper objectMapper, VirtualShardVersionWitness witness, PlatformTransactionManager transactions,
+            MySqlShardSwitchVerifier verifier) {
         this.mapper = mapper;
         this.auditMapper = auditMapper;
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.clock = Clock.systemUTC();
         this.witness = witness;
+        this.verifier = verifier;
         local = new TransactionTemplate(transactions);
         local.setTimeout(3);
         properties.validate();
@@ -98,27 +98,12 @@ public class VirtualShardMigrationService {
 
     void enrollWitness(Path file, String approvedSha256, boolean attach) throws IOException {
         requireNoAmbientTransaction();
-        if (approvedSha256 == null || !approvedSha256.matches("[a-fA-F0-9]{64}")) {
-            throw badRequest("an independently approved SHA-256 is required");
+        var inventory =
+                ApprovedManifest.read(file, approvedSha256, 64 * 1024 * 1024, objectMapper, WitnessInventory.class);
+        if (inventory == null) {
+            throw badRequest("witness inventory is required");
         }
-        byte[] bytes;
-        int maximumBytes = 64 * 1024 * 1024;
-        try (var input = Files.newInputStream(file)) {
-            bytes = input.readNBytes(maximumBytes + 1);
-        }
-        if (bytes.length > maximumBytes) {
-            throw badRequest("witness inventory exceeds its size limit");
-        }
-        String approvedFileDigest = sha256(bytes);
-        if (!approvedFileDigest.equalsIgnoreCase(approvedSha256)) {
-            throw badRequest("witness inventory does not match the approved digest");
-        }
-        var inventory = objectMapper.readerFor(WitnessInventory.class)
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
-                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .<WitnessInventory>readValue(bytes);
+        String approvedFileDigest = approvedSha256.toLowerCase(java.util.Locale.ROOT);
         validateNamespace(inventory.namespace());
         if (inventory.baseLayout() == null || inventory.baseLayout().virtualShardCount() != virtualShardCount()) {
             throw badRequest("approved base layout with matching virtual shard count is required");
@@ -152,14 +137,6 @@ public class VirtualShardMigrationService {
 
     private record WitnessInventory(String namespace, int virtualShardCount, ShardBaseLayout baseLayout,
             List<VirtualShardMigrationEntity> placements) {
-    }
-
-    private String sha256(byte[] bytes) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("SHA-256 is unavailable", ex);
-        }
     }
 
     private Optional<VirtualShardPlacement> verifiedCoordinate(String namespace, int shard,
@@ -220,6 +197,9 @@ public class VirtualShardMigrationService {
         if (state != ShardMigrationState.STABLE && state != ShardMigrationState.ROLLED_BACK) {
             throw conflict("virtual shard already has an active migration");
         }
+        if (sharedSwitch(current)) {
+            throw conflict("retire the previous shared writer before starting another migration");
+        }
         requireVersion(current, expectedVersion);
         if (!readPlacement(current.getPrimaryPlacementJson()).equals(source)) {
             throw conflict("migration source does not match the authoritative placement");
@@ -244,7 +224,17 @@ public class VirtualShardMigrationService {
         requireOperator(operator);
         ShardMigrationState fromState = state(current);
         requireNextState(fromState, targetState);
-        applyEvidence(current, evidence == null ? VirtualShardMigrationEvidence.empty() : evidence);
+        if (sharedSwitch(current)) {
+            // Do not let an observation or cleanup request overwrite the measured switch
+            // identity.
+            requireSharedWriter(current);
+        } else {
+            if (targetState != ShardMigrationState.OBSERVING && evidence != null && evidence.copyCursor() != null
+                    && evidence.copyCursor().startsWith("shared:")) {
+                throw conflict("reserved shared handoff cursor");
+            }
+            applyEvidence(current, evidence == null ? VirtualShardMigrationEvidence.empty() : evidence);
+        }
         long previousVersion = current.getMappingVersion();
         Instant now = databasePrecision(clock.instant());
         switch (targetState) {
@@ -261,7 +251,7 @@ public class VirtualShardMigrationService {
                 swapPlacements(current);
                 current.setEpoch(current.getEpoch() + 1);
                 current.setCutoverCompleted(true);
-                current.setObservationUntil(databaseTime(now.plus(properties.getObservationPeriod())));
+                current.setObservationUntil(databaseTime(clock.instant().plus(properties.getObservationPeriod())));
             }
             case CLEANUP ->
                 requireDelayElapsed(current.getObservationUntil(), "post-cutover observation period has not elapsed");
@@ -313,7 +303,6 @@ public class VirtualShardMigrationService {
         } else {
             requireDelayElapsed(current.getCutoverNotBefore(), "rollback propagation delay has not elapsed");
             requireFenceEvidence(current, evidence);
-            applyEvidence(current, evidence);
             swapPlacements(current);
             current.setEpoch(current.getEpoch() + 1);
             current.setState(ShardMigrationState.ROLLED_BACK.name());
@@ -437,8 +426,13 @@ public class VirtualShardMigrationService {
     }
 
     private void applyEvidence(VirtualShardMigrationEntity entity, VirtualShardMigrationEvidence evidence) {
+        if (evidence.copyCursor() != null && evidence.copyCursor().length() > 512
+                || evidence.sourceChecksum() != null && evidence.sourceChecksum().length() > 128
+                || evidence.targetChecksum() != null && evidence.targetChecksum().length() > 128) {
+            throw badRequest("migration evidence exceeds the storage limit");
+        }
         if (StringUtils.hasText(evidence.copyCursor())) {
-            entity.setCopyCursor(limit(evidence.copyCursor(), 512));
+            entity.setCopyCursor(evidence.copyCursor());
         }
         if (evidence.sourceRowCount() != null) {
             entity.setSourceRowCount(evidence.sourceRowCount());
@@ -447,10 +441,10 @@ public class VirtualShardMigrationService {
             entity.setTargetRowCount(evidence.targetRowCount());
         }
         if (StringUtils.hasText(evidence.sourceChecksum())) {
-            entity.setSourceChecksum(limit(evidence.sourceChecksum(), 128));
+            entity.setSourceChecksum(evidence.sourceChecksum());
         }
         if (StringUtils.hasText(evidence.targetChecksum())) {
-            entity.setTargetChecksum(limit(evidence.targetChecksum(), 128));
+            entity.setTargetChecksum(evidence.targetChecksum());
         }
         if (evidence.cdcLag() != null) {
             entity.setCdcLag(evidence.cdcLag());
@@ -487,7 +481,145 @@ public class VirtualShardMigrationService {
         }
     }
 
-    private void requireFenceEvidence(VirtualShardMigrationEntity current, VirtualShardMigrationEvidence evidence) {
+    SharedShardCopy.Result copyShard(SharedShardCopy.Action action, String namespace, int shard, long expectedVersion,
+            String migrationId) throws java.sql.SQLException {
+        var current = requireCurrent(namespace, shard);
+        requireVersion(current, expectedVersion);
+        var placement = toDomain(current);
+        if (!migrationId.equals(placement.migrationId()) || Boolean.TRUE.equals(current.getCutoverCompleted())
+                || !action.allowed(placement.state())) {
+            throw conflict("copy operation does not match the current migration or phase");
+        }
+        var layout = witness.layout(namespace);
+        var digest = layout.fingerprint();
+        return verifier.copy(placement, layout).run(action, () -> verifyUnchanged(placement, digest));
+    }
+
+    SharedShardCopy.Result handoff(SharedShardHandoff.Action action, String namespace, int shard, long expectedVersion,
+            String migrationId) throws java.sql.SQLException {
+        var current = requireCurrent(namespace, shard);
+        requireVersion(current, expectedVersion);
+        var placement = toDomain(current);
+        if (!migrationId.equals(placement.migrationId()) || !action.allowed(placement.state())
+                || !sharedSwitch(current)) {
+            throw conflict("handoff does not match the current migration or phase");
+        }
+        if (placement.state() == ShardMigrationState.ROLLBACK_PENDING) {
+            requireDelayElapsed(current.getCutoverNotBefore(), "rollback propagation delay has not elapsed");
+        }
+        var layout = witness.layout(namespace);
+        var digest = layout.fingerprint();
+        var result = verifier.handoff(placement, layout).run(action, () -> verifyUnchanged(placement, digest));
+        if (action == SharedShardHandoff.Action.RETIRE) {
+            clearEvidence(current);
+            if (placement.state() == ShardMigrationState.STABLE) {
+                current.setMigrationId(null);
+            }
+            persist(current, expectedVersion, placement.state(), "shared-writer-retired");
+        }
+        return result;
+    }
+
+    private boolean sharedSwitch(VirtualShardMigrationEntity current) {
+        return current.getMigrationId() != null && current.getCopyCursor() != null
+                && current.getCopyCursor().startsWith("shared:" + current.getMigrationId() + ":");
+    }
+
+    private void requireSharedWriter(VirtualShardMigrationEntity current) {
+        try {
+            verifier.handoff(toDomain(current), witness.layout(current.getNamespace())).requireActivated();
+        } catch (java.sql.SQLException cause) {
+            var failure = conflict("cannot verify shared writer before cleanup");
+            failure.initCause(cause);
+            throw failure;
+        }
+    }
+
+    String sourceFence(SharedShardFence.Action action, String namespace, int shard, long expectedVersion,
+            String migrationId) throws java.sql.SQLException {
+        var current = requireCurrent(namespace, shard);
+        requireVersion(current, expectedVersion);
+        var placement = toDomain(current);
+        if (!migrationId.equals(placement.migrationId()) || Boolean.TRUE.equals(current.getCutoverCompleted())) {
+            throw conflict("expected the original source of this migration");
+        }
+        var phase = placement.state();
+        boolean allowed = switch (action) {
+            case INSTALL -> phase == ShardMigrationState.PREPARING;
+            case CHECK -> phase.migrationActive();
+            case FREEZE -> phase == ShardMigrationState.CUTOVER_PENDING;
+            case REMOVE -> phase == ShardMigrationState.ROLLED_BACK;
+        };
+        if (!allowed) {
+            throw conflict("source fence operation not allowed in this migration phase");
+        }
+        if (action == SharedShardFence.Action.FREEZE) {
+            requireDelayElapsed(current.getCutoverNotBefore(), "cutover propagation delay has not elapsed");
+        }
+        var layout = witness.layout(namespace);
+        var digest = layout.fingerprint();
+        return verifier.sourceFence(placement, layout).run(action, () -> verifyUnchanged(placement, digest));
+    }
+
+    public ShardSliceAudit auditSlice(String namespace, int shard, long expectedVersion) {
+        var current = requireCurrent(namespace, shard);
+        requireVersion(current, expectedVersion);
+        var placement = toDomain(current);
+        if (!placement.state().migrationActive() || placement.migrationTarget() == null) {
+            throw conflict("slice audit requires an active migration");
+        }
+        var layout = witness.layout(namespace);
+        var result = verifier.audit(placement, layout);
+        verifyUnchanged(placement, result.layoutSha256());
+        return result;
+    }
+
+    private void verifyUnchanged(VirtualShardPlacement placement, String digest) {
+        var checked = directoryView(placement.namespace(), placement.virtualShard());
+        if (!checked.layoutSha256().equals(digest) || !checked.overrides().equals(List.of(placement))) {
+            throw conflict("migration or layout changed during the operation");
+        }
+    }
+
+    public VirtualShardMigrationEvidence collect(String namespace, int shard, long expectedVersion) {
+        var current = requireCurrent(namespace, shard);
+        requireVersion(current, expectedVersion);
+        if (state(current) != ShardMigrationState.CUTOVER_PENDING
+                && state(current) != ShardMigrationState.ROLLBACK_PENDING) {
+            throw conflict("evidence collection requires a frozen migration");
+        }
+        requireDelayElapsed(current.getCutoverNotBefore(), "propagation delay has not elapsed");
+        return collect(current);
+    }
+
+    private VirtualShardMigrationEvidence collect(VirtualShardMigrationEntity current) {
+        var view = directoryView(current.getNamespace(), null);
+        var layout = witness.layout(current.getNamespace());
+        if (!view.layoutSha256().equals(layout.fingerprint())) {
+            throw conflict("witness layout changed during evidence collection");
+        }
+        var measured = verifier.collect(toDomain(current), layout, view.overrides());
+        if (Boolean.TRUE.equals(current.getCutoverCompleted()) && sharedSwitch(current)
+                && !measured.copyCursor().startsWith("shared:" + current.getMigrationId() + ":")) {
+            throw conflict("rollback must use the original shared migration");
+        }
+        checkEvidence(current, measured);
+        return measured;
+    }
+
+    private void requireFenceEvidence(VirtualShardMigrationEntity current, VirtualShardMigrationEvidence supplied) {
+        checkEvidence(current, supplied);
+        var measured = collect(current);
+        if (!measured.copyCursor().equals(supplied.copyCursor())
+                || !measured.sourceRowCount().equals(supplied.sourceRowCount())
+                || !measured.sourceChecksum().equals(supplied.sourceChecksum())) {
+            throw conflict("approved evidence does not match the current database snapshot");
+        }
+        applyEvidence(current, measured);
+        current.setSwitchEvidence(measured);
+    }
+
+    private void checkEvidence(VirtualShardMigrationEntity current, VirtualShardMigrationEvidence evidence) {
         var fence = evidence == null ? null : evidence.fence();
         if (fence == null || !fence.writesDrained() || !current.getMigrationId().equals(fence.migrationId())
                 || fence.mappingVersion() != current.getMappingVersion() || fence.sampledAt() == null
@@ -503,7 +635,6 @@ public class VirtualShardMigrationService {
                 || !evidence.sourceChecksum().equals(evidence.targetChecksum())) {
             throw conflict("post-fence counts and checksums must match with zero CDC lag");
         }
-        current.setSwitchEvidence(evidence);
     }
 
     private void requireDelayElapsed(LocalDateTime deadline, String message) {
@@ -521,11 +652,13 @@ public class VirtualShardMigrationService {
 
     private void finishMigration(VirtualShardMigrationEntity entity) {
         entity.setTargetPlacementJson(null);
-        entity.setMigrationId(null);
+        if (!sharedSwitch(entity)) {
+            entity.setMigrationId(null);
+            clearEvidence(entity);
+        }
         entity.setCutoverNotBefore(null);
         entity.setObservationUntil(null);
         entity.setCutoverCompleted(false);
-        clearEvidence(entity);
         entity.setFailureReason(null);
     }
 

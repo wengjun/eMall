@@ -25,7 +25,8 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
     }
 
     @Override
-    public <T> T withClaim(String consumerName, OutboxEvent event, Function<AggregateVersionClaim, T> action) {
+    public <T> T withClaim(String consumerName, OutboxEvent event, MessageReceiptKey key,
+            Function<AggregateVersionClaim, T> action) {
         String claimId = claimId(consumerName, event);
         if (event.aggregateVersion() == 0) {
             if (!TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -33,14 +34,16 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
             }
             // Lock even an absent baseline. Do not leave a zero revision for older
             // consumers to observe.
-            mapper.lockUnsequenced(record(claimId, consumerName, event));
-            var claim = AggregateVersionClaim.unsequenced(claimId, event.eventId(), mapper.lockedVersion(claimId));
+            mapper.lockUnsequenced(record(claimId, consumerName, event, key));
+            var locked = mapper.lockedVersion(claimId);
+            key.checkOwner(locked.getShardOwner());
+            var claim = AggregateVersionClaim.unsequenced(claimId, event.eventId(), locked.getAggregateVersion());
             T result = action.apply(claim);
             mapper.delete(new QueryWrapper<AggregateVersionRecord>().eq("consumer_aggregate_id", claimId)
                     .eq("aggregate_version", 0));
             return result;
         }
-        var claim = advanceVersioned(claimId, consumerName, event);
+        var claim = advanceVersioned(claimId, consumerName, event, key);
         try {
             return action.apply(claim);
         } catch (RuntimeException failure) {
@@ -49,18 +52,20 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
         }
     }
 
-    private AggregateVersionClaim advanceVersioned(String claimId, String consumerName, OutboxEvent event) {
+    private AggregateVersionClaim advanceVersioned(String claimId, String consumerName, OutboxEvent event,
+            MessageReceiptKey key) {
         for (int attempt = 0; attempt < MAXIMUM_CAS_ATTEMPTS; attempt++) {
             AggregateVersionRecord current = mapper.selectById(claimId);
             if (current == null) {
                 try {
-                    mapper.insert(record(claimId, consumerName, event));
+                    mapper.insert(record(claimId, consumerName, event, key));
                     return new AggregateVersionClaim(claimId, event.eventId(), 0L, event.aggregateVersion(), true,
                             true);
                 } catch (DuplicateKeyException exception) {
                     continue;
                 }
             }
+            key.checkOwner(current.getShardOwner());
             if (current.getAggregateVersion() >= event.aggregateVersion()) {
                 return AggregateVersionClaim.rejected(claimId, event.eventId(), current.getAggregateVersion(),
                         event.aggregateVersion());
@@ -71,7 +76,8 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
             int updated = mapper.update(null,
                     new UpdateWrapper<AggregateVersionRecord>().set("aggregate_version", event.aggregateVersion())
                             .set("event_id", event.eventId()).set("updated_at", now())
-                            .eq("consumer_aggregate_id", claimId)
+                            .eq("consumer_aggregate_id", claimId).isNull(current.getShardOwner() == null, "shard_owner")
+                            .eq(current.getShardOwner() != null, "shard_owner", current.getShardOwner())
                             .eq("aggregate_version", current.getAggregateVersion()));
             if (updated == 1) {
                 return new AggregateVersionClaim(claimId, event.eventId(), current.getAggregateVersion(),
@@ -97,9 +103,11 @@ public class MybatisPlusAggregateVersionGuard implements AggregateVersionGuard {
                         .eq("event_id", claim.eventId()));
     }
 
-    private AggregateVersionRecord record(String claimId, String consumerName, OutboxEvent event) {
+    private AggregateVersionRecord record(String claimId, String consumerName, OutboxEvent event,
+            MessageReceiptKey key) {
         AggregateVersionRecord record = new AggregateVersionRecord();
         record.setConsumerAggregateId(claimId);
+        record.setShardOwner(key.shardOwner());
         record.setConsumerName(consumerName);
         record.setAggregateType(event.aggregateType());
         record.setAggregateId(event.aggregateId());

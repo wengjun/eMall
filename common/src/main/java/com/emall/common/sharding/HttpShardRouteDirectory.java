@@ -48,11 +48,21 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
     @Override
     public ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
             boolean unique) {
+        return put(namespace, lookupHash, shardKey, expiresAt, unique, false);
+    }
+
+    @Override
+    public ShardRouteRecord publish(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        return put(namespace, lookupHash, shardKey, expiresAt, true, true);
+    }
+
+    private ShardRouteRecord put(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
+            boolean publication) {
         try {
-            RouteResponse response = client.put()
-                    .uri("/internal/shard-routes/{namespace}/{lookupHash}", namespace, lookupHash)
+            String path = "/internal/shard-routes/{namespace}/{lookupHash}" + (publication ? "/publication" : "");
+            RouteResponse response = client.put().uri(path, namespace, lookupHash)
                     .body(new BindRouteRequest(shardKey, expiresAt, unique)).retrieve().body(RouteResponse.class);
-            return confirmed(response, namespace, lookupHash, shardKey, expiresAt);
+            return confirmed(response, namespace, lookupHash, shardKey, expiresAt, publication);
         } catch (HttpClientErrorException.Conflict ex) {
             throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
         } catch (HttpClientErrorException.BadRequest ex) {
@@ -158,11 +168,19 @@ public class HttpShardRouteDirectory implements ShardRouteDirectory {
 
     private ShardRouteRecord confirmed(RouteResponse response, String namespace, String hash, long owner,
             Instant expiry) {
+        return confirmed(response, namespace, hash, owner, expiry, false);
+    }
+
+    private ShardRouteRecord confirmed(RouteResponse response, String namespace, String hash, long owner,
+            Instant expiry, boolean publication) {
         var record = response == null || !response.success() ? null : response.data();
         Instant normalized = expiry == null ? null : expiry.truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         if (record == null || !namespace.equals(record.namespace()) || !hash.equals(record.lookupHash())
                 || record.shardKey() != owner || record.version() < 1 || record.createdAt() == null
-                || record.updatedAt() == null || !java.util.Objects.equals(normalized, record.expiresAt())) {
+                || record.updatedAt() == null
+                || !(publication
+                        ? record.covers(normalized)
+                        : java.util.Objects.equals(normalized, record.expiresAt()))) {
             throw new IllegalStateException("route directory did not confirm the requested binding");
         }
         return record;

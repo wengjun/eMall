@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.exception.BusinessException;
 import com.emall.common.sharding.PhysicalShardPlacement;
+import com.emall.common.sharding.PlacementTestClock;
 import com.emall.common.sharding.ShardAccessMode;
 import com.emall.testsupport.MySqlContractDatabase;
 import java.nio.file.Path;
@@ -14,7 +15,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,6 +27,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
                 "spring.cloud.nacos.config.enabled=false", "emall.security.auth.enabled=false",
                 "spring.datasource.hikari.connection-timeout=1000",
                 "emall.internal.operations-token=route-contract-token"})
+@DirtiesContext
 class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
     @Autowired
     VirtualShardMigrationService migrations;
@@ -85,7 +89,8 @@ class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
     }
 
     @Test
-    void staleWritePermissionExpiresWhenEitherIndependentDatabaseGoesOffline() throws Exception {
+    void staleWritePermissionExpiresWhenEitherIndependentDatabaseGoesOffline(@LocalServerPort int port)
+            throws Exception {
         String ns = "outage";
         var dir = new JdbcTemplate(DIRECTORY.dataSource());
         var wit = new JdbcTemplate(WITNESS.dataSource());
@@ -97,7 +102,10 @@ class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
         var started = migrations.start(ns, 17, base.primary(), target, base.mappingVersion(), "outage-drill");
         for (var failed : java.util.List.of(WITNESS, DIRECTORY)) {
             var healthy = failed == WITNESS ? dir : wit;
-            var client = client(WitnessFixture.properties(), Duration.ofMillis(250));
+            var clock = new PlacementTestClock();
+            var ttl = Duration.ofMillis(250);
+            var client =
+                    clock.client("http://localhost:" + port, "route-contract-token", WitnessFixture.properties(), ttl);
             var coordinate = client.resolve(ns, 17, ShardAccessMode.WRITE);
             assertThat(coordinate.mappingVersion()).isEqualTo(started.mappingVersion())
                     .isGreaterThan(base.mappingVersion());
@@ -110,7 +118,11 @@ class ShardWitnessMySqlIT extends ShardWitnessRecoveryContract {
                 try {
                     assertThat(healthy.queryForObject("SELECT 1", Integer.class)).isOne();
                     assertUnavailable(ns);
-                    Thread.sleep(300);
+                    clock.advance(ttl.minusNanos(1));
+                    assertThat(client.resolve(ns, 17, ShardAccessMode.WRITE)).isEqualTo(coordinate);
+                    assertThat(client.activePhysicalPlacements(ns, "orders", ShardAccessMode.WRITE))
+                            .isEqualTo(snapshot);
+                    clock.advance(Duration.ofNanos(1));
                     assertThatThrownBy(() -> client.resolve(ns, 17, ShardAccessMode.WRITE))
                             .isInstanceOf(BusinessException.class).hasMessageContaining("unavailable");
                     assertThatThrownBy(() -> client.activePhysicalPlacements(ns, "orders", ShardAccessMode.WRITE))

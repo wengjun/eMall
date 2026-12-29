@@ -19,3 +19,41 @@ diff --git a/search/src/main/java/com/emall/search/messaging/ProductEventConsume
 -                Set.of(payload.category()), payload.saleable(), version);
 +                Set.of(payload.category()), payload.saleable(), event.aggregateVersion());
          businessMetrics.increment(BusinessMetricNames.SEARCH_PRODUCT_EVENT_INDEXED, "event_type", event.eventType());
+diff --git a/common/src/test/java/com/emall/common/integration/MessageConsumerTransactionIT.java b/common/src/test/java/com/emall/common/integration/MessageConsumerTransactionIT.java
+--- a/common/src/test/java/com/emall/common/integration/MessageConsumerTransactionIT.java
++++ b/common/src/test/java/com/emall/common/integration/MessageConsumerTransactionIT.java
+@@ -10,2 +10,3 @@
+ import com.emall.common.messaging.MessageConsumerTemplate;
++import com.emall.common.messaging.MessageReceiptKey;
+ import com.emall.common.messaging.ProcessedMessageRepository;
+@@ -101,3 +102,4 @@
+         @Override
+-        public boolean markProcessing(String messageId) {
++        public boolean markProcessing(MessageReceiptKey key) {
++            String messageId = key.messageId();
+             try {
+@@ -113,3 +115,4 @@
+         @Override
+-        public void markProcessed(String messageId) {
++        public void markProcessed(MessageReceiptKey key) {
++            String messageId = key.messageId();
+             jdbc.update("UPDATE processed_message SET status = 'PROCESSED', updated_at = ? WHERE message_id = ?",
+@@ -119,3 +122,4 @@
+         @Override
+-        public int markFailed(String messageId, String errorCode, String lastError) {
++        public int markFailed(MessageReceiptKey key, String errorCode, String lastError) {
++            String messageId = key.messageId();
+             int updated = jdbc.update(
+@@ -133,3 +137,4 @@
+         @Override
+-        public void markDead(String messageId, String errorCode, String lastError) {
++        public void markDead(MessageReceiptKey key, String errorCode, String lastError) {
++            String messageId = key.messageId();
+             jdbc.update(
+diff --git a/search/src/main/resources/db/migration/V9__consumer_shard_owner.sql b/search/src/main/resources/db/migration/V9__consumer_shard_owner.sql
+new file mode 100644
+--- /dev/null
++++ b/search/src/main/resources/db/migration/V9__consumer_shard_owner.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE processed_message ADD COLUMN shard_owner BIGINT NULL;
++ALTER TABLE consumed_aggregate_version ADD COLUMN shard_owner BIGINT NULL;

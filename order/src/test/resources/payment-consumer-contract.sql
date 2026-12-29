@@ -34,6 +34,7 @@ CREATE TABLE order_payment_confirmation (
 );
 
 CREATE TABLE processed_message (
+    shard_owner BIGINT NULL,
     message_id VARCHAR(128) PRIMARY KEY,
     status VARCHAR(32) NOT NULL,
     retry_count INT NOT NULL,
@@ -45,6 +46,7 @@ CREATE TABLE processed_message (
 );
 
 CREATE TABLE consumed_aggregate_version (
+    shard_owner BIGINT NULL,
     consumer_aggregate_id VARCHAR(320) PRIMARY KEY,
     consumer_name VARCHAR(64) NOT NULL,
     aggregate_type VARCHAR(64) NOT NULL,

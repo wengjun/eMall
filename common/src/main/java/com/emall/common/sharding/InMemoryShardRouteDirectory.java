@@ -46,35 +46,49 @@ public class InMemoryShardRouteDirectory implements ShardRouteDirectory {
     @Override
     public ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
             boolean unique) {
-        return bind(namespace, lookupHash, shardKey, expiresAt, unique, false);
+        return bind(namespace, lookupHash, shardKey, expiresAt, unique ? WriteMode.UNIQUE : WriteMode.REPLACE);
+    }
+
+    @Override
+    public ShardRouteRecord publish(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        return bind(namespace, lookupHash, shardKey, expiresAt, WriteMode.PUBLISH);
     }
 
     @Override
     public ShardRouteRecord reserveIfAbsent(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
-        return bind(namespace, lookupHash, shardKey, expiresAt, true, true);
+        return bind(namespace, lookupHash, shardKey, expiresAt, WriteMode.RESERVE);
     }
 
-    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
-            boolean requireAbsent) {
+    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
+            WriteMode mode) {
         if ("user-mobile".equals(namespace)) {
             synchronized (mobileOwnerLock(shardKey)) {
                 if (erasedMobileOwners.contains(shardKey)) {
                     throw new BusinessException(ErrorCode.CONFLICT, "erased account cannot acquire a mobile route");
                 }
-                return updateRoute(namespace, lookupHash, shardKey, expiresAt, true, requireAbsent);
+                return updateRoute(namespace, lookupHash, shardKey, expiresAt,
+                        mode == WriteMode.REPLACE ? WriteMode.UNIQUE : mode);
             }
         }
-        return updateRoute(namespace, lookupHash, shardKey, expiresAt, unique, requireAbsent);
+        return updateRoute(namespace, lookupHash, shardKey, expiresAt, mode);
     }
 
     private ShardRouteRecord updateRoute(String namespace, String lookupHash, long shardKey, Instant expiresAt,
-            boolean unique, boolean requireAbsent) {
+            WriteMode mode) {
         RouteKey key = new RouteKey(namespace, lookupHash);
         return routes.compute(key, (ignored, existing) -> {
             Instant now = clock.instant();
-            if (existing != null && !existing.expired(now)
-                    && (requireAbsent || unique && existing.shardKey() != shardKey)) {
-                throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
+            if (mode == WriteMode.PUBLISH && expiresAt != null && !expiresAt.isAfter(now)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "committed route already expired");
+            }
+            if (existing != null && !existing.expired(now)) {
+                if (mode == WriteMode.RESERVE || mode != WriteMode.REPLACE && existing.shardKey() != shardKey) {
+                    throw new BusinessException(ErrorCode.CONFLICT,
+                            "global route key already belongs to another entity");
+                }
+                if (mode == WriteMode.PUBLISH && existing.covers(expiresAt)) {
+                    return existing;
+                }
             }
             long nextVersion = existing == null ? 1L : existing.version() + 1;
             Instant createdAt = existing == null ? now : existing.createdAt();

@@ -74,12 +74,13 @@ public class PaymentEventConsumer {
             throw new EventContractException("payment success does not match its envelope or status");
         }
         long orderId = payload.orderId();
-        long userId = shardRouteIndex.ownerBeforeMutation("order-id", orderId);
+        long userId = shardRouteIndex.ownerBeforeMutation("order-id", Long.toString(orderId),
+                () -> confirmations.localOrderOwner(orderId));
         ownershipGuard.checkWrite("order", userId);
         // Keep routing and ownership lookups outside the local consume transaction.
         var command = new OrderPaymentConfirmationCommand(orderId, payload.paymentId(), payload.amount(),
                 payload.currency(), payload.channelTradeNo());
-        shardRoutingOperations.execute("order_record", userId, () -> consumerTemplate.consume(event,
-                EventTypes.PAYMENT_SUCCEEDED, ignored -> confirmations.defer(command, payload.userId())));
+        shardRoutingOperations.execute("order_record", userId, () -> consumerTemplate.consumeOwned(event,
+                EventTypes.PAYMENT_SUCCEEDED, userId, ignored -> confirmations.defer(command, payload.userId())));
     }
 }

@@ -23,11 +23,13 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 
 public final class RedisContractCache implements ExecutionCondition, BeforeAllCallback, AfterAllCallback {
     private final Supplier<Path> work;
     private final String executable = System.getProperty("emall.redis.executable", "");
     private final String password = UUID.randomUUID().toString();
+    private String replicationAlias;
     private final MySqlContractDatabase.Backend backend;
     private String host;
     private int port;
@@ -46,6 +48,19 @@ public final class RedisContractCache implements ExecutionCondition, BeforeAllCa
                 : ConditionEvaluationResult.enabled("Redis contract backend: " + backend);
     }
 
+    public RedisContractCache onReplicationNetwork() {
+        replicationAlias = "cache-" + UUID.randomUUID();
+        return this;
+    }
+
+    public String replicationHost() {
+        return backend == MySqlContractDatabase.Backend.NATIVE ? host : replicationAlias;
+    }
+
+    public int replicationPort() {
+        return backend == MySqlContractDatabase.Backend.NATIVE ? port : 6379;
+    }
+
     @Override
     public void beforeAll(ExtensionContext context) throws Exception {
         try {
@@ -54,6 +69,9 @@ public final class RedisContractCache implements ExecutionCondition, BeforeAllCa
             } else {
                 var redis = new GenericContainer<>("redis:7.2-alpine").withExposedPorts(6379)
                         .withCommand("redis-server", "--requirepass", password);
+                if (replicationAlias != null) {
+                    redis.withNetwork(Network.SHARED).withNetworkAliases(replicationAlias);
+                }
                 running = redis;
                 redis.start();
                 host = redis.getHost();

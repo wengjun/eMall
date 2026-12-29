@@ -102,11 +102,17 @@ jobs:
           "-Demall.analytics.previous-jar=$RUNNER_TEMP/previous-analytics/analytics/target/analytics-0.1.0-SNAPSHOT.jar"
           "-Demall.order.previous-jar=$RUNNER_TEMP/previous-order/order/target/order-0.1.0-SNAPSHOT.jar"
           "-Demall.payment.previous-jar=$RUNNER_TEMP/previous-order/payment/target/payment-0.1.0-SNAPSHOT.jar" verify
-      - name: Require all rollout tests to have executed
+      - name: Verify inventory shard reads and worker takeover
+        run: >-
+          mvn -B -Pall-modules -pl routing -am -DskipITs=false -Demall.integration.require-docker=true
+          -Dit.test=InventoryShardHttpIT -Dfailsafe.failIfNoSpecifiedTests=false
+          "-Demall.inventory.rpc-jar=$GITHUB_WORKSPACE/inventory/target/inventory-0.1.0-SNAPSHOT.jar" verify
+      - name: Require all rollout and takeover tests to have executed
         run: |
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for module, suite in (("product", "messaging.ProductEventRollIT"),
+          for module, suite in (("routing", "InventoryShardHttpIT"),
+                                ("product", "messaging.ProductEventRollIT"),
                                 ("inventory", "messaging.InventoryRollingUpgradeIT"),
                                 ("inventory", "messaging.InventoryPublisherReplayIT"),
                                 ("order", "messaging.OrderProducerRollIT"),

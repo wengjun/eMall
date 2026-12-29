@@ -77,18 +77,28 @@ public class MessageConsumerTemplate {
     }
 
     public ConsumerExecutionResult consume(OutboxEvent event, String expectedEventType, Consumer<OutboxEvent> handler) {
+        return consume(event, expectedEventType, new MessageReceiptKey(event.eventId(), null), handler);
+    }
+
+    public ConsumerExecutionResult consumeOwned(OutboxEvent event, String expectedEventType, long shardOwner,
+            Consumer<OutboxEvent> handler) {
+        return consume(event, expectedEventType, new MessageReceiptKey(event.eventId(), shardOwner), handler);
+    }
+
+    private ConsumerExecutionResult consume(OutboxEvent event, String expectedEventType, MessageReceiptKey key,
+            Consumer<OutboxEvent> handler) {
         if (!expectedEventType.equals(event.eventType())) {
             return ConsumerExecutionResult.IGNORED;
         }
         try {
             return executeBusiness(() -> {
                 EventContractRegistry.validate(event);
-                return consumeInTransaction(event, handler);
+                return consumeInTransaction(event, key, handler);
             });
-        } catch (DeadMessageException terminal) {
+        } catch (DeadMessageException | MessageReceiptKey.OwnerConflict terminal) {
             throw terminal;
         } catch (RuntimeException ex) {
-            int retryCount = executeFailure(() -> recordFailure(event, ex));
+            int retryCount = executeFailure(() -> recordFailure(event, key, ex));
             if (retryCount >= maxAttempts) {
                 throw new DeadMessageException(event.eventId(), ex);
             }
@@ -96,33 +106,39 @@ public class MessageConsumerTemplate {
         }
     }
 
-    private ConsumerExecutionResult consumeInTransaction(OutboxEvent event, Consumer<OutboxEvent> handler) {
-        if (!repository.markProcessing(event.eventId())) {
+    private ConsumerExecutionResult consumeInTransaction(OutboxEvent event, MessageReceiptKey key,
+            Consumer<OutboxEvent> handler) {
+        if (!repository.markProcessing(key)) {
             businessMetrics.increment(BusinessMetricNames.MESSAGE_DUPLICATED, "consumer", consumerName, "event_type",
                     event.eventType());
             return ConsumerExecutionResult.DUPLICATED;
         }
-        return aggregateVersionGuard.withClaim(consumerName, event, claim -> {
-            if (!claim.accepted()) {
-                repository.markProcessed(event.eventId());
-                businessMetrics.increment(BusinessMetricNames.MESSAGE_STALE, "consumer", consumerName, "event_type",
+        try {
+            return aggregateVersionGuard.withClaim(consumerName, event, key, claim -> {
+                if (!claim.accepted()) {
+                    repository.markProcessed(key);
+                    businessMetrics.increment(BusinessMetricNames.MESSAGE_STALE, "consumer", consumerName, "event_type",
+                            event.eventType());
+                    return ConsumerExecutionResult.STALE;
+                }
+                handler.accept(event);
+                repository.markProcessed(key);
+                businessMetrics.increment(BusinessMetricNames.MESSAGE_CONSUMED, "consumer", consumerName, "event_type",
                         event.eventType());
-                return ConsumerExecutionResult.STALE;
-            }
-            handler.accept(event);
-            repository.markProcessed(event.eventId());
-            businessMetrics.increment(BusinessMetricNames.MESSAGE_CONSUMED, "consumer", consumerName, "event_type",
-                    event.eventType());
-            return ConsumerExecutionResult.PROCESSED;
-        });
+                return ConsumerExecutionResult.PROCESSED;
+            });
+        } catch (MessageReceiptKey.OwnerConflict conflict) {
+            repository.rollbackRejectedClaim(key);
+            throw conflict;
+        }
     }
 
-    private int recordFailure(OutboxEvent event, RuntimeException ex) {
-        int retryCount = repository.markFailed(event.eventId(), errorCode(ex), safeMessage(ex));
+    private int recordFailure(OutboxEvent event, MessageReceiptKey key, RuntimeException ex) {
+        int retryCount = repository.markFailed(key, errorCode(ex), safeMessage(ex));
         businessMetrics.increment(BusinessMetricNames.MESSAGE_FAILED, "consumer", consumerName, "event_type",
                 event.eventType());
         if (retryCount >= maxAttempts) {
-            repository.markDead(event.eventId(), errorCode(ex), safeMessage(ex));
+            repository.markDead(key, errorCode(ex), safeMessage(ex));
             businessMetrics.increment(BusinessMetricNames.MESSAGE_DEAD, "consumer", consumerName, "event_type",
                     event.eventType());
         }

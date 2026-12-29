@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
+import com.emall.common.id.WorkerWindowAuthority.Window;
 import com.emall.common.sharding.ShardRoutePage;
 import com.emall.common.sharding.ShardRouteDirectory;
 import com.emall.common.sharding.ShardRouteRecord;
@@ -17,6 +18,8 @@ import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -36,45 +39,91 @@ public class ShardRouteService implements ShardRouteDirectory {
     }
 
     @Transactional
-    @Override
-    public Optional<ShardRouteRecord> resolve(String namespace, String lookupHash) {
-        validate(namespace, lookupHash);
-        var entity = observed(routeId(namespace, lookupHash));
-        if (entity == null || expired(entity)) {
-            return Optional.empty();
+    public void reserveWorkerWindow(Window window) {
+        long now = clock.millis();
+        if (window.startMillis() < now - 5_000 || window.startMillis() > now + 5_000 || window.endMillis() <= now) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "Worker window is expired or outside clock tolerance");
         }
-        return Optional.of(toDomain(entity));
+        if (mapper.reserveWorkerWindow(window.workerId(), window.holder().toString(), window.startMillis(),
+                window.endMillis()) != 1) {
+            throw new BusinessException(ErrorCode.CONFLICT, "Worker window is unavailable");
+        }
     }
 
     @Transactional
+    @Override
+    public Optional<ShardRouteRecord> resolve(String namespace, String lookupHash) {
+        return storedRoute(namespace, lookupHash).filter(route -> !route.expired(clock.instant()));
+    }
+
+    Optional<ShardRouteRecord> storedRoute(String namespace, String lookupHash) {
+        validate(namespace, lookupHash);
+        return Optional.ofNullable(observed(routeId(namespace, lookupHash))).map(this::toDomain);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    void insertMissingRequest(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        validate(namespace, lookupHash);
+        Instant now = databasePrecision(clock.instant());
+        Instant expiry = databasePrecision(expiresAt);
+        if (expiry == null || !expiry.isAfter(now)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "request expired during import");
+        }
+        // Recovery must not reuse a tombstone inserted between inspection and
+        // insertion.
+        var row = entity(routeId(namespace, lookupHash), namespace, lookupHash, shardKey, 1L, expiry, now, now);
+        try {
+            if (mapper.insert(row) != 1) {
+                throw new BusinessException(ErrorCode.CONFLICT, "request insertion was not acknowledged");
+            }
+        } catch (DuplicateKeyException ex) {
+            throw new BusinessException(ErrorCode.CONFLICT, "request already exists; repeat the migration check");
+        }
+    }
+
+    // A failed CAS or duplicate insert must see the winning revision on the next
+    // attempt.
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @Override
     public ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
             boolean unique) {
-        return bind(namespace, lookupHash, shardKey, expiresAt, unique, false);
+        return bind(namespace, lookupHash, shardKey, expiresAt, unique ? WriteMode.UNIQUE : WriteMode.REPLACE);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    @Override
+    public ShardRouteRecord publish(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
+        return bind(namespace, lookupHash, shardKey, expiresAt, WriteMode.PUBLISH);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @Override
     public ShardRouteRecord reserveIfAbsent(String namespace, String lookupHash, long shardKey, Instant expiresAt) {
         if (expiresAt == null || !expiresAt.isAfter(clock.instant())) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "route reservation must have a future expiry");
         }
-        return bind(namespace, lookupHash, shardKey, expiresAt, true, true);
+        return bind(namespace, lookupHash, shardKey, expiresAt, WriteMode.RESERVE);
     }
 
-    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique,
-            boolean requireAbsent) {
+    private ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt,
+            WriteMode mode) {
         validate(namespace, lookupHash);
         if ("user-mobile".equals(namespace)) {
             if (mobileOwnerErased(shardKey)) {
                 throw new BusinessException(ErrorCode.CONFLICT, "erased account cannot acquire a mobile route");
             }
-            unique = true;
+            if (mode == WriteMode.REPLACE) {
+                mode = WriteMode.UNIQUE;
+            }
         }
         Instant normalizedExpiration = databasePrecision(expiresAt);
         String routeId = routeId(namespace, lookupHash);
         for (int attempt = 0; attempt < MAXIMUM_CAS_ATTEMPTS; attempt++) {
             ShardRouteEntity current = observed(routeId);
+            if (mode == WriteMode.PUBLISH && normalizedExpiration != null
+                    && !normalizedExpiration.isAfter(clock.instant())) {
+                throw new BusinessException(ErrorCode.CONFLICT, "committed route already expired");
+            }
             if (current == null) {
                 Instant now = databasePrecision(clock.instant());
                 ShardRouteEntity created =
@@ -86,8 +135,14 @@ public class ShardRouteService implements ShardRouteDirectory {
                     continue;
                 }
             }
-            if (!expired(current) && (requireAbsent || unique && current.getShardKey() != shardKey)) {
-                throw new BusinessException(ErrorCode.CONFLICT, "global route key already belongs to another entity");
+            if (!expired(current)) {
+                if (mode == WriteMode.RESERVE || mode != WriteMode.REPLACE && current.getShardKey() != shardKey) {
+                    throw new BusinessException(ErrorCode.CONFLICT,
+                            "global route key already belongs to another entity");
+                }
+                if (mode == WriteMode.PUBLISH && toDomain(current).covers(normalizedExpiration)) {
+                    return toDomain(current);
+                }
             }
             Instant now = databasePrecision(clock.instant());
             long nextVersion = current.getRouteVersion() + 1;

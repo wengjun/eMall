@@ -66,8 +66,6 @@ public class OrderFailureEventConsumer {
         }
         String reservationId = payload.inventoryReservationId();
         if (reservationId.isBlank()) {
-            consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED, ignored -> {
-            });
             return;
         }
         long skuId = inventoryService.reservationSku(reservationId);
@@ -79,7 +77,7 @@ public class OrderFailureEventConsumer {
                 event.legacyContract() && !event.payload().containsKey("quantity") ? null : payload.quantity();
         shardRoutingOperations.execute("processed_message", skuId, () -> {
             ownership.checkWrite("inventory", skuId);
-            return consumerTemplate.consume(event, EventTypes.ORDER_CANCELLED,
+            return consumerTemplate.consumeOwned(event, EventTypes.ORDER_CANCELLED, skuId,
                     ignored -> inventoryService.releaseInCurrentShard(reservationId, skuId, quantity));
         });
     }

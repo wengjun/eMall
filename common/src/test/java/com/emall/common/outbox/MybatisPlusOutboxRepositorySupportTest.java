@@ -27,6 +27,14 @@ class MybatisPlusOutboxRepositorySupportTest {
             };
 
     @Test
+    void rejectsALeaseBelowDatabasePrecisionBeforeScanning() {
+        assertThatThrownBy(
+                () -> repository.claimPublishable("owner", java.time.Instant.now(), java.time.Duration.ofNanos(999), 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.mockito.Mockito.verifyNoInteractions(mapper);
+    }
+
+    @Test
     void shouldClaimEventIdBeforeAllocatingAggregateVersion() {
         when(mapper.insert(any(OutboxEventRecord.class))).thenReturn(1);
         when(mapper.advanceAggregateVersion(any(), any())).thenReturn(1);

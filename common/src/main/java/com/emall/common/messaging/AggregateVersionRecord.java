@@ -13,6 +13,7 @@ import lombok.Setter;
 public class AggregateVersionRecord {
     @TableId(value = "consumer_aggregate_id", type = IdType.INPUT)
     private String consumerAggregateId;
+    private Long shardOwner;
     private String consumerName;
     private String aggregateType;
     private String aggregateId;

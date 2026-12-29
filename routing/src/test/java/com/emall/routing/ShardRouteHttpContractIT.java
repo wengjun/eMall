@@ -26,6 +26,30 @@ class ShardRouteHttpContractIT {
     private org.springframework.jdbc.core.JdbcTemplate sql;
 
     @Test
+    void committedPublicationCannotShortenARetryWindowOrStealAnOwner() {
+        String url = "http://localhost:" + port;
+        String hash = "9".repeat(64);
+        var client = new HttpShardRouteDirectory(RestClient.builder(), url, "route-contract-token");
+        var unauthorized = new HttpShardRouteDirectory(RestClient.builder(), url, "invalid");
+        var expiry = Instant.now().plusSeconds(1200).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        assertThatThrownBy(() -> unauthorized.publish("order-request", hash, 41, expiry))
+                .isInstanceOf(BusinessException.class);
+        var original = client.publish("order-request", hash, 41, expiry);
+        assertThat(original.expiresAt()).isEqualTo(expiry);
+        assertThat(client.publish("order-request", hash, 41, expiry.minusSeconds(10))).isEqualTo(original);
+        assertThatThrownBy(() -> client.publish("order-request", hash, 42, expiry.plusSeconds(1)))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.errorCode()).isEqualTo(ErrorCode.CONFLICT));
+        assertThat(client.resolve("order-request", hash)).contains(original);
+        var extended = client.publish("order-request", hash, 41, expiry.plusSeconds(300));
+        assertThat(extended.version()).isEqualTo(original.version() + 1);
+        assertThat(extended.expiresAt()).isEqualTo(expiry.plusSeconds(300));
+        assertThatThrownBy(() -> client.publish("order-request", hash, 41, Instant.EPOCH))
+                .isInstanceOf(BusinessException.class);
+        assertThat(client.resolve("order-request", hash)).contains(extended);
+    }
+
+    @Test
     void missingDirectoryTableCannotMasqueradeAsAnUnclaimedCoordinate() {
         var directory =
                 new HttpShardRouteDirectory(RestClient.builder(), "http://localhost:" + port, "route-contract-token");

@@ -49,7 +49,9 @@ class OutboxPublisherSupportTest {
         when(storage.claimPublishable(anyString(), any(), any(), anyInt())).thenAnswer(call -> {
             String table = ShardContext.resolveTableName("outbox_event");
             if (table.endsWith("_00")) {
-                return List.of(first, second);
+                String token = call.getArgument(0);
+                var deadline = Instant.now().plusSeconds(30);
+                return List.of(first.claimed(token, deadline), second.claimed(token, deadline));
             }
             subscribed.countDown();
             return List.of();
@@ -104,7 +106,8 @@ class OutboxPublisherSupportTest {
         var scanFailed = new java.util.concurrent.CountDownLatch(1);
         when(storage.claimPublishable(anyString(), any(), any(), anyInt()))
                 .thenAnswer(call -> switch (ShardContext.resolveTableName("outbox_event")) {
-                    case "outbox_event_00" -> List.of(event);
+                    case "outbox_event_00" ->
+                        List.of(event.claimed(call.getArgument(0), Instant.now().plusSeconds(30)));
                     case "outbox_event_07" -> {
                         scanFailed.countDown();
                         throw new IllegalStateException("unavailable shard");
@@ -179,6 +182,25 @@ class OutboxPublisherSupportTest {
         assertThat(resumed.get()).isEqualTo(3);
         org.mockito.Mockito.verify(storage, org.mockito.Mockito.times(8)).claimPublishable(anyString(), any(), any(),
                 anyInt());
+    }
+
+    @Test
+    void refusesExpiredMissingOrForeignLeasesBeforeSending() {
+        var storage = mock(OutboxRepository.class);
+        var event = orderEvent("delayed", "70006", 70006L).withAggregateVersion(1);
+        when(storage.claimPublishable(anyString(), any(), any(), anyInt())).thenAnswer(call -> {
+            String token = call.getArgument(0);
+            return List.of(event.claimed(token, Instant.EPOCH), event.claimed(token, null),
+                    event.claimed("other", Instant.now().plusSeconds(60)));
+        });
+        var target = new TestPublisher(storage, kafkaTemplate);
+        try {
+            assertThat(target.publishBatch(3)).isZero();
+            verifyNoInteractions(kafkaTemplate);
+            org.mockito.Mockito.verify(storage, org.mockito.Mockito.never()).finishClaim(anyString(), any());
+        } finally {
+            target.close();
+        }
     }
 
     @Test

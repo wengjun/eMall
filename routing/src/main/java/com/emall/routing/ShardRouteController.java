@@ -3,6 +3,7 @@ package com.emall.routing;
 import com.emall.common.api.ApiResponse;
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
+import com.emall.common.id.WorkerWindowAuthority.Window;
 import com.emall.common.operations.InternalOperationAuthorizer;
 import com.emall.common.sharding.ShardRouteCacheRebuildResult;
 import com.emall.common.sharding.ShardRouteIndex;
@@ -87,6 +88,13 @@ public class ShardRouteController {
         return ApiResponse.ok(new MobileRevocationReceipt(owner, lookupHash, released));
     }
 
+    @PutMapping("/{namespace}/{lookupHash}/publication")
+    public ApiResponse<ShardRouteRecord> publish(@PathVariable String namespace, @PathVariable String lookupHash,
+            @RequestHeader("X-Internal-Token") String token, @RequestBody BindRouteRequest request) {
+        authorize(token);
+        return ApiResponse.ok(service.publish(namespace, lookupHash, request.shardKey(), request.expiresAt()));
+    }
+
     @PostMapping("/{namespace}/{lookupHash}/reservation")
     public ApiResponse<ShardRouteRecord> reserve(@PathVariable String namespace, @PathVariable String lookupHash,
             @RequestHeader("X-Internal-Token") String token, @RequestBody BindRouteRequest request) {
@@ -104,6 +112,14 @@ public class ShardRouteController {
         }
         return ApiResponse.ok(service.changeExpiryIfCurrent(expected, request.expiresAt())
                 .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, "route revision no longer current")));
+    }
+
+    @PostMapping("/worker-windows")
+    public ApiResponse<Window> reserveWorkerWindow(@RequestHeader("X-Internal-Token") String token,
+            @RequestBody Window window) {
+        authorize(token);
+        service.reserveWorkerWindow(window);
+        return ApiResponse.ok(window);
     }
 
     @GetMapping

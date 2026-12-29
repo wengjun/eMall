@@ -71,6 +71,12 @@ public class OrderPaymentConfirmationService {
         return claimed.status() == OrderStatus.PAID || orderService.pay(command.orderId()).status() == OrderStatus.PAID;
     }
 
+    // Only a single database can resolve the receipt owner after losing the
+    // in-memory directory.
+    public long localOrderOwner(long orderId) {
+        return orderService.findInCurrentShard(orderId).userId();
+    }
+
     // The consumer establishes the shard and a local transaction before calling
     // this method.
     public void defer(OrderPaymentConfirmationCommand command, long userId) {

@@ -49,7 +49,7 @@ public class ShardRouteDirectoryProperties {
         return retention.get(namespace);
     }
 
-    Duration requiredWriteRetention(String namespace) {
+    public Duration requiredWriteRetention(String namespace) {
         var duration = retentionFor(namespace);
         if (duration == null || duration.compareTo(MINIMUM_WRITE_WINDOW) <= 0) {
             throw new IllegalStateException(namespace + " requires bounded retention longer than two minutes");

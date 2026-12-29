@@ -163,6 +163,10 @@ final class VirtualShardVersionWitness {
     }
 
     PhysicalShardPlacement baseline(String namespace, int shard) {
+        return layout(namespace).placement(shard);
+    }
+
+    ShardBaseLayout layout(String namespace) {
         requireConfigured();
         try {
             return jdbc.queryForObject(
@@ -173,7 +177,7 @@ final class VirtualShardVersionWitness {
                             if (!layout.fingerprint().equals(row.getString(2))) {
                                 throw unavailable();
                             }
-                            return layout.placement(shard);
+                            return layout;
                         } catch (JsonProcessingException e) {
                             throw unavailable(e);
                         }

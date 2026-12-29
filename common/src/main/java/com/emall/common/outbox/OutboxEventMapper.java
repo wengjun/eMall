@@ -23,12 +23,12 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEventRecord> {
             """)
     Long currentAggregateVersion(@Param("aggregateKey") String aggregateKey);
 
-    @Select("""
+    String HEADS = """
             SELECT candidate.*
             FROM outbox_event candidate
             WHERE (
                 (candidate.status IN ('NEW', 'FAILED') AND candidate.next_retry_at <= #{now})
-                OR (candidate.status = 'PROCESSING' AND candidate.claimed_until <= #{now})
+                OR (candidate.status = 'PROCESSING' AND candidate.claimed_until <= CURRENT_TIMESTAMP(6))
             )
             AND NOT EXISTS (
                 SELECT 1
@@ -46,9 +46,20 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEventRecord> {
                                    AND earlier.event_id < candidate.event_id)))
                   )
             )
+            """;
+    String HEAD_ORDER = """
             ORDER BY candidate.shard_id, candidate.aggregate_type, candidate.aggregate_id,
-                     candidate.aggregate_version, candidate.created_at
+                     candidate.aggregate_version, candidate.created_at, candidate.event_id
             LIMIT #{limit}
-            """)
+            """;
+
+    @Select(HEADS + HEAD_ORDER)
     List<OutboxEventRecord> selectPublishableHeads(@Param("now") LocalDateTime now, @Param("limit") int limit);
+
+    @Select(HEADS + """
+            AND (candidate.shard_id, candidate.aggregate_type, candidate.aggregate_id) >
+                (#{after.shardId}, #{after.aggregateType}, #{after.aggregateId})
+            """ + HEAD_ORDER)
+    List<OutboxEventRecord> selectPublishableHeadsAfter(@Param("now") LocalDateTime now, @Param("limit") int limit,
+            @Param("after") OutboxScanPosition after);
 }

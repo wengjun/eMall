@@ -163,9 +163,12 @@ public class OrderService {
     }
 
     public Order get(long orderId) {
-        long hint = shardRouteIndex.resolveRequired("order-id", Long.toString(orderId), orderId);
-        return shardRoutingOperations.executeRead("order_record", hint, () -> orderRepository.findById(orderId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found")));
+        return shardRouteIndex
+                .readById("order-id", orderId,
+                        owner -> shardRoutingOperations.executeRead("order_record", owner,
+                                () -> orderRepository.findById(orderId)),
+                        Order::userId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "order not found"));
     }
 
     public OrderPaymentSnapshot paymentSnapshot(long orderId) {

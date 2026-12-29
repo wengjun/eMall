@@ -8,9 +8,22 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface ShardRouteMapper extends BaseMapper<ShardRouteEntity> {
+    // A single conditional write serializes grants even across multiple routing
+    // instances.
+    @Update("""
+            UPDATE snowflake_worker_window
+               SET holder = #{holder}, start_ms = #{start}, end_ms = #{end}, revision = revision + 1
+             WHERE worker_id = #{worker}
+               AND (end_ms <= #{start}
+                    OR (holder = #{holder} AND start_ms <= #{start} AND end_ms <= #{end}))
+            """)
+    int reserveWorkerWindow(@Param("worker") long worker, @Param("holder") String holder, @Param("start") long start,
+            @Param("end") long end);
+
     // A left join retains the server role even for absent keys and empty pages.
     String ROLE = """
             (SELECT <choose><when test="_databaseId == 'H2'">TRUE</when>

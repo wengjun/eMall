@@ -4,9 +4,19 @@ import java.time.Instant;
 import java.util.Optional;
 
 public interface ShardRouteDirectory {
+    enum WriteMode {
+        REPLACE,
+        UNIQUE,
+        RESERVE,
+        PUBLISH
+    }
+
     Optional<ShardRouteRecord> resolve(String namespace, String lookupHash);
 
     ShardRouteRecord bind(String namespace, String lookupHash, long shardKey, Instant expiresAt, boolean unique);
+
+    /** Merge a committed business row without shortening a newer reservation. */
+    ShardRouteRecord publish(String namespace, String lookupHash, long shardKey, Instant expiresAt);
 
     Optional<ShardRouteRecord> changeExpiryIfCurrent(ShardRouteRecord expected, Instant expiresAt);
 

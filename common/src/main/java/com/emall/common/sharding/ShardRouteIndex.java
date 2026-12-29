@@ -13,6 +13,8 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.LongFunction;
+import java.util.function.ToLongFunction;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -65,11 +67,14 @@ public class ShardRouteIndex {
     }
 
     public void publishCommittedUnique(String namespace, String lookupKey, long shardKey, Instant createdAt) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("route publication must follow the business transaction");
+        }
         Duration retention = properties.retentionFor(namespace);
         Instant expiry = retention == null ? null : createdAt.plus(retention);
         if (expiry == null || expiry.isAfter(clock.instant())) {
             RouteCoordinates coordinates = coordinates(namespace, lookupKey);
-            cache(coordinates.cacheKey(), directory.bind(namespace, coordinates.lookupHash(), shardKey, expiry, true));
+            cache(coordinates.cacheKey(), directory.publish(namespace, coordinates.lookupHash(), shardKey, expiry));
         }
     }
 
@@ -113,15 +118,15 @@ public class ShardRouteIndex {
         }
         requireWriteWindow(expiry);
         var coordinates = coordinates(namespace, lookupKey);
-        var record = directory.bind(namespace, coordinates.lookupHash(), shardKey, expiry, true);
+        var record = directory.publish(namespace, coordinates.lookupHash(), shardKey, expiry);
         if (record == null || !namespace.equals(record.namespace())
                 || !coordinates.lookupHash().equals(record.lookupHash()) || record.shardKey() != shardKey
                 || (record.expiresAt() == null) != (expiry == null)) {
             throw new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE,
                     "directory did not confirm the requested owner");
         }
-        cache(coordinates.cacheKey(), record);
         requireWriteWindow(record.expiresAt());
+        cache(coordinates.cacheKey(), record);
     }
 
     private void requireWriteWindow(Instant expiry) {
@@ -205,6 +210,37 @@ public class ShardRouteIndex {
         if (cached.isPresent()) {
             return cached;
         }
+        return resolveDirectory(namespace, coordinates);
+    }
+
+    public <T> Optional<T> readById(String namespace, long id, LongFunction<Optional<T>> load,
+            ToLongFunction<T> owner) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("routed reads must start outside a business transaction");
+        }
+        var key = coordinates(namespace, Long.toString(id));
+        var hint = cached(key.cacheKey());
+        Optional<T> initial = Optional.empty();
+        if (hint.isPresent()) {
+            initial = load.apply(hint.getAsLong());
+            if (initial.isPresent() && owner.applyAsLong(initial.get()) == hint.getAsLong()) {
+                return initial;
+            }
+        }
+        // Recheck a miss or a row found on a shared physical shard only once.
+        var current = resolveDirectory(namespace, key);
+        if (current.isEmpty() && distributedRequired) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "required global shard route does not exist");
+        }
+        long target = current.orElse(id);
+        var found = hint.isPresent() && hint.getAsLong() == target ? initial : load.apply(target);
+        if (current.isPresent() && found.isPresent() && owner.applyAsLong(found.get()) != target) {
+            throw new BusinessException(ErrorCode.CONFLICT, "row owner does not match the global shard route");
+        }
+        return found;
+    }
+
+    private OptionalLong resolveDirectory(String namespace, RouteCoordinates coordinates) {
         Optional<ShardRouteRecord> route = directory.resolve(namespace, coordinates.lookupHash());
         metrics.increment(BusinessMetricNames.SHARD_ROUTE_DIRECTORY_LOOKUP, "result",
                 route.isPresent() ? "found" : "missing");
@@ -336,7 +372,7 @@ public class ShardRouteIndex {
         cache(key, route, false);
     }
 
-    private boolean cache(String key, ShardRouteRecord route, boolean requireWrite) {
+    private boolean cache(String key, ShardRouteRecord route, boolean rebuilding) {
         if (redisTemplate == null) {
             return false;
         }
@@ -354,10 +390,18 @@ public class ShardRouteIndex {
             throw new IllegalStateException("route cache TTL must be positive");
         }
         try {
+            if (rebuilding) {
+                // An older scan must not overwrite a concurrent live binding.
+                Boolean inserted = redisTemplate.opsForValue().setIfAbsent(key, Long.toString(route.shardKey()), ttl);
+                if (inserted == null) {
+                    throw new IllegalStateException("cache did not acknowledge the rebuild");
+                }
+                return inserted;
+            }
             redisTemplate.opsForValue().set(key, Long.toString(route.shardKey()), ttl);
             return true;
         } catch (RuntimeException ex) {
-            if (requireWrite) {
+            if (rebuilding) {
                 var unavailable =
                         new BusinessException(ErrorCode.DOWNSTREAM_UNAVAILABLE, "Redis cache rebuild write failed");
                 unavailable.initCause(ex);

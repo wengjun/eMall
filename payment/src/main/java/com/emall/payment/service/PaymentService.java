@@ -197,9 +197,12 @@ public class PaymentService {
 
     public PaymentOrder get(long paymentId) {
         requireDetached();
-        long hint = shardRouteIndex.resolveRequired("payment-id", Long.toString(paymentId), paymentId);
-        return shardRoutingOperations.executeRead("payment_order", hint, () -> paymentRepository.findById(paymentId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "payment not found")));
+        return shardRouteIndex
+                .readById("payment-id", paymentId,
+                        owner -> shardRoutingOperations.executeRead("payment_order", owner,
+                                () -> paymentRepository.findById(paymentId)),
+                        PaymentOrder::orderId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "payment not found"));
     }
 
     public PaymentOrder callback(String channelTradeNo, long paymentId, BigDecimal paidAmount) {

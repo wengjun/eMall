@@ -10,6 +10,7 @@ import com.emall.common.event.OutboxEvent;
 import com.emall.common.messaging.ConsumerExecutionResult;
 import com.emall.common.messaging.DeadMessageException;
 import com.emall.common.messaging.MessageConsumerTemplate;
+import com.emall.common.messaging.MessageReceiptKey;
 import com.emall.common.messaging.MybatisPlusProcessedMessageRepositorySupport;
 import com.emall.common.messaging.ProcessedMessageRecordMapper;
 import com.emall.common.metrics.BusinessMetrics;
@@ -46,6 +47,7 @@ class MessageConsumerTransactionIT {
         jdbcTemplate.execute("""
                 CREATE TABLE processed_message (
                     message_id VARCHAR(128) PRIMARY KEY,
+                    shard_owner BIGINT NULL,
                     processed_at TIMESTAMP(6) NOT NULL,
                     status VARCHAR(32) NOT NULL,
                     retry_count INT NOT NULL,
@@ -64,6 +66,34 @@ class MessageConsumerTransactionIT {
         mapper = new SqlSessionTemplate(factory.getObject()).getMapper(ProcessedMessageRecordMapper.class);
         receipts = new MybatisPlusProcessedMessageRepositorySupport(mapper) {
         };
+    }
+
+    @Test
+    void checksOwnersOnFailureReclaimsAndDoesNotReassignHistoricalReceipts() {
+        var correct = new MessageReceiptKey("failed-owner", 11L);
+        var foreign = new MessageReceiptKey("failed-owner", 10L);
+        assertThat(receipts.markFailed(correct, "failure", "failed")).isOne();
+        assertThatThrownBy(() -> receipts.markProcessing(foreign))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        assertThatThrownBy(() -> receipts.markFailed(foreign, "late", "other"))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        receipts.markDead(foreign, "late", "other");
+        assertThat(status(correct.messageId())).isEqualTo("FAILED:1");
+        assertThat(receipts.markProcessing(correct)).isTrue();
+        assertThatThrownBy(() -> receipts.markProcessed(foreign)).isInstanceOf(IllegalStateException.class);
+        assertThat(receipts.markFailed(correct, "again", "failed")).isEqualTo(2);
+        receipts.markDead(correct, "terminal", "dead");
+        assertThatThrownBy(() -> receipts.markProcessing(foreign))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        assertThatThrownBy(() -> receipts.markProcessing(correct)).isInstanceOf(DeadMessageException.class);
+        assertThat(status(correct.messageId())).isEqualTo("DEAD:2");
+
+        assertThat(receipts.markFailed("historical", "old", "failed")).isOne();
+        var retry = new MessageReceiptKey("historical", 11L);
+        assertThat(receipts.markProcessing(retry)).isTrue();
+        receipts.markProcessed(retry);
+        assertThat(status("historical")).isEqualTo("PROCESSED:1");
+        assertThat(mapper.selectById("historical").getShardOwner()).isNull();
     }
 
     @Test
@@ -109,12 +139,12 @@ class MessageConsumerTransactionIT {
         var resume = new CompletableFuture<Void>();
         var delayed = new MybatisPlusProcessedMessageRepositorySupport(mapper) {
             @Override
-            public int markFailed(String messageId, String errorCode, String lastError) {
+            public int markFailed(MessageReceiptKey key, String errorCode, String lastError) {
                 // Pause between the business rollback and the first write in the failure
                 // transaction.
                 rolledBack.complete(null);
                 resume.orTimeout(30, TimeUnit.SECONDS).join();
-                return super.markFailed(messageId, errorCode, lastError);
+                return super.markFailed(key, errorCode, lastError);
             }
         };
         var manager = new DataSourceTransactionManager(MYSQL.dataSource());

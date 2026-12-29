@@ -45,14 +45,14 @@ public final class SnowflakeIdGenerator {
             }
             timestamp = waitUntil(lastTimestamp);
         }
-        if (timestamp == lastTimestamp) {
-            sequence = (sequence + 1) & SEQUENCE_MASK;
-            if (sequence == 0) {
-                timestamp = waitNextMillis(timestamp);
-            }
-        } else {
-            sequence = 0L;
+        long nextSequence = timestamp == lastTimestamp ? (sequence + 1) & SEQUENCE_MASK : 0L;
+        if (timestamp == lastTimestamp && nextSequence == 0) {
+            timestamp = waitNextMillis(timestamp);
         }
+        // A pause or a clock wait can cross the grant boundary. Never consume a
+        // sequence on rejection.
+        workerIdLease.assertValidAt(timestamp);
+        sequence = nextSequence;
         lastTimestamp = timestamp;
         return ((timestamp - CUSTOM_EPOCH) << (WORKER_BITS + SEQUENCE_BITS)) | (workerId << SEQUENCE_BITS) | sequence;
     }
@@ -64,6 +64,7 @@ public final class SnowflakeIdGenerator {
     private long waitNextMillis(long timestamp) {
         long current = currentTimeMillis();
         while (current <= timestamp) {
+            workerIdLease.assertValid();
             Thread.onSpinWait();
             current = currentTimeMillis();
         }
@@ -73,6 +74,7 @@ public final class SnowflakeIdGenerator {
     private long waitUntil(long timestamp) {
         long current = currentTimeMillis();
         while (current < timestamp) {
+            workerIdLease.assertValid();
             Thread.onSpinWait();
             current = currentTimeMillis();
         }

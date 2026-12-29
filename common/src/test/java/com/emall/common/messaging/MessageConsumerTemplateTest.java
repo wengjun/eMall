@@ -112,6 +112,44 @@ class MessageConsumerTemplateTest {
     }
 
     @Test
+    void ownerConflictsCannotConsumeOrPoisonTheCorrectDelivery() {
+        var handled = new ArrayList<String>();
+        java.util.function.Consumer<OutboxEvent> handler = e -> handled.add(e.eventId());
+        String type = EventTypes.ORDER_PAID;
+        var first = event("first", 5);
+        var next = event("next", 6);
+        assertThatThrownBy(() -> template.consumeOwned(first, type, 0, handler))
+                .isInstanceOf(com.emall.common.event.EventContractException.class);
+        template.consumeOwned(first, type, 11, handler);
+        assertThatThrownBy(() -> template.consumeOwned(first, type, 10, handler))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThatThrownBy(() -> template.consume(first, type, handler))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThatThrownBy(() -> template.consumeOwned(next, type, 10, handler))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThat(template.consumeOwned(next, type, 11, handler)).isEqualTo(ConsumerExecutionResult.PROCESSED);
+        assertThat(template.consumeOwned(first, type, 11, handler)).isEqualTo(ConsumerExecutionResult.DUPLICATED);
+        assertThat(handled).containsExactly("first", "next");
+    }
+
+    @Test
+    void foreignRetriesCannotReopenFailedOrDeadReceipts() {
+        var correct = new MessageReceiptKey("retry", 11L);
+        var foreign = new MessageReceiptKey("retry", 10L);
+        assertThat(repository.markFailed(correct, "initial", "failed")).isOne();
+        assertThatThrownBy(() -> repository.markProcessing(foreign))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThatThrownBy(() -> repository.markFailed(foreign, "foreign", "failed"))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThat(repository.markProcessing(correct)).isTrue();
+        assertThat(repository.markFailed(correct, "again", "failed")).isEqualTo(2);
+        repository.markDead(correct, "dead", "failed");
+        assertThatThrownBy(() -> repository.markProcessing(foreign))
+                .isInstanceOf(MessageReceiptKey.OwnerConflict.class);
+        assertThatThrownBy(() -> repository.markProcessing(correct)).isInstanceOf(DeadMessageException.class);
+    }
+
+    @Test
     void shouldIgnoreStaleAggregateVersionWithoutInvokingHandler() {
         AtomicInteger handled = new AtomicInteger();
         OutboxEvent newest = event("event-1002", 2);

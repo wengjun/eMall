@@ -89,6 +89,35 @@ class SnowflakeIdGeneratorTest {
     }
 
     @Test
+    void sequenceOverflowMustRecheckTheLeaseWithoutReusingASequenceAfterRejection() {
+        var calls = new AtomicInteger();
+        var clock = new java.util.concurrent.atomic.AtomicLong(TEST_TIME);
+        WorkerIdLease lease = new WorkerIdLease() {
+            public long workerId() {
+                return 7;
+            }
+
+            public void assertValid() {
+            }
+
+            public void assertValidAt(long timestamp) {
+                if (timestamp == TEST_TIME + 1) {
+                    throw new IllegalStateException("new millisecond is not leased");
+                }
+            }
+        };
+        var generator = new SnowflakeIdGenerator(7, lease,
+                () -> calls.incrementAndGet() == 4098 ? TEST_TIME + 1 : clock.get(), 0);
+        long first = generator.nextId();
+        for (int i = 1; i < 4096; i++) {
+            assertThat(generator.nextId()).isEqualTo(first + i);
+        }
+        assertThatThrownBy(generator::nextId).hasMessageContaining("not leased");
+        clock.set(TEST_TIME + 2);
+        assertThat(generator.nextId()).isEqualTo(first + (2L << 22));
+    }
+
+    @Test
     void failsClosedWhenClockRollbackExceedsConfiguredBudget() {
         AtomicInteger call = new AtomicInteger();
         LongSupplier clock = () -> call.getAndIncrement() == 0 ? TEST_TIME + 10 : TEST_TIME;

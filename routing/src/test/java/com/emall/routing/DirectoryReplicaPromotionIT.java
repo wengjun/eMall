@@ -5,9 +5,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
+import com.emall.common.id.WorkerWindowAuthority.Window;
 import com.emall.testsupport.LocalMySql;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
@@ -45,6 +47,8 @@ class DirectoryReplicaPromotionIT {
             writer.tx.executeWithoutResult(s -> {
                 writer.routes.bind("user-mobile", MOBILE, 43, null, true);
                 assertThat(writer.routes.releaseErasedMobile(MOBILE, 43)).isTrue();
+                long now = System.currentTimeMillis();
+                writer.routes.reserveWorkerWindow(new Window(77, UUID.randomUUID(), now, now + 300_000));
             });
             writer.admin.execute("SET GLOBAL super_read_only=ON");
             String finalSource = writer.string("SELECT @@GLOBAL.gtid_executed");
@@ -53,13 +57,21 @@ class DirectoryReplicaPromotionIT {
                     finalSource)).isZero();
             assertRefusesAuthority(replica);
             assertRefusesAuthority(writer);
+            String watermark = "SELECT end_ms FROM snowflake_worker_window WHERE worker_id=77";
+            assertThat(replica.string(watermark)).isEqualTo("0");
             replica.admin.execute("START REPLICA SQL_THREAD");
             replica.awaitExecuted(finalSource);
+            assertThat(replica.string(watermark)).isEqualTo(writer.string(watermark)).isNotEqualTo("0");
             assertThat(replica.rows("payment-id", LATE)).isOne();
             assertRefusesAuthority(replica);
             replica.admin.execute("STOP REPLICA");
             assertThat(writer.string("SELECT @@GLOBAL.super_read_only")).isEqualTo("1");
             replica.admin.execute("SET GLOBAL read_only=OFF");
+            long now = System.currentTimeMillis();
+            var conflict = new Window(77, UUID.randomUUID(), now, now + 60_000);
+            assertThatThrownBy(() -> replica.tx.executeWithoutResult(s -> replica.routes.reserveWorkerWindow(conflict)))
+                    .isInstanceOfSatisfying(BusinessException.class,
+                            err -> assertThat(err.errorCode()).isEqualTo(ErrorCode.CONFLICT));
             replica.tx.executeWithoutResult(s -> {
                 assertThat(replica.routes.resolve("order-id", FIRST)).contains(first);
                 assertThat(replica.routes.resolve("payment-id", LATE)).contains(late);

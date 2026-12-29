@@ -22,10 +22,14 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
     }
 
     @Override
-    public boolean markProcessing(String messageId) {
+    public boolean markProcessing(MessageReceiptKey key) {
+        String messageId = key.messageId();
         Instant now = clock.instant();
         AtomicBoolean claimed = new AtomicBoolean();
         messages.compute(messageId, (ignored, existing) -> {
+            if (existing != null) {
+                key.checkOwner(existing.shardOwner());
+            }
             if (existing != null && existing.status() == ProcessedMessageStatus.DEAD) {
                 throw new DeadMessageException(messageId, null);
             }
@@ -33,8 +37,8 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
                     || processingLeaseExpired(existing, now)) {
                 claimed.set(true);
                 int retryCount = existing == null ? 0 : existing.retryCount();
-                return new ProcessedMessage(messageId, ProcessedMessageStatus.PROCESSING, retryCount, null, null, now,
-                        null);
+                return new ProcessedMessage(messageId, existing == null ? key.shardOwner() : existing.shardOwner(),
+                        ProcessedMessageStatus.PROCESSING, retryCount, null, null, now, null);
             }
             return existing;
         });
@@ -42,40 +46,66 @@ public class InMemoryProcessedMessageRepository implements ProcessedMessageRepos
     }
 
     @Override
-    public void markProcessed(String messageId) {
-        Instant now = clock.instant();
-        messages.compute(messageId, (ignored, existing) -> {
-            if (existing == null || existing.status() != ProcessedMessageStatus.PROCESSING) {
-                throw new IllegalStateException("message claim changed before completion");
+    public void rollbackRejectedClaim(MessageReceiptKey key) {
+        messages.computeIfPresent(key.messageId(), (id, existing) -> {
+            key.checkOwner(existing.shardOwner());
+            if (existing.status() != ProcessedMessageStatus.PROCESSING) {
+                return existing;
             }
-            return new ProcessedMessage(messageId, ProcessedMessageStatus.PROCESSED, existing.retryCount(), null, null,
-                    now, null);
+            if (existing.retryCount() == 0) {
+                return null;
+            }
+            return new ProcessedMessage(id, existing.shardOwner(), ProcessedMessageStatus.FAILED, existing.retryCount(),
+                    existing.lastErrorCode(), existing.lastError(), clock.instant(), null);
         });
     }
 
     @Override
-    public int markFailed(String messageId, String errorCode, String lastError) {
+    public void markProcessed(MessageReceiptKey key) {
+        String messageId = key.messageId();
+        Instant now = clock.instant();
+        messages.compute(messageId, (ignored, existing) -> {
+            if (existing != null) {
+                key.checkOwner(existing.shardOwner());
+            }
+            if (existing == null || existing.status() != ProcessedMessageStatus.PROCESSING) {
+                throw new IllegalStateException("message claim changed before completion");
+            }
+            return new ProcessedMessage(messageId, existing.shardOwner(), ProcessedMessageStatus.PROCESSED,
+                    existing.retryCount(), null, null, now, null);
+        });
+    }
+
+    @Override
+    public int markFailed(MessageReceiptKey key, String errorCode, String lastError) {
+        String messageId = key.messageId();
         Instant now = clock.instant();
         ProcessedMessage result = messages.compute(messageId, (ignored, existing) -> {
+            if (existing != null) {
+                key.checkOwner(existing.shardOwner());
+            }
             if (existing != null && (existing.status() == ProcessedMessageStatus.PROCESSED
                     || existing.status() == ProcessedMessageStatus.DEAD)) {
                 return existing;
             }
             int retryCount = existing == null ? 1 : existing.retryCount() + 1;
-            return new ProcessedMessage(messageId, ProcessedMessageStatus.FAILED, retryCount, errorCode, lastError, now,
-                    null);
+            return new ProcessedMessage(messageId, existing == null ? key.shardOwner() : existing.shardOwner(),
+                    ProcessedMessageStatus.FAILED, retryCount, errorCode, lastError, now, null);
         });
         return result.retryCount();
     }
 
     @Override
-    public void markDead(String messageId, String errorCode, String lastError) {
+    public void markDead(MessageReceiptKey key, String errorCode, String lastError) {
+        String messageId = key.messageId();
         Instant now = clock.instant();
-        messages.computeIfPresent(messageId,
-                (ignored, existing) -> existing.status() == ProcessedMessageStatus.FAILED
-                        ? new ProcessedMessage(messageId, ProcessedMessageStatus.DEAD, existing.retryCount(), errorCode,
-                                lastError, now, now)
-                        : existing);
+        messages.computeIfPresent(messageId, (ignored, existing) -> {
+            key.checkOwner(existing.shardOwner());
+            return existing.status() == ProcessedMessageStatus.FAILED
+                    ? new ProcessedMessage(messageId, existing.shardOwner(), ProcessedMessageStatus.DEAD,
+                            existing.retryCount(), errorCode, lastError, now, now)
+                    : existing;
+        });
     }
 
     private boolean processingLeaseExpired(ProcessedMessage message, Instant now) {

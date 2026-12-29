@@ -5,6 +5,10 @@ public interface WorkerIdLease extends AutoCloseable {
 
     void assertValid();
 
+    default void assertValidAt(long timestamp) {
+        assertValid();
+    }
+
     @Override
     default void close() {
     }

@@ -1,6 +1,7 @@
 package com.emall.common.sharding;
 
 import com.baomidou.mybatisplus.extension.plugins.inner.DynamicTableNameInnerInterceptor;
+import com.emall.common.id.WorkerWindowAuthority;
 import com.emall.common.metrics.BusinessMetrics;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -94,6 +95,21 @@ public class ShardRoutingAutoConfiguration {
                     properties.getEndpoint(), internalKey);
         }
         return new InMemoryShardRouteDirectory();
+    }
+
+    @Bean
+    @org.springframework.context.annotation.Lazy
+    @ConditionalOnMissingBean(WorkerWindowAuthority.class)
+    public WorkerWindowAuthority workerWindowAuthority(ShardRouteDirectoryProperties properties,
+            ObjectProvider<RestClient.Builder> builders, Environment environment, DirectoryHttpTransport transport) {
+        if (!StringUtils.hasText(properties.getEndpoint())) {
+            throw new IllegalStateException("Snowflake worker leasing requires a shared route directory");
+        }
+        String key = StringUtils.hasText(properties.getInternalOperationKey())
+                ? properties.getInternalOperationKey()
+                : environment.getProperty("emall.internal.operations-token", "");
+        return new HttpWorkerWindowAuthority(transport.maintenance(builders.getObject()), properties.getEndpoint(),
+                key);
     }
 
     @Bean

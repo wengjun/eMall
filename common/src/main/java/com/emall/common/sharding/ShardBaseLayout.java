@@ -63,6 +63,10 @@ public record ShardBaseLayout(int virtualShardCount, ShardRoutingProperties.KeyH
                 properties.getDefaultCellId(), properties.getShardCells(), tables);
     }
 
+    public int virtualShard(long businessKey) {
+        return ShardRoutingProperties.virtualShard(businessKey, keyHash, virtualShardCount);
+    }
+
     public PhysicalShardPlacement placement(int shard) {
         if (shard < 0 || shard >= virtualShardCount) {
             throw new IllegalArgumentException("virtual shard is outside the configured range");

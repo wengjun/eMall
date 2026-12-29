@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.common.api.ErrorCode;
 import com.emall.common.exception.BusinessException;
+import com.emall.common.id.WorkerWindowAuthority.Window;
 import com.emall.testsupport.LocalMySql;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
@@ -57,6 +59,8 @@ class DirectoryBackupRestoreIT {
                 var request = node.routes.resolve("order-request", REQUEST).orElseThrow();
                 assertThat(node.routes.changeExpiryIfCurrent(request, null)).isPresent();
                 assertThat(node.routes.releaseErasedMobile(MOBILE, 71)).isTrue();
+                long now = System.currentTimeMillis();
+                node.routes.reserveWorkerWindow(new Window(77, UUID.randomUUID(), now, now + 300_000));
             });
             expected = snapshot(node);
             stop = position(node);
@@ -79,9 +83,14 @@ class DirectoryBackupRestoreIT {
             var stale = snapshot(node);
             assertThat(stale.routes()).hasSameSizeAs(expected.routes()).isNotEqualTo(expected.routes());
             assertThat(stale.fences()).isNotEqualTo(expected.fences());
+            assertThat(stale.windows()).hasSize(1024).isNotEqualTo(expected.windows());
             client("mysql", target, node, replay, null, "--binary-mode", DATABASE);
-            assertThat(snapshot(node)).as("Every route revision, timestamp and owner fence at the cut")
-                    .isEqualTo(expected);
+            assertThat(snapshot(node)).as("Every route, owner fence and worker window at the cut").isEqualTo(expected);
+            long now = System.currentTimeMillis();
+            var conflict = new Window(77, UUID.randomUUID(), now, now + 60_000);
+            assertThatThrownBy(() -> node.tx.executeWithoutResult(s -> node.routes.reserveWorkerWindow(conflict)))
+                    .isInstanceOfSatisfying(BusinessException.class,
+                            e -> assertThat(e.errorCode()).isEqualTo(ErrorCode.CONFLICT));
             node.tx.executeWithoutResult(s -> {
                 assertThat(node.routes.resolve("order-id", ORDER)).isEmpty();
                 assertThat(node.routes.resolve("user-mobile", MOBILE)).isEmpty();
@@ -108,7 +117,8 @@ class DirectoryBackupRestoreIT {
 
     private Snapshot snapshot(DirectoryMySqlNode node) {
         return new Snapshot(node.admin.queryForList("SELECT * FROM global_shard_route ORDER BY route_id"),
-                node.admin.queryForList("SELECT * FROM user_mobile_owner_fence ORDER BY user_id"));
+                node.admin.queryForList("SELECT * FROM user_mobile_owner_fence ORDER BY user_id"),
+                node.admin.queryForList("SELECT * FROM snowflake_worker_window ORDER BY worker_id"));
     }
 
     private void client(String tool, LocalMySql db, DirectoryMySqlNode node, Path input, Path output, String... flags)
@@ -148,6 +158,7 @@ class DirectoryBackupRestoreIT {
     private record Position(String file, long offset) {
     }
 
-    private record Snapshot(List<Map<String, Object>> routes, List<Map<String, Object>> fences) {
+    private record Snapshot(List<Map<String, Object>> routes, List<Map<String, Object>> fences,
+            List<Map<String, Object>> windows) {
     }
 }
