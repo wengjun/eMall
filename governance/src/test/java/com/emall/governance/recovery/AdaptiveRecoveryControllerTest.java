@@ -11,6 +11,31 @@ import org.junit.jupiter.api.Test;
 
 class AdaptiveRecoveryControllerTest {
     @Test
+    void lateProbesCannotPromoteOrConsumeSlotsInANewRecoveryGeneration() {
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(Instant.EPOCH);
+        var policy = new AdaptiveRecoveryPolicy(1, 1, Duration.ofSeconds(1), 0.5, 0.5, 4, 8, Duration.ofSeconds(1),
+                Duration.ofSeconds(5));
+        var gate = new AdaptiveRecoveryController(policy, clock);
+        gate.tryAcquire(false).complete(false);
+        assertThat(gate.tryAcquire(false)).isNull();
+        when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(1));
+        var stale = gate.tryAcquire(true);
+        gate.tryAcquire(true).complete(false);
+        when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(2));
+        var next = gate.tryAcquire(false);
+        assertThat(next).isNotNull();
+        stale.complete(true);
+        stale.close();
+        assertThat(gate.tryAcquire(false)).isNull();
+        next.close();
+        next.complete(true);
+        when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(3));
+        assertThat(admitted(gate, false)).isTrue();
+        assertThat(gate.allowedTrafficRatio()).isEqualTo(0.5);
+    }
+
+    @Test
     void probesHaveConcurrencyAndRateLimitsAndLeaveRoomForConfirmation() {
         var clock = mock(Clock.class);
         when(clock.instant()).thenReturn(Instant.EPOCH);

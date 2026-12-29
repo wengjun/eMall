@@ -79,11 +79,17 @@ database:
   # Reserved for all application pools on the shared business database endpoint.
   shardConnections:
     sharedBudget: 800
-    serviceBudget: 80
+    # Covers the active generation and one still draining at the same peak.
+    serviceBudget: 160
     podBudget: 64
     poolSize: 1
     unshardedPoolSize: 4
     headroomPercent: 20
+
+gatewayConcurrency:
+  sharedBudget: 192000
+  perPod: 256
+  perRoute: 128
 
 migration:
   enabled: true

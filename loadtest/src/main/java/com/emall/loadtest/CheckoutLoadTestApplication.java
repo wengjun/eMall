@@ -45,7 +45,8 @@ public final class CheckoutLoadTestApplication {
             CapacityReport capacityReport = new CapacityReportAggregator().aggregate(List.of(workerReport));
             reportStore.writeCapacity(capacityReport);
             CapacityEvidence evidence =
-                    new CapacityEvidenceVerifier().verify(List.of(capacityReport), options.requiredRuns());
+                    new CapacityEvidenceVerifier().verify(List.of(capacityReport), options.requiredRuns(),
+                            options.targetHttpInflight(), id -> reportStore.readInflight(id, List.of(workerReport)));
             reportStore.writeEvidence(evidence);
             printEvidence(evidence, options.reportDirectory());
         }

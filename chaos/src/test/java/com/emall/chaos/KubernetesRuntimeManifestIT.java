@@ -379,11 +379,11 @@ class KubernetesRuntimeManifestIT {
 
     @Test
     void budgetIncludesUnshardedPoolsAtPeakReplicasDuringRollout() throws Exception {
-        var denied = render("--set", "database.shardConnections.sharedBudget=394");
+        var denied = render("--set", "database.shardConnections.sharedBudget=789");
         assertThat(denied.exitCode()).isNotZero();
         assertThat(denied.output())
-                .contains("combined application pools exceed shared database connection budget: 316 > 315");
-        assertThat(render("--set", "database.shardConnections.sharedBudget=395").exitCode()).isZero();
+                .contains("combined application pools exceed shared database connection budget: 632 > 631");
+        assertThat(render("--set", "database.shardConnections.sharedBudget=790").exitCode()).isZero();
         var allowed = render("--set", "database.shardConnections.unshardedPoolSize=8");
         assertThat(allowed.exitCode()).as(allowed.output()).isZero();
         var ceilings = new LinkedHashMap<String, Integer>();
@@ -418,8 +418,49 @@ class KubernetesRuntimeManifestIT {
             int added = extra.endsWith("%")
                     ? (max * Integer.parseInt(extra.substring(0, extra.length() - 1)) + 99) / 100
                     : Integer.parseInt(extra);
-            assertThat((max + added) * size).as(name).isLessThanOrEqualTo(64);
+            assertThat(2 * (max + added) * size).as(name).isLessThanOrEqualTo(128);
         });
+    }
+
+    @Test
+    void limitsLivePodsAndReservesAFullDrainingGeneration() throws Exception {
+        var tooSmall = render("--set", "database.shardConnections.serviceBudget=159");
+        assertThat(tooSmall.exitCode()).isNotZero();
+        assertThat(tooSmall.output()).contains("shard connection budget cannot fit");
+        var denied = render("--set", "gatewayConcurrency.sharedBudget=4095");
+        assertThat(denied.exitCode()).isNotZero();
+        assertThat(denied.output()).contains("gateway concurrency budget cannot fit");
+        var invalid = render("--set", "gatewayConcurrency.perRoute=257");
+        assertThat(invalid.exitCode()).isNotZero();
+        assertThat(invalid.output()).contains("gateway route limit exceeds pod limit");
+        var fixed = render("--set", "progressiveDelivery.maxSurge=2", "--set", "gatewayConcurrency.sharedBudget=4096");
+        assertThat(fixed.exitCode()).as(fixed.output()).isZero();
+        var limits = new LinkedHashMap<String, Integer>();
+        var planned = new LinkedHashMap<String, String>();
+        for (Object doc : yaml().loadAll(fixed.output())) {
+            if (!(doc instanceof Map<?, ?> resource)) {
+                continue;
+            }
+            String name = ((Map<?, ?>) resource.get("metadata")).get("name").toString();
+            if ("HorizontalPodAutoscaler".equals(resource.get("kind"))) {
+                var spec = (Map<?, ?>) resource.get("spec");
+                limits.put(name, (Integer) spec.get("maxReplicas"));
+            } else if ("Rollout".equals(resource.get("kind"))) {
+                var template = (Map<?, ?>) ((Map<?, ?>) resource.get("spec")).get("template");
+                var pod = (Map<?, ?>) template.get("spec");
+                for (var e : mapList(mapList(pod.get("containers")).get(0).get("env"))) {
+                    if ("EMALL_SHARDING_DATASOURCE_PLANNEDMAXREPLICAS".equals(e.get("name"))) {
+                        planned.put(name, e.get("value").toString());
+                    }
+                    if ("gateway".equals(name) && e.get("name").toString().startsWith("EMALL_GATEWAY_CONCURRENCY_")) {
+                        planned.put(e.get("name").toString(), e.get("value").toString());
+                    }
+                }
+            }
+        }
+        assertThat(limits).containsEntry("gateway", 6).containsEntry("order", 6);
+        assertThat(planned).containsEntry("order", "16").containsEntry("EMALL_GATEWAY_CONCURRENCY_PERPOD", "256")
+                .containsEntry("EMALL_GATEWAY_CONCURRENCY_PERROUTE", "128");
     }
 
     @Test

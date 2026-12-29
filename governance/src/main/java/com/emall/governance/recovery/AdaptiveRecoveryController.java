@@ -42,6 +42,36 @@ public final class AdaptiveRecoveryController {
         }
     }
 
+    public Permit tryAcquire(boolean priority) {
+        Ticket ticket = acquire(priority);
+        return ticket == null ? null : new Permit(ticket);
+    }
+
+    // A canceled asynchronous request releases its probe without voting on
+    // downstream health.
+    public final class Permit implements AutoCloseable {
+        private Ticket ticket;
+
+        private Permit(Ticket ticket) {
+            this.ticket = ticket;
+        }
+
+        public synchronized void complete(boolean success) {
+            if (ticket != null) {
+                finish(ticket, success);
+                ticket = null;
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            if (ticket != null) {
+                finish(ticket, null);
+                ticket = null;
+            }
+        }
+    }
+
     private synchronized Ticket acquire(boolean priority) {
         Instant now = clock.instant();
         if (state == DownstreamState.OPEN) {
@@ -81,11 +111,14 @@ public final class AdaptiveRecoveryController {
         return new Ticket(generation, true, System.nanoTime());
     }
 
-    private synchronized void finish(Ticket ticket, boolean success) {
+    private synchronized void finish(Ticket ticket, Boolean success) {
+        if (ticket.generation() != generation) {
+            return;
+        }
         if (ticket.probe()) {
             probes--;
         }
-        if (ticket.generation() != generation) {
+        if (success == null) {
             return;
         }
         if (ticket.probe() && System.nanoTime() - ticket.started() > policy.maxProbeLatency().toNanos()) {
@@ -104,6 +137,7 @@ public final class AdaptiveRecoveryController {
             ratio = 0;
             successes = 0;
             failures = 0;
+            probes = 0;
         }
     }
 

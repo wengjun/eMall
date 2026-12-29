@@ -32,7 +32,8 @@ final class CapacityReportCoordinator {
             reportStore.writeCapacity(report);
             reports.add(report);
         });
-        CapacityEvidence evidence = verifier.verify(reports, options.requiredRuns());
+        CapacityEvidence evidence = verifier.verify(reports, options.requiredRuns(), options.targetHttpInflight(),
+                id -> reportStore.readInflight(id, byRun.get(id)));
         reportStore.writeEvidence(evidence);
         if (options.requireVerifiedEvidence() && !"VERIFIED".equals(evidence.status())) {
             throw new IllegalStateException("capacity evidence gate failed: " + String.join("; ", evidence.reasons()));

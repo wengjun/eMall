@@ -15,9 +15,10 @@ final class CapacityEvidenceVerifier {
             Set.of("constant", "step", "spike", "soak", "fault_recovery", "breakpoint");
     private static final double MAX_QPS_COEFFICIENT_OF_VARIATION = 0.10;
 
-    CapacityEvidence verify(List<CapacityReport> reports, int requiredRepetitions) {
-        if (requiredRepetitions <= 0) {
-            throw new IllegalArgumentException("required repetitions must be positive");
+    CapacityEvidence verify(List<CapacityReport> reports, int requiredRepetitions, long targetHttpInflight,
+            java.util.function.ToLongFunction<String> readInflight) {
+        if (requiredRepetitions <= 0 || targetHttpInflight <= 0) {
+            throw new IllegalArgumentException("required repetitions and HTTP target must be positive");
         }
         List<CapacityReport> sorted = reports.stream().sorted(Comparator.comparing(CapacityReport::runId)).toList();
         List<String> reasons = new ArrayList<>();
@@ -99,21 +100,41 @@ final class CapacityEvidenceVerifier {
         if (!baselines.isEmpty() && coefficientOfVariation > MAX_QPS_COEFFICIENT_OF_VARIATION) {
             reasons.add("constant baseline QPS coefficient of variation exceeded 10%");
         }
-        boolean targetMet = List.of("constant", "step", "soak").stream()
-                .flatMap(pattern -> byPattern.getOrDefault(pattern, List.of()).stream())
-                .allMatch(report -> report.capacityModel().targetMet());
+        boolean targetMet =
+                List.of("constant", "step", "soak").stream().allMatch(pattern -> byPattern.containsKey(pattern)
+                        && byPattern.get(pattern).stream().allMatch(report -> report.capacityModel().targetMet()));
         if (!targetMet) {
             reasons.add("horizontal capacity model did not meet the peak concurrency target");
         }
 
+        var observations = new java.util.TreeMap<String, Long>();
+        var spikes = byPattern.getOrDefault("spike", List.of());
+        for (var spike : spikes) {
+            try {
+                long bound = readInflight.applyAsLong(spike.runId());
+                if (bound < 0 || bound > spike.metrics().peakInflight()
+                        || bound > (long) spike.expectedWorkers() * spike.maxInflightPerWorker()) {
+                    reasons.add("gateway observation exceeds generator bounds: " + spike.runId());
+                    continue;
+                }
+                observations.put(spike.runId(), bound);
+                if (bound < targetHttpInflight) {
+                    reasons.add("measured HTTP in-flight lower bound below target: " + spike.runId());
+                }
+            } catch (IllegalArgumentException ex) {
+                reasons.add(spike.runId() + ": " + ex.getMessage());
+            }
+        }
+        boolean httpTargetMet = observations.size() == spikes.size() && observations.size() >= requiredRepetitions
+                && observations.values().stream().allMatch(bound -> bound >= targetHttpInflight);
         int eligibleRuns =
                 (int) sorted.stream().filter(report -> "PREPRODUCTION_RUN_ELIGIBLE".equals(report.status())).count();
         long worstP99 = sorted.stream().mapToLong(report -> report.metrics().p99Micros()).max().orElse(0L);
-        return new CapacityEvidence(1, reasons.isEmpty() ? "VERIFIED" : "UNVERIFIED", requiredRepetitions, eligibleRuns,
+        return new CapacityEvidence(2, reasons.isEmpty() ? "VERIFIED" : "UNVERIFIED", requiredRepetitions, eligibleRuns,
                 sorted.stream().map(CapacityReport::runId).toList(), byPattern.keySet().stream().sorted().toList(),
                 environments.size() == 1 ? environments.iterator().next() : "mixed",
                 commits.size() == 1 ? commits.iterator().next() : "mixed", meanQps, coefficientOfVariation, worstP99,
-                targetMet, List.copyOf(reasons));
+                targetMet, targetHttpInflight, Map.copyOf(observations), httpTargetMet, List.copyOf(reasons));
     }
 
     private double meanQps(List<CapacityReport> reports) {

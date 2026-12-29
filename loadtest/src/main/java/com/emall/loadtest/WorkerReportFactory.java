@@ -37,14 +37,14 @@ final class WorkerReportFactory {
                 new WorkerReport.CapacityInputs(options.cellCount(), options.scalingEfficiency(),
                         options.capacityHeadroom(), options.targetPeakConcurrency(), options.sessionThinkSeconds());
 
-        return new WorkerReport(1, options.runId(), options.worker().index(), options.worker().count(),
-                options.role().name().toLowerCase(), options.scenario().cliName(),
+        return new WorkerReport(WorkerReport.CURRENT_SCHEMA, options.runId(), options.worker().index(),
+                options.worker().count(), options.role().name().toLowerCase(), options.scenario().cliName(),
                 options.pattern().name().toLowerCase(), startedAt.toString(), finishedAt.toString(), elapsed.toMillis(),
                 options.ratePerSecond(), options.localRate(options.ratePerSecond()), options.maxInflight(),
                 requestMetrics, HistogramCodec.encode(snapshot.histogram()), stageReports(options, snapshot.stages()),
                 generator, metadata, dataModel,
                 SaturationMetricsReader.readForRun(options.saturationFile(), options.runId(), false), thresholds,
-                capacityInputs, options.faultExperiment());
+                capacityInputs, options.faultExperiment(), options.duration().toMillis());
     }
 
     private static List<WorkerReport.StageReport> stageReports(LoadTestOptions options,

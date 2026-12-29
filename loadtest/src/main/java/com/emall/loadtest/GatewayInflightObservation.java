@@ -22,7 +22,17 @@ import java.util.concurrent.TimeUnit;
 final class GatewayInflightObservation {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration ROUND_TIMEOUT = Duration.ofSeconds(5);
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(ROUND_TIMEOUT).build();
+    private static final int MAX_PODS = 8192;
+    private static final int PARALLEL_READS = 64;
+    private final HttpClient http;
+
+    GatewayInflightObservation() {
+        this(HttpClient.newBuilder().connectTimeout(ROUND_TIMEOUT).build());
+    }
+
+    GatewayInflightObservation(HttpClient http) {
+        this.http = http;
+    }
 
     record Count(UUID incarnation, long value) {
     }
@@ -31,12 +41,39 @@ final class GatewayInflightObservation {
     }
 
     record Sample(String runId, String observedAt, long routedHttpInflightLowerBound, List<Pod> pods) {
+        long verifiedBound(String expectedRun, List<WorkerReport> workers) {
+            Instant cut = Instant.parse(observedAt);
+            if (!expectedRun.equals(runId) || workers.isEmpty() || pods == null || pods.isEmpty()
+                    || pods.size() > MAX_PODS) {
+                throw new IllegalArgumentException("Missing or mismatched gateway observation");
+            }
+            for (var worker : workers) {
+                if (!runId.equals(worker.runId()) || !worker.coversSpike(cut)) {
+                    throw new IllegalArgumentException("Observation outside the common worker spike window");
+                }
+            }
+            var seen = new HashSet<UUID>();
+            long total = 0;
+            for (var pod : pods) {
+                if (pod == null || pod.incarnation() == null || !seen.add(pod.incarnation())
+                        || pod.startedBeforeCut() < 0 || pod.finishedAfterCut() < 0
+                        || pod.startedBeforeCut() >= (1L << 53) || pod.finishedAfterCut() >= (1L << 53)
+                        || pod.lowerBound() != Math.max(0, pod.startedBeforeCut() - pod.finishedAfterCut())) {
+                    throw new IllegalArgumentException("Invalid gateway counters or duplicate incarnation");
+                }
+                total = Math.addExact(total, pod.lowerBound());
+            }
+            if (total != routedHttpInflightLowerBound) {
+                throw new IllegalArgumentException("Inconsistent gateway observation total");
+            }
+            return total;
+        }
     }
 
     Sample observe(String runId, List<URI> pods) throws Exception {
         if (runId == null || !runId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") || pods.isEmpty()
-                || pods.size() > 256) {
-            throw new IllegalArgumentException("expected a run ID and 1 to 256 distinct gateway origins");
+                || pods.size() > MAX_PODS) {
+            throw new IllegalArgumentException("expected a run ID and 1 to " + MAX_PODS + " distinct gateway origins");
         }
         for (var uri : pods) {
             if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || uri.getHost() == null
@@ -66,6 +103,15 @@ final class GatewayInflightObservation {
     }
 
     private List<Count> round(List<URI> pods, String phase) throws Exception {
+        // Complete all start batches before the shared cut, never one cut per batch.
+        var result = new ArrayList<Count>(pods.size());
+        for (int from = 0; from < pods.size(); from += PARALLEL_READS) {
+            result.addAll(batch(pods.subList(from, Math.min(pods.size(), from + PARALLEL_READS)), phase));
+        }
+        return result;
+    }
+
+    private List<Count> batch(List<URI> pods, String phase) throws Exception {
         String metric = "emall.gateway.routed." + phase;
         var requests = new ArrayList<CompletableFuture<HttpResponse<byte[]>>>();
         try {

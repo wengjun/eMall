@@ -17,7 +17,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{/* Compute both the HPA ceiling and the pool planner's peak (including rollout surge). */}}
+{{/* Reserve one full draining generation in addition to the live pods and surge. */}}
 {{- define "emall.replicaPlan" -}}
 {{- $root := .root.Values -}}
 {{- $svc := .service -}}
@@ -26,18 +26,30 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $desired := int (default (default $root.serviceDefaults.replicas $tier.replicas) $svc.replicas) -}}
 {{- $peak := $desired -}}
 {{- $connections := 0 -}}
+{{- $perPod := int64 0 -}}
+{{- $podLimit := int64 0 -}}
+{{- $resource := "shard connection" -}}
 {{- if and $svc.sharding (eq $svc.database false) -}}{{ fail "sharded service requires a database" }}{{- end -}}
-{{- if ne $svc.database false -}}
+{{- if eq $svc.name "gateway" -}}
+  {{- if ne $svc.database false -}}{{ fail "gateway must not own a database" }}{{- end -}}
+  {{- $cfg := $root.gatewayConcurrency -}}
+  {{- if gt (int $cfg.perRoute) (int $cfg.perPod) -}}{{ fail "gateway route limit exceeds pod limit" }}{{- end -}}
+  {{- $podLimit = div $cfg.sharedBudget $cfg.perPod -}}
+  {{- $resource = "gateway concurrency" -}}
+{{- else if ne $svc.database false -}}
   {{- $cfg := $root.database.shardConnections -}}
   {{- $allowance := int (default $cfg.serviceBudget $svc.shardConnectionBudget) -}}
-  {{- $perPod := int64 $cfg.unshardedPoolSize -}}
+  {{- $perPod = int64 $cfg.unshardedPoolSize -}}
   {{- if $svc.sharding -}}
     {{- $shards := int $root.global.env.EMALL_DB_SHARD_COUNT -}}
     {{- if lt $shards 1 -}}{{ fail "EMALL_DB_SHARD_COUNT must be positive" }}{{- end -}}
     {{- $perPod = mul $shards (int $cfg.poolSize) -}}
   {{- end -}}
   {{- if gt $perPod (int64 $cfg.podBudget) -}}{{ fail (printf "%s: pod connection budget exceeded" $svc.name) }}{{- end -}}
-  {{- $podLimit := div (mul $allowance (sub 100 $cfg.headroomPercent)) (mul 100 $perPod) -}}
+  {{- $podLimit = div (mul $allowance (sub 100 $cfg.headroomPercent)) (mul 100 $perPod) -}}
+{{- end -}}
+{{- if or (ne $svc.database false) (eq $svc.name "gateway") -}}
+  {{- $podLimit = div $podLimit 2 -}}
   {{- $surge := toString $root.progressiveDelivery.maxSurge -}}
   {{- $fixed := 0 -}}
   {{- $pct := 0 -}}
@@ -48,14 +60,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   {{- else -}}{{ fail "invalid progressiveDelivery.maxSurge" }}{{- end -}}
   {{- $limit := div (mul (sub $podLimit $fixed) 100) (add 100 $pct) -}}
   {{- if or (gt $desired $limit) (and $hpa.enabled (gt (int $hpa.minReplicas) $limit)) -}}
-    {{- fail (printf "%s: shard connection budget cannot fit required replicas and surge" $svc.name) -}}
+    {{- fail (printf "%s: %s budget cannot fit required replicas and surge plus draining pods" $svc.name $resource) -}}
   {{- end -}}
   {{- if $hpa.enabled -}}
     {{- $_ := set $hpa "maxReplicas" (min $hpa.maxReplicas $limit) -}}
     {{- if gt (int $hpa.minReplicas) (int $hpa.maxReplicas) -}}{{ fail "HPA minimum exceeds maximum" }}{{- end -}}
     {{- $peak = max $desired $hpa.maxReplicas -}}
   {{- end -}}
-  {{- $peak = add $peak $fixed (div (add 99 (mul $peak $pct)) 100) -}}
+  {{- $peak = mul 2 (add $peak $fixed (div (add 99 (mul $peak $pct)) 100)) -}}
   {{- $connections = mul $peak $perPod -}}
 {{- end -}}
 {{- dict "autoscaling" $hpa "desired" $desired "peak" $peak "connections" $connections | toJson -}}

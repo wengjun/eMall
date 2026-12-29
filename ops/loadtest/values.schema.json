@@ -3,6 +3,13 @@
   "type": "object",
   "required": ["mode", "runId", "image", "baseUrl", "workers", "ratePerSecond", "durationSeconds"],
   "properties": {
+    "evidence": {
+      "type": "object",
+      "required": ["targetHttpInflight"],
+      "properties": {
+        "targetHttpInflight": {"type": "string", "pattern": "^[1-9][0-9]{0,17}$"}
+      }
+    },
     "mode": {"type": "string", "enum": ["worker", "coordinator"]},
     "runId": {"type": "string", "pattern": "^[a-z0-9._-]+$", "minLength": 1},
     "baseUrl": {"type": "string", "pattern": "^https?://"},

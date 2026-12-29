@@ -148,6 +148,12 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- if eq .name "gateway" }}
+            - name: EMALL_GATEWAY_CONCURRENCY_PERPOD
+              value: {{ $.Values.gatewayConcurrency.perPod | quote }}
+            - name: EMALL_GATEWAY_CONCURRENCY_PERROUTE
+              value: {{ $.Values.gatewayConcurrency.perRoute | quote }}
+            {{- end }}
             {{- if has .name (list "inventory" "order" "payment") }}
             {{- range $key := list "EMALL_RPC_PROTOCOL" "EMALL_DUBBO_REGISTRY_ADDRESS" "EMALL_DUBBO_PORT" }}
             - name: {{ $key }}
@@ -182,7 +188,8 @@ spec:
             {{- $cfg := $.Values.database.shardConnections }}
             {{- $allocation := default $cfg.serviceBudget .shardConnectionBudget }}
             {{- range $key, $_ := .env }}
-            {{- if or (hasPrefix "EMALL_SHARDING_DATASOURCE_" $key) (hasPrefix "EMALL_SHARDING_DATABASE" $key) (eq $key "EMALL_DB_SHARD_COUNT") }}
+            {{- $normalized := upper (replace "_" "" $key) }}
+            {{- if or (hasPrefix "EMALLSHARDINGDATASOURCE" $normalized) (hasPrefix "EMALLSHARDINGDATABASE" $normalized) (eq $normalized "EMALLDBSHARDCOUNT") }}
             {{- fail (printf "%s: configure shard counts and pool budgets through chart values, not service.env" $key) }}
             {{- end }}
             {{- end }}
@@ -216,6 +223,9 @@ spec:
               value: "0"
             {{- end }}
             {{- range $name, $value := .env }}
+            {{- if hasPrefix "EMALLGATEWAYCONCURRENCY" (upper (replace "_" "" $name)) }}
+            {{- fail "configure gateway concurrency through gatewayConcurrency" }}
+            {{- end }}
             {{- if hasPrefix "EMALL_ROUTING_WITNESS_" (upper $name) }}
             {{- fail "configure the independent witness through database.witnessSecretName" }}
             {{- end }}

@@ -25,7 +25,8 @@ import reactor.core.publisher.Sinks;
 @SpringBootTest(classes = {GatewayApplication.class, RoutedExchangeActuatorIT.Probe.class},
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"spring.main.web-application-type=reactive", "management.tracing.enabled=false",
-                "emall.security.auth.enabled=false"})
+                "emall.security.auth.enabled=false", "emall.gateway.concurrency.per-pod=3",
+                "emall.gateway.concurrency.per-route=2"})
 class RoutedExchangeActuatorIT {
     @TestConfiguration(proxyBeanMethods = false)
     static class Probe {
@@ -56,6 +57,9 @@ class RoutedExchangeActuatorIT {
         var second = http.sendAsync(request("/probe/hold"), HttpResponse.BodyHandlers.discarding());
         try {
             assertThat(probe.both.await(10, TimeUnit.SECONDS)).isTrue();
+            var rejected = http.send(request("/probe/hold"), HttpResponse.BodyHandlers.discarding());
+            assertThat(rejected.statusCode()).isEqualTo(503);
+            assertThat(rejected.headers().firstValue("Retry-After")).contains("1");
             var started = metric("started");
             var finished = metric("finished");
             assertThat(incarnation(started)).isEqualTo(incarnation(finished));
@@ -66,6 +70,9 @@ class RoutedExchangeActuatorIT {
         }
         assertThat(first.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
         assertThat(second.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(http.send(request("/probe/hold"), HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(200);
+        assertThat(count(metric("started")) - count(baseline)).isEqualTo(3);
         assertThat(count(metric("finished"))).isEqualTo(count(metric("started")));
     }
 

@@ -71,6 +71,8 @@ final class CapacityReportAggregator {
                 throw new IllegalArgumentException("duplicate worker index " + worker.workerIndex());
             }
             if (!worker.runId().equals(first.runId()) || worker.workerCount() != first.workerCount()
+                    || worker.schemaVersion() != first.schemaVersion()
+                    || worker.scheduledDurationMillis() != first.scheduledDurationMillis()
                     || worker.globalTargetQps() != first.globalTargetQps()
                     || worker.maxInflight() != first.maxInflight()
                     || !worker.faultExperiment().equals(first.faultExperiment())
@@ -183,6 +185,9 @@ final class CapacityReportAggregator {
         }
         if (!scenarioOutcomePassed(first, metrics, stages)) {
             reasons.add("scenario acceptance thresholds were not met");
+        }
+        if (first.schemaVersion() != WorkerReport.CURRENT_SCHEMA || first.scheduledDurationMillis() <= 0) {
+            reasons.add("worker schema or scheduled duration cannot establish the measurement window");
         }
         if (!"preproduction".equalsIgnoreCase(first.metadata().evidenceScope())) {
             reasons.add("evidence scope is not preproduction");

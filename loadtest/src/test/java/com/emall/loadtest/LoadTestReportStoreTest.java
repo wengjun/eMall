@@ -20,7 +20,7 @@ class LoadTestReportStoreTest {
         Path workerPath = store.writeWorker(worker);
         CapacityReport report = new CapacityReportAggregator().aggregate(List.of(worker));
         store.writeCapacity(report);
-        CapacityEvidence evidence = new CapacityEvidenceVerifier().verify(List.of(report), 2);
+        CapacityEvidence evidence = new CapacityEvidenceVerifier().verify(List.of(report), 2, 1, id -> 0);
         store.writeEvidence(evidence);
 
         assertThat(store.readWorkers()).containsExactly(worker);

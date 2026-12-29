@@ -31,8 +31,8 @@ class LoadTestHelmChartIT {
         assertThat(worker).contains("completionMode: Indexed").contains("EMALL_LOAD_WORKER_INDEX")
                 .contains("batch.kubernetes.io/job-completion-index").contains("topologySpreadConstraints:")
                 .contains("readOnlyRootFilesystem: true").contains("accessModes:").contains("ReadWriteMany");
-        assertThat(coordinator).contains("EMALL_LOAD_EVIDENCE_RUN_IDS").contains("EMALL_LOAD_REQUIRE_VERIFIED_EVIDENCE")
-                .contains("value: coordinator");
+        assertThat(coordinator).contains("EMALL_LOAD_TARGET_HTTP_INFLIGHT").contains("EMALL_LOAD_EVIDENCE_RUN_IDS")
+                .contains("EMALL_LOAD_REQUIRE_VERIFIED_EVIDENCE").contains("value: coordinator");
     }
 
     private String render(Path helm, String mode) throws IOException, InterruptedException {

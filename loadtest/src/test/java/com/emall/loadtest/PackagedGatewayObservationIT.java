@@ -13,7 +13,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.nio.file.FileSystemException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -95,7 +98,7 @@ class PackagedGatewayObservationIT {
                 "--spring.cloud.nacos.config.enabled=false", "--spring.cloud.nacos.config.import-check.enabled=false",
                 "--spring.cloud.sentinel.enabled=false", "--management.tracing.enabled=false",
                 "--emall.security.auth.enabled=false", "--management.endpoints.web.exposure.include=metrics",
-                "--spring.cloud.gateway.routes[0].id=held",
+                "--emall.gateway.concurrency.request-timeout=90s", "--spring.cloud.gateway.routes[0].id=held",
                 "--spring.cloud.gateway.routes[0].predicates[0]=Path=/hold/**",
                 "--spring.cloud.gateway.routes[0].uri=http://127.0.0.1:" + backend).directory(work.toFile())
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
@@ -161,5 +164,24 @@ class PackagedGatewayObservationIT {
             process.destroyForcibly();
             assertThat(process.waitFor(10, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @AfterEach
+    void awaitGatewayLogs() {
+        if (!System.getProperty("os.name").startsWith("Windows")) {
+            return;
+        }
+        // A terminated Windows process may still own the redirected logs during JUnit
+        // cleanup.
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .ignoreExceptionsInstanceOf(FileSystemException.class).until(() -> {
+                    try (var files = Files.newDirectoryStream(work, "gateway-*.log")) {
+                        for (var log : files) {
+                            Files.newByteChannel(log, StandardOpenOption.READ,
+                                    com.sun.nio.file.ExtendedOpenOption.NOSHARE_WRITE).close();
+                        }
+                    }
+                    return true;
+                });
     }
 }

@@ -19,11 +19,27 @@ class CapacityEvidenceVerifierTest {
             reports.add(report(pattern + "-2", pattern, 1_020.0));
         }
 
-        CapacityEvidence evidence = new CapacityEvidenceVerifier().verify(reports, 2);
+        var verifier = new CapacityEvidenceVerifier();
+        CapacityEvidence evidence = verifier.verify(reports, 2, 100, id -> 100);
 
         assertThat(evidence.status()).isEqualTo("VERIFIED");
         assertThat(evidence.coveredPatterns()).containsExactlyInAnyOrderElementsOf(PATTERNS);
         assertThat(evidence.baselineQpsCoefficientOfVariation()).isLessThan(0.10);
+        assertThat(evidence.httpInflightTargetMet()).isTrue();
+        assertThat(evidence.spikeInflightLowerBounds()).containsOnlyKeys("spike-1", "spike-2");
+        var missed = verifier.verify(reports, 2, 100, id -> id.equals("spike-2") ? 99 : 100);
+        assertThat(missed.status()).isEqualTo("UNVERIFIED");
+        assertThat(missed.capacityModelTargetMet()).isTrue();
+        assertThat(missed.httpInflightTargetMet()).isFalse();
+        assertThat(missed.reasons()).anyMatch(s -> s.contains("below target: spike-2"));
+        var impossible = verifier.verify(reports, 2, 100, id -> 101);
+        assertThat(impossible.status()).isEqualTo("UNVERIFIED");
+        assertThat(impossible.reasons()).anyMatch(s -> s.contains("exceeds generator bounds"));
+        var absent = verifier.verify(reports, 2, 1, id -> {
+            throw new IllegalArgumentException("Missing gateway observation");
+        });
+        assertThat(absent.status()).isEqualTo("UNVERIFIED");
+        assertThat(absent.reasons()).contains("spike-1: Missing gateway observation");
     }
 
     @Test
@@ -36,7 +52,7 @@ class CapacityEvidenceVerifierTest {
                         "multi-cell", "32C64G", 8, "per-user-fixture"),
                 baseline.dataModel(), Map.of(), new WorkerReport.Thresholds(0.99, 100_000L, 250_000L, 0.85),
                 baseline.capacityModel(), "");
-        var result = new CapacityEvidenceVerifier().verify(List.of(baseline, changed), 1);
+        var result = new CapacityEvidenceVerifier().verify(List.of(baseline, changed), 1, 1, id -> 0);
         assertThat(result.status()).isEqualTo("UNVERIFIED");
         assertThat(result.reasons()).anyMatch(s -> s.contains("unsupported capacity report schema"))
                 .anyMatch(s -> s.contains("overlapping evidence")).anyMatch(s -> s.contains("deployment, resources"))
@@ -48,7 +64,9 @@ class CapacityEvidenceVerifierTest {
     void shouldNotVerifyMissingOrIneligibleEvidence() {
         CapacityReport baseline = report("constant-1", "constant", 1_000.0);
 
-        CapacityEvidence evidence = new CapacityEvidenceVerifier().verify(List.of(baseline), 2);
+        CapacityEvidence evidence = new CapacityEvidenceVerifier().verify(List.of(baseline), 2, 1, id -> 0);
+        assertThat(evidence.capacityModelTargetMet()).isFalse();
+        assertThat(evidence.httpInflightTargetMet()).isFalse();
 
         assertThat(evidence.status()).isEqualTo("UNVERIFIED");
         assertThat(evidence.reasons()).anyMatch(reason -> reason.startsWith("missing test patterns"));

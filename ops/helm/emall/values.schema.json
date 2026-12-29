@@ -1,7 +1,7 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
-    "required": ["image", "global", "database", "migration", "serviceDefaults", "capacityTiers", "services"],
+    "required": ["image", "global", "database", "gatewayConcurrency", "migration", "serviceDefaults", "capacityTiers", "services"],
     "properties": {
         "image": {
             "type": "object",
@@ -10,6 +10,16 @@
                 "repositoryPrefix": {"type": "string", "minLength": 1},
                 "tag": {"type": "string", "minLength": 1, "not": {"enum": ["latest"]}},
                 "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+            }
+        },
+        "gatewayConcurrency": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sharedBudget", "perPod", "perRoute"],
+            "properties": {
+                "sharedBudget": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "perPod": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "perRoute": {"type": "integer", "minimum": 1, "maximum": 2147483647}
             }
         },
         "database": {

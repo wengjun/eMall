@@ -19,7 +19,7 @@ record LoadTestOptions(String baseUrl, int ratePerSecond, Duration duration, int
         long datasetUsers, long datasetSkus, int serviceInstances, String gitCommit, Path saturationFile, int cellCount,
         double scalingEfficiency, double capacityHeadroom, long targetPeakConcurrency, double sessionThinkSeconds,
         String evidenceScope, int requiredRuns, List<String> evidenceRunIds, boolean requireVerifiedEvidence,
-        String authToken, Path identityFixtureFile, String faultExperiment) {
+        long targetHttpInflight, String authToken, Path identityFixtureFile, String faultExperiment) {
 
     LoadTestOptions {
         if (baseUrl == null || baseUrl.isBlank()) {
@@ -39,7 +39,7 @@ record LoadTestOptions(String baseUrl, int ratePerSecond, Duration duration, int
             throw new IllegalArgumentException("invalid capacity model");
         }
         if (maxGeneratorCpu <= 0.0 || maxGeneratorCpu > 1.0 || requiredRuns <= 0 || serviceInstances <= 0
-                || datasetUsers <= 0L || datasetSkus <= 0L || targetPeakConcurrency <= 0L) {
+                || datasetUsers <= 0L || datasetSkus <= 0L || targetPeakConcurrency <= 0L || targetHttpInflight <= 0L) {
             throw new IllegalArgumentException("invalid evidence or load-generator limits");
         }
         if (role == LoadRole.WORKER && bootstrapData) {
@@ -112,6 +112,7 @@ record LoadTestOptions(String baseUrl, int ratePerSecond, Duration duration, int
                 integer(environment, "EMALL_LOAD_REQUIRED_RUNS", "3"),
                 csv(environment.get("EMALL_LOAD_EVIDENCE_RUN_IDS")),
                 Boolean.parseBoolean(env(environment, "EMALL_LOAD_REQUIRE_VERIFIED_EVIDENCE", "false")),
+                longValue(environment, "EMALL_LOAD_TARGET_HTTP_INFLIGHT", "1000000"),
                 env(environment, "EMALL_LOAD_AUTH_TOKEN", ""),
                 optionalWorkerPath(environment, "EMALL_LOAD_IDENTITY_FIXTURE_FILE", workerIndex),
                 env(environment, "EMALL_LOAD_FAULT_EXPERIMENT", ""));

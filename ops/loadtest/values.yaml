@@ -42,6 +42,7 @@ evidence:
   runIds: ""
   requiredRepetitions: 3
   requireVerified: false
+  targetHttpInflight: "1000000"
   faultExperiment: ""
 
 capacityModel:

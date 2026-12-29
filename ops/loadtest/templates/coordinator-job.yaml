@@ -40,6 +40,8 @@ spec:
               value: {{ .Values.evidence.requiredRepetitions | quote }}
             - name: EMALL_LOAD_REQUIRE_VERIFIED_EVIDENCE
               value: {{ .Values.evidence.requireVerified | quote }}
+            - name: EMALL_LOAD_TARGET_HTTP_INFLIGHT
+              value: {{ .Values.evidence.targetHttpInflight | quote }}
             {{- if .Values.saturationMetrics.enabled }}
             - name: EMALL_LOAD_SATURATION_FILE
               value: {{ .Values.saturationMetrics.file | quote }}

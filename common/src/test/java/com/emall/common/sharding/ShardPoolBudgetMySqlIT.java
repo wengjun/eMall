@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.emall.testsupport.MySqlContractDatabase;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -31,6 +33,69 @@ class ShardPoolBudgetMySqlIT {
 
     @RegisterExtension
     static final MySqlContractDatabase MYSQL = new MySqlContractDatabase(() -> work, false);
+
+    @Test
+    void drainingAndLiveGenerationsShareOneDatabaseWithUnshardedPools() throws Exception {
+        var db = MYSQL.dataSource();
+        // Per generation: two steady shard replicas, one surge replica and one
+        // directory pool.
+        try (var observer = db.getConnection();
+                var oldA = replica(db, 6);
+                var oldB = replica(db, 6);
+                var oldSurge = replica(db, 6);
+                var oldDirectory = directoryPool(db);
+                var newA = replica(db, 6);
+                var newB = replica(db, 6);
+                var newSurge = replica(db, 6);
+                var newDirectory = directoryPool(db)) {
+            var old = List.<DataSource>of(oldA, oldB, oldSurge, oldDirectory);
+            var live = List.<DataSource>of(newA, newB, newSurge, newDirectory);
+            var held = new ArrayList<Connection>();
+            var sessions = new HashSet<Long>();
+            try {
+                for (var pools : List.of(old, live)) {
+                    for (var pool : pools) {
+                        for (int i = 0; i < 2; i++) {
+                            var connection = pool.getConnection();
+                            held.add(connection);
+                            assertThat(sessions.add(id(connection))).isTrue();
+                        }
+                    }
+                    assertThat(sessionCount(observer)).isEqualTo(held.size());
+                }
+                assertThatThrownBy(() -> borrow(newSurge)).isInstanceOf(SQLException.class);
+                assertThatThrownBy(() -> borrow(newDirectory)).isInstanceOf(SQLException.class);
+                assertThat(sessionCount(observer)).isEqualTo(16);
+                for (var session : held.subList(0, 8)) {
+                    session.close();
+                }
+                oldA.close();
+                oldB.close();
+                oldSurge.close();
+                oldDirectory.close();
+                awaitCount(observer, 8, 10);
+                for (var session : held.subList(8, 16)) {
+                    assertThat(id(session)).isPositive();
+                }
+            } finally {
+                for (var session : held) {
+                    session.close();
+                }
+            }
+        }
+    }
+
+    private HikariDataSource directoryPool(DriverManagerDataSource db) {
+        var config = new HikariConfig();
+        config.setJdbcUrl(db.getUrl());
+        config.setUsername(db.getUsername());
+        config.setPassword(db.getPassword());
+        config.setMaximumPoolSize(2);
+        config.setMinimumIdle(0);
+        config.setConnectionTimeout(1200);
+        config.setInitializationFailTimeout(-1);
+        return new HikariDataSource(config);
+    }
 
     @Test
     void allPoolsLoseTheDatabaseAndRecoverWithoutExceedingTheApplicationSessionBudget() throws Exception {
@@ -196,6 +261,10 @@ class ShardPoolBudgetMySqlIT {
     }
 
     private ManagedLazyRoutingDataSource replica(DriverManagerDataSource db) {
+        return replica(db, 3);
+    }
+
+    private ManagedLazyRoutingDataSource replica(DriverManagerDataSource db, int plannedReplicas) {
         var spec = new ShardDataSourceProperties.DataSourceSpec();
         spec.setJdbcUrl(db.getUrl());
         spec.setUsername(db.getUsername());
@@ -206,10 +275,10 @@ class ShardPoolBudgetMySqlIT {
         config.setDatasources(Map.of("test_shard", spec));
         config.setDefaultMaximumPoolSize(2);
         config.setPodConnectionBudget(2);
-        config.setPlannedMaxReplicas(3);
+        config.setPlannedMaxReplicas(plannedReplicas);
         config.setConnectionHeadroomPercent(25);
-        config.setDatabaseInstanceConnectionBudget(8);
-        config.setGlobalConnectionBudget(8);
+        config.setDatabaseInstanceConnectionBudget(8 * plannedReplicas / 3);
+        config.setGlobalConnectionBudget(8 * plannedReplicas / 3);
         config.setIdleTimeoutMs(10_000);
         return (ManagedLazyRoutingDataSource) new ShardRoutingAutoConfiguration().routedDataSource(config,
                 new ShardRoutingProperties(), new DefaultListableBeanFactory().getBeanProvider(MeterRegistry.class));

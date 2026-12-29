@@ -89,7 +89,11 @@ final class CapacityReportMarkdown {
         row(text, "Baseline mean QPS", format(evidence.baselineMeanQps()));
         row(text, "Baseline QPS coefficient of variation", percent(evidence.baselineQpsCoefficientOfVariation()));
         row(text, "Worst P99", micros(evidence.worstP99Micros()));
-        row(text, "Capacity model target met", Boolean.toString(evidence.capacityModelTargetMet()));
+        row(text, "Projected session target met", Boolean.toString(evidence.capacityModelTargetMet()));
+        row(text, "Measured HTTP in-flight target", Long.toString(evidence.targetHttpInflight()));
+        row(text, "HTTP in-flight target met", Boolean.toString(evidence.httpInflightTargetMet()));
+        evidence.spikeInflightLowerBounds().entrySet().stream().sorted(java.util.Map.Entry.comparingByKey())
+                .forEach(e -> row(text, "HTTP in-flight lower bound for " + e.getKey(), e.getValue().toString()));
         text.append("\n## Runs\n\n");
         evidence.runIds().forEach(runId -> text.append("- ").append(runId).append("\n"));
         text.append("\n## Verification findings\n\n");

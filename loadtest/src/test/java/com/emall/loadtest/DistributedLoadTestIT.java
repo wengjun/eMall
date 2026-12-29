@@ -8,8 +8,11 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
@@ -18,6 +21,64 @@ import org.junit.jupiter.api.io.TempDir;
 class DistributedLoadTestIT {
     @TempDir
     Path reportDirectory;
+
+    @Test
+    void coordinatorChecksRawSpikeCountersAgainstEveryWorkerWindowAndGeneratorLimits() throws Exception {
+        var store = new LoadTestReportStore(reportDirectory);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (int index = 0; index < 2; index++) {
+            var worker = CapacityReportAggregatorTest.worker(index, 2, 1000);
+            com.fasterxml.jackson.databind.node.ObjectNode node = json.valueToTree(worker);
+            node.put("pattern", "spike");
+            ((com.fasterxml.jackson.databind.node.ObjectNode) node.withArray("stages").get(0)).put("name", "spike");
+            store.writeWorker(json.treeToValue(node, WorkerReport.class));
+        }
+        var env = LoadTestOptionsTest.environment();
+        env.put("EMALL_LOAD_RUN_ID", "aggregate-test");
+        env.put("EMALL_LOAD_TARGET_HTTP_INFLIGHT", "2");
+        var coordinator = new CapacityReportCoordinator(LoadTestOptions.from(new String[0], env), store);
+        var path = reportDirectory.resolve("aggregate-test.inflight.json");
+        var a = new GatewayInflightObservation.Pod(UUID.randomUUID(), 19, 18, 1);
+        var b = new GatewayInflightObservation.Pod(UUID.randomUUID(), 5, 4, 1);
+        var cut = "2026-01-01T00:00:00.200Z";
+        var valid = new GatewayInflightObservation.Sample("aggregate-test", cut, 2, List.of(a, b));
+        assertThat(coordinator.aggregate().evidence().reasons()).anyMatch(s -> s.contains("Missing or oversized"));
+        json.writeValue(path.toFile(), valid);
+        var evidence = coordinator.aggregate().evidence();
+        assertThat(evidence.spikeInflightLowerBounds()).containsEntry("aggregate-test", 2L);
+        assertThat(evidence.targetHttpInflight()).isEqualTo(2);
+        assertThat(evidence.httpInflightTargetMet()).as("A single spike is not repeatable evidence").isFalse();
+        for (var invalid : List.of(new GatewayInflightObservation.Sample("other", cut, 2, valid.pods()),
+                new GatewayInflightObservation.Sample(valid.runId(), cut, 1, valid.pods()),
+                new GatewayInflightObservation.Sample(valid.runId(), cut, 2, List.of(a, a)),
+                new GatewayInflightObservation.Sample(valid.runId(), "2026-01-01T00:00:00.199Z", 2, valid.pods()),
+                new GatewayInflightObservation.Sample(valid.runId(), "2026-01-01T00:00:00.400Z", 2, valid.pods()),
+                new GatewayInflightObservation.Sample(valid.runId(), "2026-01-01T00:00:01Z", 2, valid.pods()),
+                new GatewayInflightObservation.Sample(valid.runId(), cut, 2,
+                        List.of(new GatewayInflightObservation.Pod(a.incarnation(), 5, 4, 2))),
+                new GatewayInflightObservation.Sample(valid.runId(), cut, 3,
+                        List.of(new GatewayInflightObservation.Pod(a.incarnation(), 8, 5, 3))))) {
+            json.writeValue(path.toFile(), invalid);
+            var result = coordinator.aggregate().evidence();
+            assertThat(result.spikeInflightLowerBounds()).isEmpty();
+            assertThat(result.status()).isEqualTo("UNVERIFIED");
+        }
+        Files.writeString(path, json.writeValueAsString(valid) + "{}");
+        assertThat(coordinator.aggregate().evidence().reasons()).anyMatch(s -> s.contains("Invalid gateway"));
+        var workers = store.readWorkers();
+        com.fasterxml.jackson.databind.node.ObjectNode second = json.valueToTree(workers.get(1));
+        second.put("startedAt", "2026-01-01T00:00:00.050Z");
+        var delayed = json.treeToValue(second, WorkerReport.class);
+        assertThatThrownBy(() -> valid.verifiedBound(valid.runId(), List.of(workers.get(0), delayed)))
+                .hasMessageContaining("common worker spike window");
+        second.put("startedAt", workers.get(0).startedAt()).put("durationMillis", 5000);
+        second.put("finishedAt", "2026-01-01T00:00:05Z");
+        var draining = json.treeToValue(second, WorkerReport.class);
+        assertThat(draining.coversSpike(java.time.Instant.parse(cut))).isTrue();
+        assertThat(draining.coversSpike(java.time.Instant.parse("2026-01-01T00:00:01Z"))).isFalse();
+        second.remove("scheduledDurationMillis");
+        assertThat(json.treeToValue(second, WorkerReport.class).coversSpike(java.time.Instant.parse(cut))).isFalse();
+    }
 
     @Test
     void coordinatorPersistsButDoesNotCertifyTimeSkewedWorkerFiles() throws Exception {

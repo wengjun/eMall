@@ -80,9 +80,9 @@ class CapacityReportAggregatorTest {
                 new WorkerReport.DataModel(1_000_000L, 100_000L, 100_000, 10_000, 20, "read-heavy:80,checkout:20");
         WorkerReport.Thresholds thresholds = new WorkerReport.Thresholds(0.01, 200_000L, 250_000L, 0.85);
         WorkerReport.CapacityInputs inputs = new WorkerReport.CapacityInputs(100, 0.8, 0.7, 1L, 30.0);
-        return new WorkerReport(1, "aggregate-test", index, count, "worker", "checkout", "constant", start, finish,
-                1_000L, 2, 1, 2, metrics, HistogramCodec.encode(histogram), List.of(stage), generator, metadata,
-                dataModel, saturation(), thresholds, inputs, "");
+        return new WorkerReport(WorkerReport.CURRENT_SCHEMA, "aggregate-test", index, count, "worker", "checkout",
+                "constant", start, finish, 1_000L, 2, 1, 2, metrics, HistogramCodec.encode(histogram), List.of(stage),
+                generator, metadata, dataModel, saturation(), thresholds, inputs, "", 1000);
     }
 
     private static Map<String, Double> saturation() {

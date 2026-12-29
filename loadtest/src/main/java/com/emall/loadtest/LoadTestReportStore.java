@@ -1,5 +1,7 @@
 package com.emall.loadtest;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +13,12 @@ import java.util.List;
 import java.util.stream.Stream;
 
 final class LoadTestReportStore {
+    private static final ObjectMapper OBSERVATIONS = new ObjectMapper()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final Path directory;
 
@@ -30,6 +38,25 @@ final class LoadTestReportStore {
     void writeEvidence(CapacityEvidence evidence) {
         writeJson("capacity-evidence.json", evidence);
         writeText("capacity-evidence.md", CapacityReportMarkdown.render(evidence));
+    }
+
+    long readInflight(String runId, List<WorkerReport> workers) {
+        if (!runId.matches("[a-z0-9._-]+")) {
+            throw new IllegalArgumentException("Invalid run ID for gateway observation");
+        }
+        Path path = directory.resolve(runId + ".inflight.json");
+        try {
+            if (!Files.isRegularFile(path) || Files.size(path) > 4 * 1024 * 1024) {
+                throw new IllegalArgumentException("Missing or oversized gateway observation");
+            }
+            var sample = OBSERVATIONS.readValue(path.toFile(), GatewayInflightObservation.Sample.class);
+            if (sample == null) {
+                throw new IllegalArgumentException("Empty gateway observation");
+            }
+            return sample.verifiedBound(runId, workers);
+        } catch (IOException | java.time.DateTimeException | ArithmeticException ex) {
+            throw new IllegalArgumentException("Invalid gateway observation", ex);
+        }
     }
 
     List<WorkerReport> readWorkers() {
