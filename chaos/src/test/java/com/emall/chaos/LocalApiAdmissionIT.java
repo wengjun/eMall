@@ -11,9 +11,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.util.FileSystemUtils;
 
 @EnabledIfSystemProperty(named = "emall.envtest.assets", matches = ".+")
 class LocalApiAdmissionIT {
@@ -22,6 +24,28 @@ class LocalApiAdmissionIT {
     private final Path assets = Path.of(System.getProperty("emall.envtest.assets", ".")).toAbsolutePath();
     @TempDir
     Path work;
+
+    @AfterEach
+    void cleanUpServerFilesOnWindows() throws IOException, InterruptedException {
+        if (!WINDOWS) {
+            return;
+        }
+        // Windows can retain file handles briefly after the child processes exit.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            try {
+                FileSystemUtils.deleteRecursively(work.resolve("data"));
+                Files.deleteIfExists(work.resolve("etcd.log"));
+                Files.deleteIfExists(work.resolve("kube-apiserver.log"));
+                return;
+            } catch (IOException locked) {
+                if (System.nanoTime() >= deadline) {
+                    throw locked;
+                }
+                Thread.sleep(100);
+            }
+        }
+    }
 
     @Test
     void admitsTheExactValidatedReleaseAgainstAnIsolatedApiServer() throws Exception {
@@ -86,7 +110,8 @@ class LocalApiAdmissionIT {
                         "rollouts.argoproj.io,externalsecrets.external-secrets.io", "-A", "-o", "name")).isBlank();
                 var gate = run(ROOT, env, gitTool("bash"), "ops/helm/validation/check-migration-gate.sh",
                         evidence.toString(), config.toString());
-                assertThat(gate).contains("scoped migration gate passed");
+                assertThat(gate).contains("failed payment job isolated; scoped retry succeeded",
+                        "scoped migration gate passed");
                 System.out.print(gate);
             } finally {
                 stop(api);

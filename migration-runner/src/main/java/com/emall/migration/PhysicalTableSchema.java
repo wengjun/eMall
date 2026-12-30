@@ -50,6 +50,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
     void ensure(Connection connection, String source, String table) throws SQLException {
         String quoted = identifier(table);
         try (var statement = connection.createStatement()) {
+            MigrationDeadline.check();
             statement.execute("CREATE TABLE IF NOT EXISTS " + quoted + " LIKE " + identifier(source));
             var raw = inspect(connection, table);
             boolean paymentIntent = source.equals("payment_order") && indexes.containsKey(PaymentIntentIndex.NAME);
@@ -141,6 +142,7 @@ record PhysicalTableSchema(Map<String, List<List<String>>> columns, Map<String, 
                         "ADD INDEX idx_refund_age (status, created_at)");
             }
             if (!additions.isEmpty()) {
+                MigrationDeadline.check();
                 statement.execute("ALTER TABLE " + quoted + " " + String.join(", ", additions)
                         + ", ALGORITHM=INPLACE, LOCK=NONE");
             }

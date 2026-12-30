@@ -78,6 +78,7 @@ final class MigrationApprovalPolicy implements Callback {
 
     @Override
     public void handle(Event event, Context context) {
+        MigrationDeadline.check();
         String name = filename(context.getMigrationInfo().getScript());
         var script = scripts.get(name);
         if (script == null || !script.unchanged()) {

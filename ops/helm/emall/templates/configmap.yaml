@@ -1,3 +1,4 @@
+{{- include "emall.validateRelease" . }}
 {{- $total := 0 }}
 {{- if eq .Values.database.witnessSecretName .Values.global.existingSecret }}
 {{- fail "routing witness secret must not be the shared runtime secret" }}
@@ -27,7 +28,10 @@ metadata:
     {{- include "emall.labels" . | nindent 4 }}
 data:
   EMALL_KUBERNETES_NAMESPACE: {{ .Release.Namespace | quote }}
+  EMALL_FLYWAY_ENABLED: "false"
+  EMALL_SHARDING_ROUTE_DIRECTORY_ENDPOINT: {{ printf "http://routing:%s" (include "emall.servicePort" (dict "root" . "name" "routing")) | quote }}
   {{- range $key, $value := omit .Values.global.env "EMALL_RPC_PROTOCOL" "EMALL_DUBBO_REGISTRY_ADDRESS" "EMALL_DUBBO_PORT" }}
+  {{- include "emall.validateRuntimeKey" $key }}
   {{- $normalized := upper (replace "_" "" $key) }}
   {{- if or (hasPrefix "EMALLGATEWAYCONCURRENCY" $normalized) (hasPrefix "EMALLSHARDINGDATASOURCE" $normalized) (hasPrefix "EMALLSHARDINGDATABASE" $normalized) (hasPrefix "SPRINGDATASOURCEHIKARI" $normalized) }}
   {{- fail (printf "%s: configure connection and concurrency budgets through chart values" $key) }}

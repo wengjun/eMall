@@ -26,33 +26,61 @@ done
 [[ "$matched" == true ]] || { echo "Missing isolated admission receipt for this cluster and release" >&2; exit 1; }
 
 # Keep the real gate, mount, identity and RBAC; never use the production migration command or credentials.
+"${EMALL_HELM_EXECUTABLE:-helm}" template emall ops/helm/emall --namespace "$namespace" \
+    --set migration.overrides.payment.retryGeneration=1 > "$work/retry.yaml"
 "${PYTHON:-python}" -X utf8 - "$manifest" "$work" <<'PY'
-import json, pathlib, sys, yaml
-docs = {(d["kind"], d["metadata"]["name"]): d for d in yaml.safe_load_all(
-    pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) if d}
+import copy, json, pathlib, sys, yaml
+def release(path):
+    return {(d["kind"], d["metadata"]["name"]): d for d in yaml.safe_load_all(
+        path.read_text(encoding="utf-8")) if d}
 out = pathlib.Path(sys.argv[2])
+docs = release(pathlib.Path(sys.argv[1]))
+retry = release(out / "retry.yaml")
 def write(name, doc):
     (out / name).write_text(json.dumps(doc), encoding="utf-8")
-for kind, name in (("ServiceAccount", "order"), ("Role", "order-migration-gate"), ("RoleBinding", "order-migration-gate")):
-    write(kind + ".json", docs[kind, name])
+def gate_job(objects, service):
+    gate, = objects["Rollout", service]["spec"]["template"]["spec"]["initContainers"]
+    jobarg, = (arg for arg in gate["args"] if arg.startswith("job/"))
+    name = objects["Job", jobarg[4:]]["metadata"]["name"]
+    if objects["Role", service + "-migration-gate"]["rules"][0]["resourceNames"] != [name]:
+        raise ValueError("migration gate and role disagree")
+    return name
+for service in ("order", "payment"):
+    for kind in ("ServiceAccount", "Role", "RoleBinding"):
+        name = service if kind == "ServiceAccount" else service + "-migration-gate"
+        write(service + "-" + kind + ".json", docs[kind, name])
 spec = docs["Rollout", "order"]["spec"]["template"]["spec"]
 gate, = spec["initContainers"]
-jobarg, = (arg for arg in gate["args"] if arg.startswith("job/"))
-job = docs["Job", jobarg[4:]]["metadata"]["name"]
-(out / "job-name").write_text(job, encoding="ascii")
+order = gate_job(docs, "order")
+failed = gate_job(docs, "payment")
+replacement = gate_job(retry, "payment")
+if gate_job(retry, "order") != order or failed == replacement:
+    raise ValueError("retry must replace only the payment gate")
+write("retry-Role.json", retry["Role", "payment-migration-gate"])
 finish = {"name": "finish", "image": gate["image"], "command": gate["command"],
           "args": ["version", "--client"], "securityContext": gate["securityContext"]}
-write("job.json", {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": job},
-      "spec": {"suspend": True, "backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never",
-               "automountServiceAccountToken": False, "securityContext": spec["securityContext"], "containers": [finish]}}}})
+for key, job in (("order", order), ("payment", failed), ("retry", replacement)):
+    (out / (key + "-name")).write_text(job, encoding="ascii")
+    container = copy.deepcopy(finish)
+    if key == "payment":
+        container["args"] = ["version", "--invalid-test-flag"]
+    write(key + "-job.json", {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": job},
+          "spec": {"suspend": True, "backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never",
+                   "automountServiceAccountToken": False, "securityContext": spec["securityContext"],
+                   "containers": [container]}}}})
 pod = {key: spec[key] for key in ("serviceAccountName", "automountServiceAccountToken", "securityContext",
                                   "enableServiceLinks", "initContainers", "volumes")}
 pod.update(restartPolicy="Never", containers=[finish])
 write("probe.json", {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "migration-gate-probe"}, "spec": pod})
 PY
-job="$(cat "$work/job-name")"
-for file in ServiceAccount Role RoleBinding job; do "${k[@]}" create -f "$work/$file.json"; done
+job="$(cat "$work/order-name")"
+failed="$(cat "$work/payment-name")"
+replacement="$(cat "$work/retry-name")"
+for service in order payment; do
+    for file in ServiceAccount Role RoleBinding job; do "${k[@]}" create -f "$work/$service-$file.json"; done
+done
 as=("${k[@]}" --as=system:serviceaccount:emall:order --as-group=system:authenticated)
+payment=("${k[@]}" --as=system:serviceaccount:emall:payment --as-group=system:authenticated)
 expect_error() {
     local message=$1 result
     shift
@@ -65,21 +93,45 @@ expect_error Forbidden "${as[@]}" get secrets
 [[ "$("${as[@]}" get jobs --field-selector "metadata.name=$job" -o name | tr -d '\r')" == "job.batch/$job" ]]
 expect_error "timed out" "${as[@]}" wait --for=condition=complete "job/$job" --timeout=2s
 
+run_job() {
+    local name=$1 outcome=$2 stamp status
+    "${k[@]}" patch "job/$name" --type=merge -p '{"spec":{"suspend":false}}'
+    if [[ "$context" == envtest-emall-manifest-validation ]]; then
+        # Only the loopback API without a controller needs synthetic status updates.
+        stamp="$("${k[@]}" get "job/$name" -o 'jsonpath={.metadata.creationTimestamp}' | tr -d '\r')"
+        if [[ "$outcome" == complete ]]; then
+            status="$(printf '{"status":{"startTime":"%s","completionTime":"%s","succeeded":1,"conditions":[{"type":"SuccessCriteriaMet","status":"True"},{"type":"Complete","status":"True"}]}}' "$stamp" "$stamp")"
+        else
+            status="$(printf '{"status":{"startTime":"%s","failed":1,"conditions":[{"type":"FailureTarget","status":"True"},{"type":"Failed","status":"True"}]}}' "$stamp")"
+        fi
+        "${k[@]}" patch "job/$name" --subresource=status --type=merge -p "$status"
+    fi
+    "${k[@]}" wait "--for=condition=$outcome" "job/$name" --timeout=150s
+}
+run_job "$failed" failed
+expect_error "timed out" "${payment[@]}" wait --for=condition=complete "job/$failed" --timeout=2s
+expect_error Forbidden "${payment[@]}" get "job/$job"
 if [[ "$context" == kind-emall-manifest-validation ]]; then
     "${k[@]}" create -f "$work/probe.json"
     "${k[@]}" wait '--for=jsonpath={.status.initContainerStatuses[0].state.running.startedAt}' pod/migration-gate-probe --timeout=150s
-    "${k[@]}" patch "job/$job" --type=merge -p '{"spec":{"suspend":false}}'
+fi
+run_job "$job" complete
+if [[ "$context" == kind-emall-manifest-validation ]]; then
     "${k[@]}" wait '--for=jsonpath={.status.phase}=Succeeded' pod/migration-gate-probe --timeout=150s
-else
-    # Envtest has no kubelet or Job controller. Supply only the controller's status transition.
-    "${k[@]}" patch "job/$job" --type=merge -p '{"spec":{"suspend":false}}'
-    stamp="$("${k[@]}" get "job/$job" -o 'jsonpath={.metadata.creationTimestamp}' | tr -d '\r')"
-    status="$(printf '{"status":{"startTime":"%s","completionTime":"%s","succeeded":1,"conditions":[{"type":"SuccessCriteriaMet","status":"True"},{"type":"Complete","status":"True"}]}}' "$stamp" "$stamp")"
-    "${k[@]}" patch "job/$job" --subresource=status --type=merge -p "$status"
 fi
 "${as[@]}" wait --for=condition=complete "job/$job" --timeout=10s
+"${k[@]}" create -f "$work/retry-job.json"
+expect_error Forbidden "${payment[@]}" get "job/$replacement"
+"${k[@]}" apply -f "$work/retry-Role.json"
+expect_error Forbidden "${payment[@]}" get "job/$failed"
+expect_error "timed out" "${payment[@]}" wait --for=condition=complete "job/$replacement" --timeout=2s
+run_job "$replacement" complete
+"${payment[@]}" wait --for=condition=complete "job/$replacement" --timeout=10s
+expect_error Forbidden "${as[@]}" get "job/$replacement"
+printf 'failed payment job isolated; scoped retry succeeded\n'
 sha256sum --check "$1/validated.sha256" >/dev/null
 printf 'context=%s\ncluster_uid=%s\nrelease_sha256=%s\njob=%s\n' "$context" "$uid" "$fingerprint" "$job" > "$work/receipt"
+printf 'failed_job=%s\nretry_job=%s\n' "$failed" "$replacement" >> "$work/receipt"
 if [[ "$context" == kind-emall-manifest-validation ]]; then
     "${k[@]}" get pod migration-gate-probe -o 'jsonpath={.metadata.uid}{"\t"}{.status.initContainerStatuses[0].imageID}{"\t"}{.status.initContainerStatuses[0].state.terminated.exitCode}{"\n"}' >> "$work/receipt"
 fi

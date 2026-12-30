@@ -21,11 +21,13 @@ final class PaymentIntentIndex {
             // InnoDB cannot add a hidden virtual column and its functional index together
             // online.
             if (!current.columns().containsKey(COLUMN)) {
+                MigrationDeadline.check();
                 ddl.execute(alter + " ADD COLUMN " + COLUMN + " BIGINT GENERATED ALWAYS AS "
                         + "(CASE WHEN status = 'CLOSED' THEN NULL ELSE order_id END) VIRTUAL INVISIBLE,"
                         + " ALGORITHM=INPLACE, LOCK=NONE");
             }
             logicalView(expected, PhysicalTableSchema.inspect(db, table), table);
+            MigrationDeadline.check();
             ddl.execute(alter + " ADD UNIQUE INDEX " + NAME + " (" + COLUMN + "), ALGORITHM=INPLACE, LOCK=NONE");
         }
     }

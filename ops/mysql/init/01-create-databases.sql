@@ -6,12 +6,12 @@ CREATE DATABASE IF NOT EXISTS emall_routing CHARACTER SET utf8mb4 COLLATE utf8mb
 
 -- Local-only service-scoped migration principals mirror the production privilege boundary.
 CREATE USER IF NOT EXISTS 'product_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_product.* TO 'product_migration'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON `emall\_product`.* TO 'product_migration'@'%';
 CREATE USER IF NOT EXISTS 'inventory_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_inventory.* TO 'inventory_migration'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, CREATE TEMPORARY TABLES ON `emall\_inventory`.* TO 'inventory_migration'@'%';
 CREATE USER IF NOT EXISTS 'order_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_order.* TO 'order_migration'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON `emall\_order`.* TO 'order_migration'@'%';
 CREATE USER IF NOT EXISTS 'payment_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_payment.* TO 'payment_migration'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON `emall\_payment`.* TO 'payment_migration'@'%';
 CREATE USER IF NOT EXISTS 'routing_migration'@'%' IDENTIFIED BY 'local-migration-only';
-GRANT ALL PRIVILEGES ON emall_routing.* TO 'routing_migration'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON `emall\_routing`.* TO 'routing_migration'@'%';

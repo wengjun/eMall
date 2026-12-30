@@ -1,8 +1,13 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
-    "required": ["image", "global", "database", "gatewayConcurrency", "migration", "serviceDefaults", "capacityTiers", "services"],
+    "required": ["image", "global", "database", "gatewayConcurrency", "migration", "progressiveDelivery", "serviceDefaults", "capacityTiers", "services"],
     "properties": {
+        "progressiveDelivery": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {"enabled": {"const": true}}
+        },
         "image": {
             "type": "object",
             "required": ["repositoryPrefix", "tag", "pullPolicy"],
@@ -24,8 +29,11 @@
         },
         "database": {
             "type": "object",
-            "required": ["shardConnections", "witnessSecretName"],
+            "required": ["shardConnections", "witnessSecretName", "host", "port", "jdbcParameters"],
             "properties": {
+                "host": {"type": "string", "minLength": 1},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "jdbcParameters": {"type": "string"},
                 "witnessSecretName": {"type": "string", "minLength": 1, "maxLength": 253},
                 "shardConnections": {
                     "type": "object",
@@ -56,23 +64,50 @@
             "type": "object",
             "required": [
                 "enabled", "imageTag", "region", "shardedShards", "canaryShardCount", "batchSize",
-                "maxParallelism", "batchTimeout", "activeDeadlineSeconds", "backoffLimit", "waiterImage", "phase",
-                "allowDestructiveChanges", "externalSecrets", "resources"
+                "maxParallelism", "batchTimeout", "pauseBetweenBatches", "startupBudgetSeconds",
+                "activeDeadlineSeconds", "backoffLimit", "waiterImage", "phase",
+                "allowDestructiveChanges", "externalSecrets", "resources", "createPhysicalTables"
             ],
             "properties": {
-                "enabled": {"type": "boolean"},
-                "imageTag": {"type": "string", "minLength": 1, "not": {"enum": ["latest"]}},
+                "enabled": {"const": true},
+                "createPhysicalTables": {"const": true},
+                "imageTag": {"$ref": "#/definitions/imageTag"},
+                "overrides": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "imageTag": {"$ref": "#/definitions/imageTag"},
+                            "retryGeneration": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+                            "contract": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["allowDestructiveChanges", "minimumCompatibleVersion", "approvalReference"],
+                                "properties": {
+                                    "allowDestructiveChanges": {"const": true},
+                                    "minimumCompatibleVersion": {"type": "string", "pattern": "\\S"},
+                                    "approvalReference": {"type": "string", "pattern": "\\S"}
+                                }
+                            }
+                        }
+                    }
+                },
                 "region": {"type": "string", "minLength": 1},
                 "shardedShards": {"type": "string", "pattern": "^[0-9]+(?:,[0-9]+)*$"},
                 "canaryShardCount": {"type": "integer", "minimum": 1},
-                "batchSize": {"type": "integer", "minimum": 1},
+                "batchSize": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                 "maxParallelism": {"type": "integer", "minimum": 1, "maximum": 16},
-                "batchTimeout": {"type": "string", "minLength": 2},
-                "activeDeadlineSeconds": {"type": "integer", "minimum": 60},
+                "batchTimeout": {"type": "string", "pattern": "^[1-9][0-9]{0,8}(ms|s|m|h)$"},
+                "pauseBetweenBatches": {"type": "string", "pattern": "^[0-9]{1,9}(ms|s|m|h)$"},
+                "startupBudgetSeconds": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "activeDeadlineSeconds": {"type": "integer", "minimum": 60, "maximum": 2147483647},
                 "backoffLimit": {"type": "integer", "minimum": 0, "maximum": 3},
                 "waiterImage": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"},
-                "phase": {"enum": ["EXPAND", "CONTRACT"]},
-                "allowDestructiveChanges": {"type": "boolean"},
+                "phase": {"const": "EXPAND"},
+                "allowDestructiveChanges": {"const": false},
+                "minimumCompatibleVersion": {"const": ""},
+                "approvalReference": {"const": ""},
                 "externalSecrets": {
                     "type": "object",
                     "required": ["enabled", "storeKind", "storeName", "remoteKeyPrefix"],
@@ -95,6 +130,7 @@
                 "required": ["name", "port", "tier"],
                 "properties": {
                     "name": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
+                    "imageTag": {"$ref": "#/definitions/imageTag"},
                     "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                     "tier": {"enum": ["edge", "transaction", "burst", "core", "high", "standard", "control"]},
                     "database": {"type": "boolean"},
@@ -106,5 +142,8 @@
                 }
             }
         }
+    },
+    "definitions": {
+        "imageTag": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", "not": {"enum": ["latest"]}}
     }
 }

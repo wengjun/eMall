@@ -29,6 +29,15 @@ public class MigrationRunnerApplication implements CommandLineRunner {
     @Override
     public void run(String... args) throws InterruptedException {
         List<List<MigrationTarget>> batches = properties.planBatches();
+        // Check every planned database before the canary changes any schema.
+        for (var batch : batches) {
+            for (var target : batch) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("migration preflight interrupted");
+                }
+                MigrationGrantVerifier.verify(target, properties.getDatabaseShardCount());
+            }
+        }
         log.info("Starting service-scoped migration service={} batches={} targets={} phase={} dryRun={} operator={}",
                 properties.getService(), batches.size(), batches.stream().mapToInt(List::size).sum(),
                 properties.getPhase(), properties.isDryRun(), properties.getOperator());

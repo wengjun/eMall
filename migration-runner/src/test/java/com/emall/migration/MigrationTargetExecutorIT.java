@@ -12,6 +12,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -95,6 +96,59 @@ class MigrationTargetExecutorIT {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("emall_product_00");
                 assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void deniedShardStopsTheBatchAndRetryPreservesCompletedSchemas() throws Exception {
+        var properties = new MigrationRunnerProperties();
+        properties.setService("product");
+        properties.setDatabaseShardCount(8);
+        properties.setShards(List.of(3, 4, 5, 6));
+        properties.setJdbcUrlTemplate(url.replace("/emall_product", "/{database}"));
+        properties.setUsername(user);
+        properties.setPassword(password);
+        properties.setLocations(List.of("classpath:db/migration"));
+        properties.setMaxParallelism(1);
+        properties.setPauseBetweenBatches(Duration.ZERO);
+        var batches = new MigrationBatchExecutor(executor);
+
+        try (var root = DriverManager.getConnection(url, "root", password); var sql = root.createStatement()) {
+            for (var target : properties.expandTargets()) {
+                sql.execute("CREATE DATABASE " + target.database());
+                if (target.shard() != 5) {
+                    sql.execute("GRANT ALL ON " + target.database() + ".* TO 'migration_user'@'%'");
+                }
+            }
+            // A grant can disappear after startup checks; exercise the batch boundary
+            // directly.
+            assertThatThrownBy(() -> properties.planBatches().forEach(
+                    batch -> batches.execute(batch, properties.getMaxParallelism(), properties.getBatchTimeout())))
+                    .hasMessageContaining("migration batch failed");
+            try (var rows = sql.executeQuery("SELECT table_schema FROM information_schema.tables "
+                    + "WHERE table_schema IN ('emall_product_03','emall_product_04','emall_product_05',"
+                    + "'emall_product_06') AND table_name='user_account' ORDER BY table_schema")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("emall_product_03");
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("emall_product_04");
+                assertThat(rows.next()).isFalse();
+            }
+            sql.execute("INSERT INTO emall_product_04.user_account VALUES (7, 'unchanged')");
+            sql.execute("GRANT ALL ON emall_product_05.* TO 'migration_user'@'%'");
+            properties.planBatches().forEach(
+                    batch -> batches.execute(batch, properties.getMaxParallelism(), properties.getBatchTimeout()));
+            for (var target : properties.expandTargets()) {
+                try (var rows = sql.executeQuery("SELECT COUNT(*) FROM " + target.database()
+                        + ".flyway_schema_history WHERE success=1 AND type='SQL'")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isOne();
+                }
+            }
+            try (var rows = sql.executeQuery("SELECT mobile FROM emall_product_04.user_account WHERE id=7")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("unchanged");
             }
         }
     }
@@ -185,13 +239,27 @@ class MigrationTargetExecutorIT {
             try (var account = DriverManager.getConnection(url.replace("/emall_product", "/emall_" + service),
                     service + "_migration", "local-migration-only"); var sql = account.createStatement()) {
                 sql.execute("CREATE TABLE migration_scope_probe(id BIGINT PRIMARY KEY)");
-                sql.execute("DROP TABLE migration_scope_probe");
+                assertThatThrownBy(() -> sql.execute("DROP TABLE migration_scope_probe"))
+                        .as("%s has no standing DROP privilege", service)
+                        .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getErrorCode()).isEqualTo(1142));
+                String temporary = "CREATE TEMPORARY TABLE offline_probe(id BIGINT PRIMARY KEY)";
+                if (service.equals("inventory")) {
+                    sql.execute(temporary);
+                } else {
+                    assertThatThrownBy(() -> sql.execute(temporary)).as(service).isInstanceOfSatisfying(
+                            SQLException.class, e -> assertThat(e.getErrorCode()).isEqualTo(1044));
+                }
                 for (String other : services) {
                     if (!service.equals(other)) {
                         assertThatThrownBy(() -> sql.execute("USE emall_" + other))
                                 .as("%s cannot use %s", service, other).isInstanceOfSatisfying(SQLException.class,
                                         e -> assertThat(e.getErrorCode()).isEqualTo(1044));
                     }
+                }
+            } finally {
+                // Only the fixture may drop the probe. Other tests need an empty schema.
+                try (var db = DriverManager.getConnection(url, "root", password); var admin = db.createStatement()) {
+                    admin.execute("DROP TABLE IF EXISTS emall_" + service + ".migration_scope_probe");
                 }
             }
         }
@@ -341,6 +409,55 @@ class MigrationTargetExecutorIT {
                     writer.rollback();
                 }
                 sql.execute("DROP TABLE IF EXISTS order_route_index_03, order_route_index_04, order_route_index");
+            }
+        }
+    }
+
+    @Test
+    void cancellationDuringAnInFlightAlterBlocksTheNextVersion(@TempDir Path scripts) throws Exception {
+        String database = "emall_product_07";
+        String jdbc = url.replace("/emall_product", "/" + database);
+        var target = new MigrationTarget("product", "default", 7, database, jdbc, user, password,
+                List.of("filesystem:" + scripts.toAbsolutePath()), "cutover_history", "test", "cancel", false, false,
+                false, List.of(), MigrationPhase.EXPAND, false, "", "", false);
+        Files.writeString(scripts.resolve("V1__initial.sql"),
+                "CREATE TABLE cutover_probe (id BIGINT PRIMARY KEY); INSERT INTO cutover_probe VALUES (1);");
+        try (var root = DriverManager.getConnection(url, "root", password); var admin = root.createStatement()) {
+            admin.execute("CREATE DATABASE emall_product_07");
+            admin.execute("GRANT ALL ON emall_product_07.* TO 'migration_user'@'%'");
+            executor.execute(target);
+            Files.writeString(scripts.resolve("V2__in_flight.sql"),
+                    "ALTER TABLE cutover_probe ADD COLUMN expanded INT DEFAULT 1, ALGORITHM=INSTANT;");
+            Files.writeString(scripts.resolve("V3__must_wait.sql"), "CREATE TABLE next_version (id BIGINT);");
+            var deadline = new MigrationDeadline(Duration.ofMinutes(1));
+            try (var writer = DriverManager.getConnection(jdbc, user, password); var lock = writer.createStatement()) {
+                writer.setAutoCommit(false);
+                lock.executeUpdate("UPDATE cutover_probe SET id=2 WHERE id=1");
+                var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+                try {
+                    var ddl = worker.submit(() -> deadline.run(() -> executor.execute(target)));
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(8)).until(() -> {
+                        try (var pending = admin.executeQuery("SELECT 1 FROM performance_schema.metadata_locks "
+                                + "WHERE OBJECT_SCHEMA='emall_product_07' AND OBJECT_NAME='cutover_probe' "
+                                + "AND LOCK_STATUS='PENDING'")) {
+                            return pending.next();
+                        }
+                    });
+                    deadline.cancel();
+                    writer.rollback();
+                    assertThatThrownBy(() -> ddl.get(15, java.util.concurrent.TimeUnit.SECONDS))
+                            .hasStackTraceContaining("migration interrupted");
+                } finally {
+                    writer.rollback();
+                    worker.shutdownNow();
+                }
+                try (var rows = lock.executeQuery("SELECT expanded FROM cutover_probe WHERE id=1")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isOne();
+                }
+                try (var tables = writer.getMetaData().getTables(database, null, "next_version", null)) {
+                    assertThat(tables.next()).isFalse();
+                }
             }
         }
     }

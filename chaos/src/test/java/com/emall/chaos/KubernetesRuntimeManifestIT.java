@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
@@ -112,7 +114,7 @@ class KubernetesRuntimeManifestIT {
                 .contains("gatewayClassName:").contains("protocol: HTTPS").contains("mode: Terminate")
                 .contains("kind: HTTPRoute").contains("RequestRedirect").contains("scheme: https")
                 .contains("statusCode: 301").contains("ResponseHeaderModifier").contains("Strict-Transport-Security")
-                .contains("backendRefs:").contains("name: gateway").contains("port: 8080")
+                .contains("backendRefs:").contains("name: gateway").contains("emall.servicePort")
                 .doesNotContain("kind: Ingress").doesNotContain("nginx.ingress.kubernetes.io");
     }
 
@@ -153,7 +155,8 @@ class KubernetesRuntimeManifestIT {
             String principal = service.replace('-', '_') + "_migration";
             String database = "emall_" + service.replace('-', '_');
             assertThat(localGrants).contains("CREATE USER IF NOT EXISTS '" + principal + "'@'%'")
-                    .contains("GRANT ALL PRIVILEGES ON " + database + ".* TO '" + principal + "'@'%'");
+                    .contains(" ON `" + database.replace("_", "\\_") + "`.* TO '" + principal + "'@'%'")
+                    .doesNotContain("GRANT ALL PRIVILEGES");
         }
         assertThat(physicalTableTemplate).contains("CREATE TABLE {table}_{index} LIKE {source_table}")
                 .contains("CHECK (shard_id = {shard_id})").contains("CHECK (cell_id = '{cell_id}')");
@@ -311,7 +314,158 @@ class KubernetesRuntimeManifestIT {
         assertThat(render("--set-string", "migration.waiterImage=registry.example/kubectl:tag").exitCode()).isNotZero();
     }
 
-    private Map<String, String> checkedGateNames(String... values) throws Exception {
+    @Test
+    void onlyTheRetriedServiceGetsANewJobAndStartupGate() throws Exception {
+        var original = checkedGateNames();
+        var retry = checkedGateNames("--set", "migration.overrides.order.retryGeneration=1");
+        var version = checkedGateNames("--set-string", "migration.overrides.order.imageTag=order-v2");
+        assertThat(retry.get("order")).isNotEqualTo(original.get("order"));
+        assertThat(version.get("order")).isNotIn(retry.get("order"), original.get("order"));
+        assertThat(retry).isEqualTo(checkedGateNames("--set", "migration.overrides.order.retryGeneration=1"));
+        for (String svc : MIGRATION_RUNNER_SERVICES) {
+            if (!svc.equals("order")) {
+                assertThat(retry.get(svc)).isEqualTo(original.get(svc));
+                assertThat(version.get(svc)).isEqualTo(original.get(svc));
+            }
+        }
+    }
+
+    @Test
+    void onlyAnApprovedServiceCanRunAContract() throws Exception {
+        var original = checkedGateNames();
+        String key = "migration.overrides.payment.contract.";
+        String approval = key + "allowDestructiveChanges=true," + key + "minimumCompatibleVersion=v1," + key
+                + "approvalReference=IT-42";
+        var names = checkedGateNames("--set", approval);
+        var objects = releaseObjects("--set", approval);
+        for (String service : MIGRATION_RUNNER_SERVICES) {
+            boolean approved = service.equals("payment");
+            assertThat(names.get(service).equals(original.get(service))).as(service).isEqualTo(!approved);
+            var job = objects.get("Job/" + names.get(service));
+            var annotations = (Map<?, ?>) ((Map<?, ?>) job.get("metadata")).get("annotations");
+            assertThat(annotations.get("emall.io/schema-phase")).isEqualTo(approved ? "contract" : "expand");
+            var runner = mapList(podSpec((Map<?, ?>) job.get("spec")).get("containers")).get(0);
+            assertThat(mapList(runner.get("env"))).contains(
+                    Map.of("name", "EMALL_MIGRATION_PHASE", "value", approved ? "CONTRACT" : "EXPAND"),
+                    Map.of("name", "EMALL_MIGRATION_ALLOW_DESTRUCTIVE_CHANGES", "value", Boolean.toString(approved)),
+                    Map.of("name", "EMALL_MIGRATION_MINIMUM_COMPATIBLE_VERSION", "value", approved ? "v1" : ""),
+                    Map.of("name", "EMALL_MIGRATION_APPROVAL_REFERENCE", "value", approved ? "IT-42" : ""));
+        }
+        for (String invalid : List.of("migration.phase=CONTRACT", "migration.allowDestructiveChanges=true",
+                "migration.approvalReference=IT-42", key + "allowDestructiveChanges=true",
+                approval.replace("IT-42", "   "), approval.replace("=true", "=false"))) {
+            assertThat(render("--set", invalid).exitCode()).as(invalid).isNotZero();
+        }
+    }
+
+    @Test
+    void rejectsIncompleteReleasesAndMigrationOverridesThatBypassTheGate() throws Exception {
+        for (String value : List.of("migration.enabled=false", "progressiveDelivery.enabled=false",
+                "migration.createPhysicalTables=false", "migration.canaryShardCount=9",
+                "migration.overrides.gateway.retryGeneration=1", "migration.overrides.order.retryGeneration=-1",
+                "migration.overrides.order.imageTag=latest", "global.existingSecret=order-migration",
+                "database.witnessSecretName=payment-migration", "global.env.SPRING_FLYWAY_ENABLED=true",
+                "global.env.EMALL_MIGRATION_DRY_RUN=true", "global.env.EMALL_ORDER_DB_URL=other")) {
+            var result = render("--set", value);
+            assertThat(result.exitCode()).as(value).isNotZero();
+        }
+    }
+
+    @Test
+    void changingPortsUpdatesTheEntireRequestPath(@TempDir Path work) throws Exception {
+        var services = mapList(yamlMap(Files.readString(CHART_DIR.resolve("values.yaml"))).get("services"));
+        var overlay = work.resolve("ports.yaml");
+        var gateway = services.stream().filter(s -> "gateway".equals(s.get("name"))).findFirst().orElseThrow();
+        var routing = services.stream().filter(s -> "routing".equals(s.get("name"))).findFirst().orElseThrow();
+        gateway.put("port", 9091);
+        routing.put("port", 9117);
+        Files.writeString(overlay, yaml().dump(Map.of("services", services)));
+        var objects = releaseObjects("-f", overlay.toString(), "--set", "serviceMesh.enabled=true");
+        for (String key : List.of("HTTPRoute/emall-api", "Service/gateway",
+                "NetworkPolicy/allow-public-ingress-to-gateway", "PeerAuthentication/gateway-public-ingress",
+                "AuthorizationPolicy/allow-public-ingress-to-gateway")) {
+            assertThat(objects.get(key).get("spec").toString()).as(key).contains("9091").doesNotContain("8080");
+        }
+        var config = (Map<?, ?>) objects.get("ConfigMap/emall-runtime-config").get("data");
+        assertThat(config.get("EMALL_GATEWAY_URL")).isEqualTo("http://gateway:9091");
+        assertThat(config.get("EMALL_SHARDING_ROUTE_DIRECTORY_ENDPOINT")).isEqualTo("http://routing:9117");
+        for (var service : services) {
+            var spec = (Map<?, ?>) objects.get("Rollout/" + service.get("name")).get("spec");
+            var app = mapList(podSpec(spec).get("containers")).get(0);
+            assertThat(mapList(app.get("env")))
+                    .contains(Map.of("name", "SERVER_PORT", "value", service.get("port").toString()));
+            assertThat(mapList(app.get("ports")).get(0).get("containerPort")).isEqualTo(service.get("port"));
+        }
+        routing.put("database", false);
+        Files.writeString(overlay, yaml().dump(Map.of("services", services)));
+        assertThat(render("-f", overlay.toString()).output()).contains("database ownership");
+        routing.remove("database");
+        routing.put("name", "gateway");
+        Files.writeString(overlay, yaml().dump(Map.of("services", services)));
+        assertThat(render("-f", overlay.toString()).output()).contains("duplicate online service");
+    }
+
+    @Test
+    void migrationDeadlineIncludesStartupTheLastPartialBatchAndOnlyInterBatchPauses() throws Exception {
+        var shortJob = render("--set", "migration.activeDeadlineSeconds=3989");
+        assertThat(shortJob.exitCode()).isNotZero();
+        assertThat(shortJob.output()).contains("3990 seconds (startup included, batches=4, pauses=3)");
+        assertThat(render("--set", "migration.activeDeadlineSeconds=3990,migration.maxParallelism=1").exitCode())
+                .isZero();
+
+        // A single canary covering every shard needs no pause, even with a long
+        // observation window.
+        String oneBatch = "migration.canaryShardCount=8,migration.pauseBetweenBatches=1h,";
+        assertThat(render("--set", oneBatch + "migration.activeDeadlineSeconds=1200").exitCode()).isZero();
+        assertThat(render("--set", oneBatch + "migration.activeDeadlineSeconds=1199").output())
+                .contains("1200 seconds (startup included, batches=1, pauses=0)");
+
+        String fractional =
+                "migration.batchTimeout=15s,migration.pauseBetweenBatches=1ms," + "migration.startupBudgetSeconds=70,";
+        assertThat(render("--set", fractional + "migration.activeDeadlineSeconds=130").output())
+                .contains("131 seconds (startup included, batches=4, pauses=3)");
+        assertThat(render("--set", fractional + "migration.activeDeadlineSeconds=131").exitCode()).isZero();
+        for (String invalid : List.of("migration.batchTimeout=0s", "migration.pauseBetweenBatches=-1s",
+                "migration.batchTimeout=10seconds", "migration.startupBudgetSeconds=0",
+                "migration.activeDeadlineSeconds=2147483647")) {
+            assertThat(render("--set", invalid).exitCode()).as(invalid).isNotZero();
+        }
+    }
+
+    @Test
+    void jobsReadOnlyTheirOwnCredentialsAndCannotOutliveTheirRolloutBudget() throws Exception {
+        var objects = releaseObjects("--set", "migration.canaryShardCount=2,migration.activeDeadlineSeconds=3900");
+        for (String svc : MIGRATION_RUNNER_SERVICES) {
+            var job = objects.entrySet().stream().filter(e -> e.getKey().startsWith("Job/" + svc + "-migration-"))
+                    .findFirst().orElseThrow().getValue();
+            var jobSpec = (Map<?, ?>) job.get("spec");
+            var runner = mapList(podSpec(jobSpec).get("containers")).get(0);
+            assertThat(runner).doesNotContainKey("envFrom");
+            var env = mapList(runner.get("env"));
+            assertThat(env).contains(
+                    Map.of("name", "EMALL_MIGRATION_CANARY_SHARD_COUNT", "value", svc.equals("routing") ? "1" : "2"));
+            var credentials = env.stream().filter(e -> e.containsKey("valueFrom")).toList();
+            assertThat(credentials).hasSize(2);
+            for (String key : List.of("EMALL_MIGRATION_DB_USERNAME", "EMALL_MIGRATION_DB_PASSWORD")) {
+                assertThat(credentials).contains(Map.of("name", key, "valueFrom",
+                        Map.of("secretKeyRef", Map.of("name", svc + "-migration", "key", key))));
+            }
+            var rollout = (Map<?, ?>) objects.get("Rollout/" + svc).get("spec");
+            assertThat(rollout.get("progressDeadlineSeconds")).isEqualTo(4800);
+            assertThat(jobSpec.get("activeDeadlineSeconds")).isEqualTo(3900);
+            var wait = mapList(podSpec(rollout).get("initContainers")).get(0);
+            assertThat(wait.get("args").toString()).contains("--timeout=3900s");
+        }
+        var gateway = (Map<?, ?>) objects.get("Rollout/gateway").get("spec");
+        assertThat(gateway.get("progressDeadlineSeconds")).isEqualTo(900);
+        assertThat(podSpec(gateway).get("initContainers")).isNull();
+    }
+
+    private Map<?, ?> podSpec(Map<?, ?> spec) {
+        return (Map<?, ?>) ((Map<?, ?>) spec.get("template")).get("spec");
+    }
+
+    private Map<String, Map<?, ?>> releaseObjects(String... values) throws Exception {
         var result = render(values);
         assertThat(result.exitCode()).as(result.output()).isZero();
         var objects = new LinkedHashMap<String, Map<?, ?>>();
@@ -320,6 +474,11 @@ class KubernetesRuntimeManifestIT {
                 objects.put(object.get("kind") + "/" + ((Map<?, ?>) object.get("metadata")).get("name"), object);
             }
         }
+        return objects;
+    }
+
+    private Map<String, String> checkedGateNames(String... values) throws Exception {
+        var objects = releaseObjects(values);
         var names = new LinkedHashMap<String, String>();
         for (String svc : MIGRATION_RUNNER_SERVICES) {
             var rules = mapList(objects.get("Role/" + svc + "-migration-gate").get("rules"));
@@ -336,7 +495,7 @@ class KubernetesRuntimeManifestIT {
             var gate = mapList(pod.get("initContainers")).get(0);
             assertThat(gate.get("command")).isEqualTo(List.of("/bin/kubectl"));
             assertThat(gate.get("args")).isEqualTo(List.of("wait", "--namespace=emall", "--cache-dir=/tmp/discovery",
-                    "--for=condition=complete", "job/" + name, "--timeout=3600s"));
+                    "--for=condition=complete", "job/" + name, "--timeout=4200s"));
             assertThat(mapList(gate.get("volumeMounts"))).contains(Map.of("name", "migration-api", "mountPath",
                     "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly", true));
             for (var container : mapList(pod.get("containers"))) {
@@ -492,7 +651,7 @@ class KubernetesRuntimeManifestIT {
     }
 
     @Test
-    void enablesDubboOnlyOnWorkloadsWithMatchingSpringConfiguration() throws Exception {
+    void springBindsTheRenderedRuntimePortsMigrationPolicyAndRpcSettings() throws Exception {
         var release = render();
         assertThat(release.exitCode()).as(release.output()).isZero();
         var configs = new LinkedHashMap<String, Map<String, Object>>();
@@ -529,9 +688,22 @@ class KubernetesRuntimeManifestIT {
             var sources = spring.getPropertySources();
             sources.remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
             sources.remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
-            sources.addFirst(new SystemEnvironmentPropertySource("rollout", env));
+            sources.addFirst(new SystemEnvironmentPropertySource(
+                    StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, env));
             var config = REPOSITORY_ROOT.resolve(service).resolve("src/main/resources/application.yml");
             new YamlPropertySourceLoader().load(service, new FileSystemResource(config)).forEach(sources::addLast);
+            var binder = Binder.get(spring);
+            assertThat(binder.bind("server.port", Integer.class).get()).as(service)
+                    .isEqualTo(mapList(container.get("ports")).get(0).get("containerPort"));
+            if (MIGRATION_RUNNER_SERVICES.contains(service)) {
+                assertThat(binder.bind("spring.flyway.enabled", Boolean.class).get()).as(service).isFalse();
+                if (!"routing".equals(service)) {
+                    assertThat(binder.bind("emall.sharding.route-directory.endpoint", String.class).get()).as(service)
+                            .isEqualTo(env.get("EMALL_ROUTING_URL"));
+                    assertThat(binder.bind("emall.sharding.database-shard-count", Integer.class).get()).as(service)
+                            .isEqualTo(8);
+                }
+            }
             if (Set.of("order", "inventory", "payment").contains(service)) {
                 assertThat(spring.getProperty("emall.rpc.protocol")).as(service).isEqualTo("dubbo");
                 assertThat(spring.getProperty("dubbo.protocol.port")).as(service).isEqualTo("20880");

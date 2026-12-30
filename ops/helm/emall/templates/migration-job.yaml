@@ -1,4 +1,33 @@
+{{- define "emall.migrationMillis" -}}
+{{- $scale := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 -}}
+{{- mul (atoi (regexFind "^[0-9]+" .)) (index $scale (regexFind "[a-z]+$" .)) -}}
+{{- end -}}
+
+{{/* Match MigrationBatchPlanner: one canary, then a pause before each remaining batch. */}}
+{{- define "emall.validateMigrationBudget" -}}
+{{- $migration := .root.Values.migration -}}
+{{- $size := int $migration.batchSize -}}
+{{- $remaining := sub .count .canary -}}
+{{- $pauses := div (add $remaining (sub $size 1)) $size -}}
+{{- $batchMs := include "emall.migrationMillis" $migration.batchTimeout | int64 -}}
+{{- $pauseMs := include "emall.migrationMillis" $migration.pauseBetweenBatches | int64 -}}
+{{- $workMs := add (mul (add1 $pauses) $batchMs) (mul $pauses $pauseMs) -}}
+{{- $minimum := add $migration.startupBudgetSeconds (div (add $workMs 999) 1000) -}}
+{{- if lt (int64 $migration.activeDeadlineSeconds) $minimum -}}
+  {{- fail (printf "%s migration requires at least %d seconds (startup included, batches=%d, pauses=%d)" .name $minimum (add1 $pauses) $pauses) -}}
+{{- end -}}
+{{- if gt (add $migration.activeDeadlineSeconds .root.Values.serviceDefaults.progressDeadlineSeconds) 2147483647 -}}
+  {{- fail "migration and rollout progress deadlines exceed the supported range" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "emall.migrationPhase" -}}
+{{- $override := default dict (index (default dict .root.Values.migration.overrides) .service.name) -}}
+{{- ternary "CONTRACT" "EXPAND" (hasKey $override "contract") -}}
+{{- end -}}
+
 {{- define "emall.migrationJobSpec" }}
+{{- $phase := include "emall.migrationPhase" . }}
 {{- $ := .root }}
 {{- with .service }}
 {{- $sharded := default false .sharding }}
@@ -9,6 +38,14 @@
 {{- fail (printf "%s migration gate requires all %d physical shards" .name $count) }}
 {{- end }}
 {{- $service := .name }}
+{{- $override := default dict (index (default dict $.Values.migration.overrides) .name) }}
+{{- $imageTag := default $.Values.migration.imageTag $override.imageTag }}
+{{- $contract := default dict $override.contract }}
+{{- $canary := ternary (int $.Values.migration.canaryShardCount) 1 $sharded }}
+{{- if gt $canary $count }}
+{{- fail (printf "%s migration canary exceeds physical shard count" .name) }}
+{{- end }}
+{{- include "emall.validateMigrationBudget" (dict "root" $ "name" $service "count" $count "canary" $canary) }}
 {{- $seen := dict }}
 {{- range $selected }}
 {{- if or (ne . (toString (atoi .))) (ge (atoi .) $count) (lt (atoi .) 0) (hasKey $seen .) }}
@@ -44,7 +81,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: migration-runner
-          image: "{{ $.Values.image.repositoryPrefix }}/{{ .name }}-migration:{{ $.Values.migration.imageTag }}"
+          image: "{{ $.Values.image.repositoryPrefix }}/{{ .name }}-migration:{{ $imageTag }}"
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -74,9 +111,9 @@ spec:
             - name: EMALL_MIGRATION_OPERATOR
               value: {{ $.Values.migration.operator | quote }}
             - name: EMALL_MIGRATION_BATCH_ID
-              value: {{ printf "%s-%s" .name $.Values.migration.imageTag | quote }}
+              value: {{ printf "%s-%s-%d" .name $imageTag (int (default 0 $override.retryGeneration)) | quote }}
             - name: EMALL_MIGRATION_CANARY_SHARD_COUNT
-              value: {{ $.Values.migration.canaryShardCount | quote }}
+              value: {{ $canary | quote }}
             - name: EMALL_MIGRATION_BATCH_SIZE
               value: {{ $.Values.migration.batchSize | quote }}
             - name: EMALL_MIGRATION_MAX_PARALLELISM
@@ -88,16 +125,20 @@ spec:
             - name: EMALL_MIGRATION_CREATE_PHYSICAL_TABLES
               value: {{ and $.Values.migration.createPhysicalTables (default false .sharding) | quote }}
             - name: EMALL_MIGRATION_PHASE
-              value: {{ $.Values.migration.phase | quote }}
+              value: {{ $phase | quote }}
             - name: EMALL_MIGRATION_ALLOW_DESTRUCTIVE_CHANGES
-              value: {{ $.Values.migration.allowDestructiveChanges | quote }}
+              value: {{ default false $contract.allowDestructiveChanges | quote }}
             - name: EMALL_MIGRATION_MINIMUM_COMPATIBLE_VERSION
-              value: {{ $.Values.migration.minimumCompatibleVersion | quote }}
+              value: {{ default "" $contract.minimumCompatibleVersion | quote }}
             - name: EMALL_MIGRATION_APPROVAL_REFERENCE
-              value: {{ $.Values.migration.approvalReference | quote }}
-          envFrom:
-            - secretRef:
-                name: {{ .name }}-migration
+              value: {{ default "" $contract.approvalReference | quote }}
+            {{- range $key := list "EMALL_MIGRATION_DB_USERNAME" "EMALL_MIGRATION_DB_PASSWORD" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $service }}-migration
+                  key: {{ $key }}
+            {{- end }}
           resources:
             {{- toYaml $.Values.migration.resources | nindent 12 }}
           volumeMounts:
@@ -130,7 +171,7 @@ metadata:
     emall.io/operator: {{ $.Values.migration.operator | quote }}
     emall.io/failure-domain: {{ .name | quote }}
     emall.io/recovery-policy: flyway-idempotent-rerun
-    emall.io/schema-phase: {{ $.Values.migration.phase | lower | quote }}
+    emall.io/schema-phase: {{ include "emall.migrationPhase" $context | lower | quote }}
 {{ include "emall.migrationJobSpec" $context | trim }}
 {{- end }}
 {{- end }}

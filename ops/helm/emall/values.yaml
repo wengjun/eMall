@@ -22,7 +22,6 @@ global:
     EMALL_RPC_PROTOCOL: dubbo
     EMALL_DUBBO_REGISTRY_ADDRESS: nacos://nacos:8848
     EMALL_DUBBO_PORT: "20880"
-    EMALL_FLYWAY_ENABLED: "false"
     EMALL_RUNTIME_MODE: production
     EMALL_RUNTIME_GUARD_ENABLED: "true"
     EMALL_SECURITY_AUTH_ENABLED: "true"
@@ -33,7 +32,6 @@ global:
     EMALL_TRUST_RISK_FAIL_CLOSED: "true"
     EMALL_TRUSTED_PROXY_CIDRS: 10.0.0.0/16
     EMALL_ID_LEASE_ENABLED: "true"
-    EMALL_SHARDING_ROUTE_DIRECTORY_ENDPOINT: http://routing:8117
     EMALL_SHARDING_ROUTE_DIRECTORY_CACHE_TTL: 6h
     EMALL_DB_SHARD_COUNT: "8"
     EMALL_VIRTUAL_SHARD_COUNT: "4096"
@@ -94,6 +92,8 @@ gatewayConcurrency:
 migration:
   enabled: true
   imageTag: "0.1.0"
+  # Set imageTag, retryGeneration, or an approved contract for one service only.
+  overrides: {}
   operator: release-controller
   region: default
   shardedShards: "0,1,2,3,4,5,6,7"
@@ -102,7 +102,9 @@ migration:
   maxParallelism: 2
   batchTimeout: 15m
   pauseBetweenBatches: 30s
-  activeDeadlineSeconds: 3600
+  # Reserve time for pod startup and grant checks before the first batch.
+  startupBudgetSeconds: 300
+  activeDeadlineSeconds: 4200
   backoffLimit: 0
   waiterImage: registry.k8s.io/kubectl:v1.32.2@sha256:b48ea9c7a5306ad509987009af385561476e4a4c4c75de99bd4b4efbe4d66332
   createPhysicalTables: true

@@ -16,7 +16,7 @@ spec:
   replicas: {{ $plan.desired }}
   revisionHistoryLimit: {{ $.Values.serviceDefaults.revisionHistoryLimit }}
   minReadySeconds: {{ $.Values.serviceDefaults.minReadySeconds }}
-  progressDeadlineSeconds: {{ $.Values.serviceDefaults.progressDeadlineSeconds }}
+  progressDeadlineSeconds: {{ add $.Values.serviceDefaults.progressDeadlineSeconds (ternary $.Values.migration.activeDeadlineSeconds 0 (ne .database false)) }}
   progressDeadlineAbort: true
   selector:
     matchLabels:
@@ -173,6 +173,8 @@ spec:
               value: {{ $.Values.global.springProfiles | quote }}
             - name: MODULE
               value: {{ .name | quote }}
+            - name: SERVER_PORT
+              value: {{ .port | quote }}
             - name: JAVA_TOOL_OPTIONS
               value: -Djava.io.tmpdir=/tmp
             {{- if eq .name "routing" }}
@@ -223,6 +225,7 @@ spec:
               value: "0"
             {{- end }}
             {{- range $name, $value := .env }}
+            {{- include "emall.validateRuntimeKey" $name }}
             {{- if hasPrefix "EMALLGATEWAYCONCURRENCY" (upper (replace "_" "" $name)) }}
             {{- fail "configure gateway concurrency through gatewayConcurrency" }}
             {{- end }}

@@ -2,10 +2,25 @@ package com.emall.migration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 
 class MigrationTopologyIT {
+    @Test
+    void executableArtifactDoesNotBundleServiceScripts() throws IOException {
+        try (var jar = new JarFile(System.getProperty("emall.migration.jar"))) {
+            var manifest = jar.getManifest().getMainAttributes();
+            assertThat(manifest.getValue("Main-Class")).isNotBlank();
+            assertThat(manifest.getValue("Start-Class")).isEqualTo(MigrationRunnerApplication.class.getName());
+            assertThat(jar.stream().map(JarEntry::getName))
+                    .noneMatch(name -> name.endsWith(".sql") || name.startsWith("BOOT-INF/classes/migrations/")
+                            || name.startsWith("BOOT-INF/classes/db/migration/"));
+        }
+    }
+
     @Test
     void bindsDeploymentInputsBeforeRunningAnIsolatedCanaryWithoutOpeningADatabase() {
         try (var context = new SpringApplicationBuilder(MigrationRunnerApplication.class).run(

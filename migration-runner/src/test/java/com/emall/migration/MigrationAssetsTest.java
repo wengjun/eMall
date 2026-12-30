@@ -17,7 +17,7 @@ class MigrationAssetsTest {
 
         assertThat(runnerPom).doesNotContain("maven.multiModuleProjectDirectory")
                 .doesNotContain("targetPath>migrations");
-        assertThat(dockerfile).contains("ARG MODULE")
+        assertThat(dockerfile).contains("ARG MODULE").contains("exec java $JAVA_OPTS -jar /app/migration-runner.jar")
                 .contains("COPY ${MODULE}/src/main/resources/db/migration/ /app/migrations/")
                 .doesNotContain("COPY */src/main/resources/db/migration");
         for (String service : MigrationRunnerProperties.SUPPORTED_SERVICES) {

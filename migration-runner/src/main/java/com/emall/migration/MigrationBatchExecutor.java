@@ -21,36 +21,56 @@ public class MigrationBatchExecutor {
 
     public void execute(List<MigrationTarget> targets, int maxParallelism, Duration timeout) {
         int threadCount = Math.min(maxParallelism, targets.size());
+        var deadline = new MigrationDeadline(timeout);
         ExecutorService workers = Executors.newFixedThreadPool(threadCount);
         try {
-            List<Callable<Void>> tasks = targets.stream().<Callable<Void>>map(target -> () -> {
-                targetExecutor.execute(target);
-                return null;
-            }).toList();
-            List<Future<Void>> results = workers.invokeAll(tasks, timeout.toMillis(), TimeUnit.MILLISECONDS);
-            List<Throwable> failures = new ArrayList<>();
-            for (Future<Void> result : results) {
-                if (result.isCancelled()) {
-                    failures.add(new IllegalStateException("migration target exceeded the batch timeout"));
-                    continue;
-                }
-                try {
-                    result.get();
-                } catch (ExecutionException exception) {
-                    failures.add(exception.getCause());
-                }
-            }
-            if (!failures.isEmpty()) {
-                IllegalStateException batchFailure = new IllegalStateException(
-                        "migration batch failed for %d of %d targets".formatted(failures.size(), targets.size()));
-                failures.forEach(batchFailure::addSuppressed);
-                throw batchFailure;
+            // Never queue more shards behind an in-flight wave. A failed wave must stop the
+            // rollout.
+            for (int start = 0; start < targets.size(); start += threadCount) {
+                var wave = targets.subList(start, Math.min(start + threadCount, targets.size()));
+                executeWave(workers, wave, deadline);
             }
         } catch (InterruptedException exception) {
+            deadline.cancel();
             Thread.currentThread().interrupt();
             throw new IllegalStateException("migration batch was interrupted", exception);
         } finally {
             workers.shutdownNow();
+        }
+    }
+
+    private void executeWave(ExecutorService workers, List<MigrationTarget> wave, MigrationDeadline deadline)
+            throws InterruptedException {
+        List<Callable<Void>> tasks = wave.stream().<Callable<Void>>map(target -> () -> {
+            deadline.run(() -> targetExecutor.execute(target));
+            return null;
+        }).toList();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException();
+        }
+        long remaining = deadline.remainingNanos();
+        if (remaining <= 0) {
+            throw new IllegalStateException("migration batch failed: deadline exceeded before the next wave");
+        }
+        List<Future<Void>> results = workers.invokeAll(tasks, remaining, TimeUnit.NANOSECONDS);
+        List<Throwable> failures = new ArrayList<>();
+        for (int i = 0; i < results.size(); i++) {
+            Future<Void> result = results.get(i);
+            if (result.isCancelled()) {
+                failures.add(new IllegalStateException("migration timeout on shard " + wave.get(i).shard()));
+                continue;
+            }
+            try {
+                result.get();
+            } catch (ExecutionException exception) {
+                failures.add(exception.getCause());
+            }
+        }
+        if (!failures.isEmpty()) {
+            var failure = new IllegalStateException("migration batch failed for service %s in wave %s"
+                    .formatted(wave.get(0).service(), wave.stream().map(MigrationTarget::shard).toList()));
+            failures.forEach(failure::addSuppressed);
+            throw failure;
         }
     }
 }

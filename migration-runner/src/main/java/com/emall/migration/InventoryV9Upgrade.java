@@ -46,6 +46,7 @@ final class InventoryV9Upgrade {
             var old = legacyShape(latest);
             var bridge = pendingShape(latest);
             for (int i = 0; i < item.tableShardCount(); i++) {
+                MigrationDeadline.check();
                 String name = item.tableName(i);
                 var current = PhysicalTableSchema.inspect(db, name);
                 if (latest.equals(current)) {
@@ -74,6 +75,7 @@ final class InventoryV9Upgrade {
                         reservationName);
                 String items = PhysicalTableSchema.identifier(name);
                 if (old.equals(current)) {
+                    MigrationDeadline.check();
                     sql.execute("ALTER TABLE " + items + " ADD COLUMN inventory_mode VARCHAR(32) NOT NULL DEFAULT '"
                             + PENDING
                             + "' AFTER sold, ADD COLUMN version BIGINT NOT NULL DEFAULT 0 AFTER inventory_mode,"
@@ -83,14 +85,13 @@ final class InventoryV9Upgrade {
                 var stock = new StockTables(items, PhysicalTableSchema.identifier(bucketName),
                         PhysicalTableSchema.identifier(reservationName));
                 stock.verifyBalances(sql);
-                while (stock.convertBatch(db, sql)) {
-                    if (Thread.currentThread().isInterrupted()) {
-                        throw new SQLException("inventory conversion interrupted after committed batch");
-                    }
-                }
+                do {
+                    MigrationDeadline.check();
+                } while (stock.convertBatch(db, sql));
                 stock.verifyOpenings(sql);
                 // The normal schema gate cannot pass after an implicit DDL commit or a
                 // partially converted batch.
+                MigrationDeadline.check();
                 sql.execute("ALTER TABLE " + items + " ALTER COLUMN inventory_mode SET DEFAULT 'SINGLE_ROW',"
                         + " ALGORITHM=INPLACE, LOCK=NONE");
             }

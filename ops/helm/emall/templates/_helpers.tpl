@@ -17,6 +17,53 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- define "emall.servicePort" -}}
+{{- range .root.Values.services -}}
+  {{- if eq .name $.name -}}{{ .port }}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Each service must have exactly one runtime and, if stateful, its own migration gate. */}}
+{{- define "emall.validateRelease" -}}
+{{- $expected := list "gateway" "routing" "product" "inventory" "order" "payment" -}}
+{{- $names := dict -}}
+{{- $ports := dict -}}
+{{- range .Values.services -}}
+  {{- if or (not (has .name $expected)) (hasKey $names .name) -}}
+    {{- fail (printf "unknown or duplicate online service: %s" .name) -}}
+  {{- end -}}
+  {{- $_ := set $names .name true -}}
+  {{- if hasKey $ports (toString .port) -}}{{ fail (printf "duplicate service port: %v" .port) }}{{- end -}}
+  {{- $_ := set $ports (toString .port) true -}}
+  {{- if ne (ne .database false) (ne .name "gateway") -}}
+    {{- fail (printf "%s: database ownership must match the migration gate" .name) -}}
+  {{- end -}}
+  {{- if ne (default false .sharding) (not (has .name (list "gateway" "routing"))) -}}
+    {{- fail (printf "%s: sharding must match the migration topology" .name) -}}
+  {{- end -}}
+  {{- $secret := printf "%s-migration" .name -}}
+  {{- if has $secret (list $.Values.global.existingSecret $.Values.database.witnessSecretName) -}}
+    {{- fail (printf "%s cannot be used as a runtime secret" $secret) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $_ := .Values.migration.overrides -}}
+  {{- if or (eq $name "gateway") (not (hasKey $names $name)) -}}
+    {{- fail (printf "no migration job for override: %s" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "emall.validateRuntimeKey" -}}
+{{- $key := upper (regexReplaceAll "[-_.]" . "") -}}
+{{- if or (hasPrefix "EMALLMIGRATION" $key) (hasPrefix "SPRINGFLYWAY" $key) (eq $key "EMALLFLYWAYENABLED") -}}
+  {{- fail (printf "%s: migrations run only in service-scoped jobs" .) -}}
+{{- end -}}
+{{- $fixed := list "SERVERPORT" "EMALLSHARDINGENABLED" "EMALLSHARDINGROUTEDIRECTORYENDPOINT" "SPRINGDATASOURCEURL" -}}
+{{- if or (has $key $fixed) (regexMatch "^EMALL(GATEWAY|ROUTING|PRODUCT|ORDER|PAYMENT|INVENTORY)(DB)?URL$" $key) -}}
+  {{- fail (printf "%s: use the chart service and database configuration" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Reserve one full draining generation in addition to the live pods and surge. */}}
 {{- define "emall.replicaPlan" -}}
 {{- $root := .root.Values -}}

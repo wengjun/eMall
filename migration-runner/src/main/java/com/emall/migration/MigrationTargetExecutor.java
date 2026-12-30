@@ -40,7 +40,9 @@ public class MigrationTargetExecutor {
             throw new IllegalStateException("no migrations found for service " + target.service());
         }
         policy.beforeMigrate(history);
+        MigrationDeadline.check();
         var result = flyway.migrate();
+        MigrationDeadline.check();
         createPhysicalTables(target);
         log.info("Migration completed service={} region={} shard={} database={} batchId={} executed={} targetSchema={}",
                 target.service(), target.region(), target.shard(), target.database(), target.batchId(),
@@ -63,6 +65,7 @@ public class MigrationTargetExecutor {
             for (PhysicalTableRule rule : target.physicalTables()) {
                 var schema = PhysicalTableSchema.inspect(connection, rule.sourceTable());
                 for (int index = 0; index < rule.tableShardCount(); index++) {
+                    MigrationDeadline.check();
                     String tableName = rule.tableName(index);
                     if (rule.sourceTable().equals(tableName)) {
                         if (schema.columns().isEmpty()) {

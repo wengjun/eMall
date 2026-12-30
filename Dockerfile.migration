@@ -16,4 +16,4 @@ RUN chown --recursive emall:emall /app
 
 USER emall
 
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar /app/migration-runner.jar"]
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/migration-runner.jar"]
